@@ -517,12 +517,13 @@ impl ChannelState {
     }
 
     pub fn has_unread(&self) -> bool {
-        self.messages.iter().any(|m| {
-            m.id > self.last_read_msg_id
-                && m.author != "you"
-                && m.author != "system"
-                && !m.streaming
-        })
+        // Messages are appended in ascending `id` order, so walking from the
+        // tail stops immediately when there are no unread messages.
+        self.messages
+            .iter()
+            .rev()
+            .take_while(|m| m.id > self.last_read_msg_id)
+            .any(|m| m.author != "you" && m.author != "system" && !m.streaming)
     }
 
     pub fn mark_read(&mut self) {
@@ -700,17 +701,27 @@ impl ChannelState {
 
     /// Every message that has at least one thread reply, most recently active first.
     pub fn threaded_roots(&self) -> Vec<(u64, usize, u64, String)> {
-        let mut out = Vec::new();
+        let mut stats: std::collections::HashMap<u64, (usize, u64)> =
+            std::collections::HashMap::new();
+        for m in &self.messages {
+            if let Some(root) = m.thread_root {
+                let entry = stats.entry(root).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.max(m.time);
+            }
+        }
+        if stats.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(stats.len());
         for m in &self.messages {
             if m.thread_root.is_some() {
                 continue;
             }
-            let replies: Vec<&Message> = self.thread_replies(m.id);
-            if replies.is_empty() {
-                continue;
+            if let Some(&(count, max_reply_time)) = stats.get(&m.id) {
+                let last = max_reply_time.max(m.time);
+                out.push((m.id, count, last, crate::util::quote(&m.text, 56)));
             }
-            let last = replies.iter().map(|r| r.time).max().unwrap_or(m.time);
-            out.push((m.id, replies.len(), last, crate::util::quote(&m.text, 56)));
         }
         out.sort_by_key(|(_, _, last, _)| std::cmp::Reverse(*last));
         out
@@ -945,14 +956,22 @@ impl ChannelState {
         self.set_option(name, key, level)
     }
 
+    fn msg_index(&self, id: u64) -> Option<usize> {
+        self.messages
+            .binary_search_by_key(&id, |m| m.id)
+            .ok()
+            .or_else(|| self.messages.iter().position(|m| m.id == id))
+    }
+
     pub fn get_msg(&self, id: u64) -> Option<&Message> {
-        self.messages.iter().find(|m| m.id == id)
+        self.msg_index(id).map(|i| &self.messages[i])
     }
 
     /// The only way to change a stored message; marks it changed for the
     /// timeline's render cache.
     pub fn get_msg_mut(&mut self, id: u64) -> Option<&mut Message> {
-        let m = self.messages.iter_mut().find(|m| m.id == id)?;
+        let i = self.msg_index(id)?;
+        let m = &mut self.messages[i];
         m.rev = m.rev.wrapping_add(1);
         Some(m)
     }
@@ -1535,25 +1554,36 @@ impl ChannelStore {
         }
     }
 
-    /// Deletes persisted welcome-only unused channels that aren't currently open,
-    /// returning the deleted channel IDs so callers can prune them from archives.
-    pub fn prune_unused(&self, open_ids: &[String]) -> Vec<String> {
+    /// Channel `.json` paths in `self.dir` (excluding `workspace.json` and any
+    /// filename stem listed in `skip_ids`).
+    fn channel_files(&self, skip_ids: &[String]) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|path| {
+                if path.extension().and_then(|e| e.to_str()) != Some("json")
+                    || path.file_name().and_then(|s| s.to_str()) == Some("workspace.json")
+                {
+                    return false;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && skip_ids.iter().any(|id| id == stem)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Deletes persisted welcome-only unused channels that aren't currently open,
+    /// returning the deleted channel IDs so callers can prune them from archives.
+    pub fn prune_unused(&self, open_ids: &[String]) -> Vec<String> {
         let mut deleted = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json")
-                || path.file_name().and_then(|s| s.to_str()) == Some("workspace.json")
-            {
-                continue;
-            }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && open_ids.iter().any(|id| id == stem)
-            {
-                continue;
-            }
+        for path in self.channel_files(open_ids) {
             if let Ok(b) = std::fs::read(&path)
                 && let Ok(raw) = serde_json::from_slice::<RawChannelSummary>(&b)
                 && !open_ids.contains(&raw.id)
@@ -1622,22 +1652,8 @@ impl ChannelStore {
     /// from disk) using a lightweight deserializer that skips message bodies
     /// and trace payloads.
     pub fn list_archived_summaries(&self, skip_ids: &[String]) -> Result<Vec<ChannelSummary>> {
-        if !self.dir.exists() {
-            return Ok(Vec::new());
-        }
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json")
-                || path.file_name().and_then(|s| s.to_str()) == Some("workspace.json")
-            {
-                continue;
-            }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && skip_ids.iter().any(|id| id == stem)
-            {
-                continue;
-            }
+        for path in self.channel_files(skip_ids) {
             if let Ok(b) = std::fs::read(&path)
                 && let Ok(raw) = serde_json::from_slice::<RawChannelSummary>(&b)
                 && !skip_ids.iter().any(|id| id == &raw.id)
@@ -1670,17 +1686,8 @@ impl ChannelStore {
 
     /// Most recently updated channel ID, for `tangent -c`.
     pub fn latest(&self) -> Result<Option<String>> {
-        if !self.dir.exists() {
-            return Ok(None);
-        }
         let mut best: Option<(u64, String)> = None;
-        for entry in std::fs::read_dir(&self.dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json")
-                || path.file_name().and_then(|s| s.to_str()) == Some("workspace.json")
-            {
-                continue;
-            }
+        for path in self.channel_files(&[]) {
             if let Ok(b) = std::fs::read(&path)
                 && let Ok(st) = serde_json::from_slice::<ChannelUpdatedOnly>(&b)
                 && best.as_ref().is_none_or(|(t, _)| st.updated > *t)

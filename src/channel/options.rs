@@ -498,6 +498,17 @@ pub fn cached_session(command: &[String]) -> Option<Vec<OptionSpec>> {
     cache_get(&CacheKey::Session(command.to_vec()))
 }
 
+/// Returns `(flags, session)` from the discovery caches for a member.
+pub fn cached_specs(
+    kind: MemberKind,
+    command: &[String],
+) -> (Vec<OptionSpec>, Option<Vec<OptionSpec>>) {
+    let acp = kind == MemberKind::Agy;
+    let flags = cached_flags(&help_argv(kind, command, acp)).unwrap_or_default();
+    let session = if acp { cached_session(command) } else { None };
+    (flags, session)
+}
+
 /// Records the ACP `configOptions` an agent advertised for `command`.
 pub fn store_session(command: &[String], specs: Vec<OptionSpec>) {
     if !specs.is_empty() {

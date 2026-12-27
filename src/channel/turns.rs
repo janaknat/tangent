@@ -221,6 +221,23 @@ pub(super) fn start_turn_in(
     }
 }
 
+/// Pops the front turn and merges any other queued turns for the same
+/// `(member, thread_root)` in place without allocating an extra queue.
+fn pop_coalesced(pending: &mut VecDeque<PendingTurn>) -> Option<PendingTurn> {
+    let mut turn = pending.pop_front()?;
+    pending.retain(|other| {
+        if other.member == turn.member && other.thread_root == turn.thread_root {
+            turn.up_to_msg_id = turn.up_to_msg_id.max(other.up_to_msg_id);
+            turn.auto_hops = turn.auto_hops.min(other.auto_hops);
+            turn.also_main |= other.also_main;
+            false
+        } else {
+            true
+        }
+    });
+    Some(turn)
+}
+
 impl ChannelApp {
     #[cfg(test)]
     pub(super) fn wake_main_after_thread(&mut self, root: u64) {
@@ -280,6 +297,9 @@ impl ChannelApp {
     }
 
     pub(super) fn pump_queue(&mut self) {
+        if self.state.queued_inputs.is_empty() && self.pending.is_empty() {
+            return;
+        }
         let cwd = self.state.effective_cwd();
         let writer_busy = self.active_writer_busy_for_cwd(&cwd);
         if flush_ready_queued_inputs(
@@ -291,20 +311,7 @@ impl ChannelApp {
             self.save();
         }
         let mut deferred = VecDeque::new();
-        while let Some(mut turn) = self.pending.pop_front() {
-            // Coalesce any other queued turns for the same (member, thread_root).
-            let mut rest = VecDeque::new();
-            while let Some(other) = self.pending.pop_front() {
-                if other.member == turn.member && other.thread_root == turn.thread_root {
-                    turn.up_to_msg_id = turn.up_to_msg_id.max(other.up_to_msg_id);
-                    turn.auto_hops = turn.auto_hops.min(other.auto_hops);
-                    turn.also_main |= other.also_main;
-                } else {
-                    rest.push_back(other);
-                }
-            }
-            self.pending = rest;
-
+        while let Some(turn) = pop_coalesced(&mut self.pending) {
             if !self
                 .state
                 .members
@@ -327,7 +334,10 @@ impl ChannelApp {
     }
 
     pub(super) fn pump_bg_queue(&mut self, cid: &str) {
-        let Some(cwd) = self.bg_channels.get(cid).map(|s| s.state.effective_cwd()) else {
+        let Some(cwd) = self.bg_channels.get(cid).and_then(|s| {
+            (!s.state.queued_inputs.is_empty() || !s.pending.is_empty())
+                .then(|| s.state.effective_cwd())
+        }) else {
             return;
         };
         let writer_busy = self.active_writer_busy_for_cwd(&cwd);
@@ -344,19 +354,7 @@ impl ChannelApp {
             }
             let mut deferred = VecDeque::new();
             let mut local_writer_started = false;
-            while let Some(mut turn) = slot.pending.pop_front() {
-                let mut rest = VecDeque::new();
-                while let Some(other) = slot.pending.pop_front() {
-                    if other.member == turn.member && other.thread_root == turn.thread_root {
-                        turn.up_to_msg_id = turn.up_to_msg_id.max(other.up_to_msg_id);
-                        turn.auto_hops = turn.auto_hops.min(other.auto_hops);
-                        turn.also_main |= other.also_main;
-                    } else {
-                        rest.push_back(other);
-                    }
-                }
-                slot.pending = rest;
-
+            while let Some(turn) = pop_coalesced(&mut slot.pending) {
                 if !slot
                     .state
                     .members

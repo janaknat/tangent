@@ -7,10 +7,7 @@ pub(super) fn options_listing(state: &ChannelState, member: &str, filter: &str) 
     let Some(m) = state.members.get(member) else {
         return format!("@{member} is no longer in this channel");
     };
-    let acp = m.kind == crate::config::MemberKind::Agy;
-    let flags =
-        options::cached_flags(&options::help_argv(m.kind, &m.command, acp)).unwrap_or_default();
-    let session = options::cached_session(&m.command);
+    let (flags, session) = options::cached_specs(m.kind, &m.command);
     options::render_listing(
         &m.name,
         m.kind,

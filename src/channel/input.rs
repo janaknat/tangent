@@ -764,14 +764,8 @@ fn slash_arg_popup(
         ("opt" | "opts" | "options", [who]) => {
             let who = who.trim_start_matches('@');
             let m = state.members.get(who)?;
-            let acp = m.kind == MemberKind::Agy;
-            let flags = options::cached_flags(&options::help_argv(m.kind, &m.command, acp))
-                .unwrap_or_default();
-            let session = if acp {
-                options::cached_session(&m.command).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let (flags, session) = options::cached_specs(m.kind, &m.command);
+            let session = session.unwrap_or_default();
             let mut items = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for s in session.iter().chain(flags.iter()) {
@@ -811,14 +805,8 @@ fn slash_arg_popup(
             let who = who.trim_start_matches('@');
             let m = state.members.get(who)?;
             let norm = options::normalize_key(key);
-            let acp = m.kind == MemberKind::Agy;
-            let flags = options::cached_flags(&options::help_argv(m.kind, &m.command, acp))
-                .unwrap_or_default();
-            let session = if acp {
-                options::cached_session(&m.command).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let (flags, session) = options::cached_specs(m.kind, &m.command);
+            let session = session.unwrap_or_default();
             let spec = session
                 .iter()
                 .chain(flags.iter())
@@ -904,19 +892,12 @@ fn slash_arg_popup(
             ],
         ),
         ("thread", []) => {
-            let mut items = Vec::new();
-            for m in &state.messages {
-                if m.thread_root.is_some() {
-                    continue;
-                }
-                let replies = state.reply_count(m.id);
-                if replies == 0 {
-                    continue;
-                }
-                let q = crate::util::quote(&m.text, 44);
-                items.push(SlashItem {
-                    label: format!("#{}", m.id),
-                    insert: format!("{prefix} {}", m.id),
+            let items: Vec<SlashItem> = state
+                .threaded_roots()
+                .into_iter()
+                .map(|(root, replies, _, q)| SlashItem {
+                    label: format!("#{root}"),
+                    insert: format!("{prefix} {root}"),
                     desc: format!(
                         "{q} · {replies} repl{}",
                         if replies == 1 { "y" } else { "ies" }
@@ -926,8 +907,8 @@ fn slash_arg_popup(
                     add_space: false,
                     enter_runs_exact: true,
                     probe_member: None,
-                });
-            }
+                })
+                .collect();
             if items.is_empty() {
                 return None;
             }
