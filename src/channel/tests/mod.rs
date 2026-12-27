@@ -2,6 +2,7 @@
 
 mod channels;
 mod dispatch;
+mod effort;
 mod events;
 mod input;
 mod keys;

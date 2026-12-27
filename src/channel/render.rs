@@ -634,6 +634,8 @@ impl ChannelApp {
         self.draw_status(f, self.areas.status);
         if self.help {
             self.draw_help(f, area);
+        } else if self.effort.open {
+            self.draw_effort_picker(f, area);
         } else if self.switcher.open {
             self.draw_channel_switcher(f, area);
         } else if self.focus == Focus::Dispatch {

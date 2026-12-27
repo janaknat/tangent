@@ -242,7 +242,7 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
     },
     SlashOption {
         name: "effort",
-        desc: "set reasoning effort <member> <level|default>",
+        desc: "pick each agent's reasoning effort [member] [level|default]",
         takes_args: true,
     },
     SlashOption {
@@ -520,6 +520,10 @@ impl ChannelApp {
             ) {
                 self.help = false;
             }
+            return;
+        }
+        if self.effort.open {
+            self.on_key_effort(k);
             return;
         }
         if self.stop_picker {

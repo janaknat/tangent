@@ -6,6 +6,7 @@
 mod channels;
 mod chrome;
 mod dispatch;
+mod effort;
 mod events;
 pub mod hud;
 mod input;
@@ -31,6 +32,7 @@ use self::{
     events::*, input::*, keys::*, markdown::*, prompts::*, render::*, slash::*, tangerine::*,
     trace::*, turns::*,
 };
+use effort::EffortPicker;
 use timeline::BodyCache;
 
 use crate::config::{
@@ -522,6 +524,7 @@ struct ChannelApp {
     help: bool,
     prefix_armed: bool,
     stop_picker: bool,
+    effort: EffortPicker,
     hover: Option<Position>,
     areas: LayoutAreas,
     msg_hits: Vec<(Rect, u64)>,
@@ -631,6 +634,7 @@ impl ChannelApp {
             help: false,
             prefix_armed: false,
             stop_picker: false,
+            effort: EffortPicker::default(),
             hover: None,
             areas: LayoutAreas::default(),
             msg_hits: Vec::new(),

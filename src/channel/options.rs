@@ -50,6 +50,133 @@ pub fn effort_key(kind: MemberKind) -> &'static str {
     }
 }
 
+/// The effort set for a member, if any (`agy` also takes the `effort` alias).
+pub fn effort_value(kind: MemberKind, options: &BTreeMap<String, String>) -> Option<&str> {
+    options
+        .get(effort_key(kind))
+        .or_else(|| {
+            (kind == MemberKind::Agy)
+                .then(|| options.get("effort"))
+                .flatten()
+        })
+        .map(String::as_str)
+}
+
+/// The effort levels an agent's CLI advertises, plus its own effective default
+/// when known (e.g. `agy acp`'s `currentValue` or Claude's `settings.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortInfo {
+    pub levels: Vec<String>,
+    pub default: Option<String>,
+}
+
+/// The effort levels and effective CLI default an agent advertises, from the
+/// discovery caches: agy's ACP `thought_level` choices + `currentValue`, else
+/// the `--effort` flag's choices (+ Claude's settings default). `None` until
+/// discovered; empty `levels` when there are no fixed levels.
+pub fn effort_info(kind: MemberKind, command: &[String], model: &str) -> Option<EffortInfo> {
+    let acp = kind == MemberKind::Agy;
+    let flags = cached_flags(&help_argv(kind, command, acp));
+    let session = if acp { cached_session(command) } else { None };
+    if flags.is_none() && session.is_none() {
+        return None;
+    }
+    let find = |specs: &[OptionSpec], key: &str| {
+        specs
+            .iter()
+            .find(|s| s.key == key && !s.choices.is_empty())
+            .map(|s| (s.choices.clone(), s.current.clone()))
+    };
+    let (levels, mut default) = session
+        .as_deref()
+        .and_then(|s| find(s, AGY_SESSION_EFFORT))
+        .or_else(|| flags.as_deref().and_then(|f| find(f, "effort")))
+        .unwrap_or_default();
+    if default.is_none() && kind == MemberKind::Claude {
+        default = claude_default_effort(command, model);
+    }
+    let default = default.filter(|d| levels.contains(d));
+    Some(EffortInfo { levels, default })
+}
+
+fn is_claude_cli(command: &[String]) -> bool {
+    command
+        .first()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| matches!(n, "claude" | "claude.exe"))
+}
+
+fn claude_default_effort(command: &[String], model: &str) -> Option<String> {
+    if !is_claude_cli(command) {
+        return None;
+    }
+    if let Ok(v) = std::env::var("CLAUDE_CODE_EFFORT_LEVEL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".claude"))
+        })?;
+    let raw = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    claude_effort_from_settings(&val, model)
+}
+
+/// Extracts Claude Code's configured default effort from `settings.json`:
+/// prefers a `modelSettings` entry matching the active model (exact name or
+/// family alias like `"opus"`), falling back to top-level `effortLevel`.
+pub fn claude_effort_from_settings(settings: &Value, member_model: &str) -> Option<String> {
+    let eff_model = if !member_model.trim().is_empty() {
+        member_model.trim()
+    } else {
+        settings["model"].as_str().unwrap_or("").trim()
+    };
+    if let Some(ms) = settings["modelSettings"].as_object()
+        && !eff_model.is_empty()
+    {
+        if let Some(level) = ms
+            .get(eff_model)
+            .and_then(|v| v["effortLevel"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(level.to_string());
+        }
+        if !eff_model.contains('-') {
+            let alias = eff_model.to_ascii_lowercase();
+            let mid = format!("-{alias}-");
+            let end = format!("-{alias}");
+            if let Some((_, entry)) = ms
+                .iter()
+                .filter(|(k, _)| {
+                    let kl = k.to_ascii_lowercase();
+                    kl.contains(&mid) || kl.ends_with(&end)
+                })
+                .max_by_key(|(k, _)| k.as_str())
+                && let Some(level) = entry["effortLevel"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(level.to_string());
+            }
+        }
+    }
+    settings["effortLevel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Normalizes user input (`--Effort`, `effort`) into a stored option key.
 pub fn normalize_key(raw: &str) -> String {
     raw.trim().trim_start_matches('-').to_string()
@@ -924,5 +1051,39 @@ Available subcommands:
         assert!(validate(&flags, "add-dir", "anything").is_ok());
         assert!(validate(&flags, "unknown", "x").is_ok());
         assert!(is_advertised(&flags, "add_dir"));
+    }
+
+    #[test]
+    fn claude_settings_effort_prefers_model_override_then_top_level() {
+        let settings = serde_json::json!({
+            "model": "opus",
+            "effortLevel": "medium",
+            "modelSettings": {
+                "claude-opus-5-5": { "effortLevel": "xhigh" },
+                "claude-sonnet-5-5": { "effortLevel": "high" }
+            }
+        });
+        assert_eq!(
+            claude_effort_from_settings(&settings, "").as_deref(),
+            Some("xhigh"),
+            "default model alias `opus` matches `claude-opus-5-5`"
+        );
+        assert_eq!(
+            claude_effort_from_settings(&settings, "sonnet").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            claude_effort_from_settings(&settings, "claude-opus-5-5").as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            claude_effort_from_settings(&settings, "haiku").as_deref(),
+            Some("medium"),
+            "unmatched model falls back to top-level effortLevel"
+        );
+        assert_eq!(
+            claude_effort_from_settings(&serde_json::json!({}), ""),
+            None
+        );
     }
 }

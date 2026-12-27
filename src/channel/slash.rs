@@ -45,10 +45,24 @@ impl ChannelApp {
     }
 
     /// Posts `/opt <member> [filter]`, discovering the CLI's options in the
-    /// background the first time (`--help`, plus an ACP probe for `agy`).
+    /// background the first time.
     pub(super) fn show_options(&mut self, member: &str, filter: &str) {
+        if self.discover_options(member, Some(filter.to_string())) {
+            self.say(format!("Reading @{member}'s options…"));
+        } else if self.state.members.contains_key(member) {
+            let text = options_listing(&self.state, member, filter);
+            self.state
+                .push_message("system", "", text, None, false, false);
+            self.save();
+        }
+    }
+
+    /// Reads a member's options in the background (`--help`, plus an ACP
+    /// probe for `agy`) unless they are cached; `OptionsReady` reports back
+    /// with `listing`. Returns whether discovery started.
+    pub(super) fn discover_options(&mut self, member: &str, listing: Option<String>) -> bool {
         let Some(m) = self.state.members.get(member) else {
-            return;
+            return false;
         };
         let acp = m.kind == crate::config::MemberKind::Agy;
         let command = m.command.clone();
@@ -56,18 +70,12 @@ impl ChannelApp {
         let need_flags = options::cached_flags(&argv).is_none();
         let need_session = acp && options::cached_session(&command).is_none();
         if !need_flags && !need_session {
-            let text = options_listing(&self.state, member, filter);
-            self.state
-                .push_message("system", "", text, None, false, false);
-            self.save();
-            return;
+            return false;
         }
-        self.say(format!("Reading @{member}'s options…"));
         let tx = self.bg_tx.clone();
         let channel = self.state.id.clone();
         let cwd = self.state.effective_cwd();
         let member = member.to_string();
-        let filter = filter.to_string();
         std::thread::spawn(move || {
             if need_flags {
                 options::flags(&argv);
@@ -80,11 +88,12 @@ impl ChannelApp {
                 channel,
                 RunnerEvent::OptionsReady {
                     member,
-                    filter,
+                    listing,
                     error,
                 },
             ));
         });
+        true
     }
 
     pub(super) fn run_slash(&mut self, cmdline: &str) {
@@ -299,20 +308,20 @@ impl ChannelApp {
             "effort" => {
                 let tokens: Vec<&str> = arg.split_whitespace().collect();
                 match tokens.as_slice() {
-                    [] => Ok(self.options_summary()),
+                    [] => {
+                        self.open_effort_picker(None);
+                        return;
+                    }
                     [who] => {
                         let who = who.trim_start_matches('@');
-                        match self.state.members.get(who) {
-                            Some(m) => {
-                                let key = options::effort_key(m.kind);
-                                self.show_options(who, key);
-                                return;
-                            }
-                            None => Err(anyhow::anyhow!("unknown member `{who}`")),
+                        if self.state.members.contains_key(who) {
+                            self.open_effort_picker(Some(who));
+                            return;
                         }
+                        Err(anyhow::anyhow!("unknown member `{who}`"))
                     }
                     [who, level] => self.state.set_effort(who, level),
-                    _ => Err(anyhow::anyhow!("usage: /effort <member> <level|default>")),
+                    _ => Err(anyhow::anyhow!("usage: /effort [member] [level|default]")),
                 }
             }
             "trace" | "thinking" | "tools" => {

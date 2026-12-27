@@ -153,10 +153,11 @@ pub enum RunnerEvent {
     Notice {
         text: String,
     },
-    /// Background `/opt` discovery finished; the catalog is in `options`' cache.
+    /// Background option discovery finished; the catalog is in `options`'
+    /// cache. `listing` is the `/opt` filter to post, `None` for the picker.
     OptionsReady {
         member: String,
-        filter: String,
+        listing: Option<String>,
         error: Option<String>,
     },
     Finished {

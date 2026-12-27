@@ -282,6 +282,13 @@ expect() {
     done
     echo "FAIL $2 (no \"$1\")"; screen; fail=1
 }
+gone() {
+    for _ in $(seq 1 24); do
+        if ! screen | grep -qF -- "$1"; then echo "ok   $2"; return; fi
+        sleep 0.25
+    done
+    echo "FAIL $2 (still \"$1\")"; screen; fail=1
+}
 key() { T send-keys -t s "$@"; sleep 0.6; }
 
 start ""
@@ -364,6 +371,11 @@ expect "claude[acceptEdits] perm=allow heard: [you]: NEED_PERM run cargo" "confi
 
 key '/model agy flash' Enter
 expect '@agy model set to `flash`' "/model switches agent model live"
+
+key '/effort' Enter
+expect "Effort · ↑↓ agent · ←→ level" "/effort opens the per-agent effort picker"
+key Escape
+gone "Effort · ↑↓ agent" "Esc closes the effort picker"
 
 key '/writer agy' Enter
 expect "Write baton handed to agy" "/writer hands write baton to agy"

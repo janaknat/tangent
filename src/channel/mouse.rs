@@ -26,6 +26,10 @@ impl ChannelApp {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.effort.open {
+                    self.on_click_effort(pos);
+                    return;
+                }
                 if self.switcher.open {
                     let query = self.switcher.query.clone();
                     let hit = self

@@ -366,15 +366,18 @@ pub(super) fn apply_runner_event(
         }
         RunnerEvent::OptionsReady {
             member,
-            filter,
+            listing,
             error,
         } => {
-            let mut text = options_listing(state, &member, &filter);
-            if let Some(e) = error {
-                text = format!("Couldn't read @{member}'s session options ({e})\n{text}");
+            // Picker discovery (`listing: None`) is handled in `drain_runner`.
+            if let Some(filter) = listing {
+                let mut text = options_listing(state, &member, &filter);
+                if let Some(e) = error {
+                    text = format!("Couldn't read @{member}'s session options ({e})\n{text}");
+                }
+                state.push_message("system", "", text, None, false, false);
+                out.save_now = true;
             }
-            state.push_message("system", "", text, None, false, false);
-            out.save_now = true;
         }
         RunnerEvent::Finished {
             member,
@@ -505,6 +508,16 @@ impl ChannelApp {
         let mut did_stream_checkpoint = false;
 
         for (cid, ev) in events {
+            // The picker reads the global option caches, whatever the channel.
+            if let RunnerEvent::OptionsReady {
+                member,
+                listing: None,
+                error,
+            } = ev
+            {
+                self.effort.discovered(&member, error);
+                continue;
+            }
             if cid == self.state.id {
                 let outcome =
                     apply_runner_event(&mut self.state, &mut self.running, &mut self.pending, ev);
