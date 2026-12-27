@@ -3,4 +3,6 @@
 
 pub mod options;
 pub mod runner;
+mod screen;
 pub mod state;
+pub mod vim;
