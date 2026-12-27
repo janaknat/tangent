@@ -2,6 +2,7 @@
 name = "tangent"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Slack-style multi-agent channel for coding agents"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
