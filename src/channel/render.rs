@@ -1,0 +1,1067 @@
+//! Frame layout, the status bar, help overlay and cursor placement.
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LayoutAreas {
+    pub(super) header: Rect,
+    pub(super) sidebar: Option<Rect>,
+    pub(super) sidebar_divider: Option<Rect>,
+    pub(super) main_msgs: Rect,
+    pub(super) main_input: Rect,
+    pub(super) thread_header: Option<Rect>,
+    pub(super) thread_msgs: Option<Rect>,
+    pub(super) thread_input: Option<Rect>,
+    pub(super) thread_footer: Option<Rect>,
+    pub(super) vim_header: Option<Rect>,
+    pub(super) vim_body: Option<Rect>,
+    pub(super) divider: Option<Rect>,
+    pub(super) status: Rect,
+}
+
+/// Layout when an embedded wide Vim session is open alongside `#tangent`:
+/// ~64% left (or top on narrow terminals) for Vim, ~36% right (or bottom) for chat.
+pub(super) fn compute_vim_layout(area: Rect, main_text_rows: u16) -> LayoutAreas {
+    let header = Rect::new(area.x, area.y, area.width, 1.min(area.height));
+    let status = Rect::new(
+        area.x,
+        area.bottom().saturating_sub(1),
+        area.width,
+        1.min(area.height),
+    );
+    let body_y = area.y + header.height;
+    let body_h = area.height.saturating_sub(header.height + status.height);
+    let body = Rect::new(area.x, body_y, area.width, body_h);
+    let mrows = main_text_rows.clamp(1, 5);
+
+    if body.width >= 100 {
+        let vim_w = (body.width * 64 / 100)
+            .max(52)
+            .min(body.width.saturating_sub(36));
+        let chat_w = body.width.saturating_sub(vim_w + 1);
+        let vim_col = Rect::new(body.x, body.y, vim_w, body.height);
+        let divider = Rect::new(body.x + vim_w, body.y, 1, body.height);
+        let chat_col = Rect::new(body.x + vim_w + 1, body.y, chat_w, body.height);
+
+        let vh = 1.min(vim_col.height);
+        let vim_header = Rect::new(vim_col.x, vim_col.y, vim_col.width, vh);
+        let vim_body = Rect::new(
+            vim_col.x,
+            vim_header.bottom(),
+            vim_col.width,
+            vim_col.height.saturating_sub(vh),
+        );
+
+        let max_in = chat_col
+            .height
+            .saturating_sub(2)
+            .max(2)
+            .min(chat_col.height);
+        let main_in_h = (mrows + 1).min(max_in);
+        let main_msgs = Rect::new(
+            chat_col.x,
+            chat_col.y,
+            chat_col.width,
+            chat_col.height.saturating_sub(main_in_h),
+        );
+        let main_input = Rect::new(chat_col.x, main_msgs.bottom(), chat_col.width, main_in_h);
+
+        LayoutAreas {
+            header,
+            main_msgs,
+            main_input,
+            vim_header: Some(vim_header),
+            vim_body: Some(vim_body),
+            divider: Some(divider),
+            status,
+            ..Default::default()
+        }
+    } else {
+        let vim_h = (body.height * 62 / 100)
+            .max(8)
+            .min(body.height.saturating_sub(6));
+        let chat_h = body.height.saturating_sub(vim_h);
+        let vim_row = Rect::new(body.x, body.y, body.width, vim_h);
+        let chat_row = Rect::new(body.x, body.y + vim_h, body.width, chat_h);
+
+        let vh = 1.min(vim_row.height);
+        let vim_header = Rect::new(vim_row.x, vim_row.y, vim_row.width, vh);
+        let vim_body = Rect::new(
+            vim_row.x,
+            vim_header.bottom(),
+            vim_row.width,
+            vim_row.height.saturating_sub(vh),
+        );
+
+        let max_in = chat_row
+            .height
+            .saturating_sub(2)
+            .max(2)
+            .min(chat_row.height);
+        let main_in_h = (mrows + 1).min(max_in);
+        let main_msgs = Rect::new(
+            chat_row.x,
+            chat_row.y,
+            chat_row.width,
+            chat_row.height.saturating_sub(main_in_h),
+        );
+        let main_input = Rect::new(chat_row.x, main_msgs.bottom(), chat_row.width, main_in_h);
+
+        LayoutAreas {
+            header,
+            main_msgs,
+            main_input,
+            vim_header: Some(vim_header),
+            vim_body: Some(vim_body),
+            divider: None,
+            status,
+            ..Default::default()
+        }
+    }
+}
+
+/// Focus-weighted Main ↔ Thread split: ~65% to the focused pane and ~35% to
+/// the unfocused pane, keeping side-by-side usable down to 96 columns even
+/// while the vertical sidebar stays open.
+pub(super) fn split_main_thread_widths(body_width: u16, thread_focused: bool) -> (u16, u16) {
+    let secondary = (body_width * 35 / 100)
+        .max(32)
+        .min(body_width.saturating_sub(36));
+    let primary = body_width.saturating_sub(secondary + 1);
+    if thread_focused {
+        (secondary, primary)
+    } else {
+        (primary, secondary)
+    }
+}
+
+pub(super) fn compute_layout(
+    area: Rect,
+    has_thread: bool,
+    thread_focused: bool,
+    main_text_rows: u16,
+    thread_text_rows: u16,
+) -> LayoutAreas {
+    let header = Rect::new(area.x, area.y, area.width, 1.min(area.height));
+    let status = Rect::new(
+        area.x,
+        area.bottom().saturating_sub(1),
+        area.width,
+        1.min(area.height),
+    );
+    let body_y = area.y + header.height;
+    let body_h = area.height.saturating_sub(header.height + status.height);
+    let body = Rect::new(area.x, body_y, area.width, body_h);
+    let mrows = main_text_rows.clamp(1, 5);
+    let trows = thread_text_rows.clamp(1, 5);
+
+    if !has_thread {
+        let max_in = body.height.saturating_sub(2).max(2).min(body.height);
+        let input_h = (mrows + 1).min(max_in);
+        let msgs_h = body.height.saturating_sub(input_h);
+        return LayoutAreas {
+            header,
+            main_msgs: Rect::new(body.x, body.y, body.width, msgs_h),
+            main_input: Rect::new(body.x, body.y + msgs_h, body.width, input_h),
+            status,
+            ..Default::default()
+        };
+    }
+
+    if body.width >= 96 {
+        let (main_w, thread_w) = split_main_thread_widths(body.width, thread_focused);
+        let main_col = Rect::new(body.x, body.y, main_w, body.height);
+        let divider = Rect::new(body.x + main_w, body.y, 1, body.height);
+        let thread_col = Rect::new(body.x + main_w + 1, body.y, thread_w, body.height);
+
+        // The thread column ends in a one-row footer. Leave a matching blank
+        // row under main's input so both input boxes share a bottom line.
+        let tf = if body.height > 5 { 1 } else { 0 };
+        let main_avail = main_col.height.saturating_sub(tf);
+        let max_main_in = main_avail.saturating_sub(2).max(2).min(main_avail);
+        let main_in_h = (mrows + 1).min(max_main_in);
+        let main_msgs = Rect::new(
+            main_col.x,
+            main_col.y,
+            main_col.width,
+            main_avail.saturating_sub(main_in_h),
+        );
+        let main_input = Rect::new(main_col.x, main_msgs.bottom(), main_col.width, main_in_h);
+
+        let th = 1.min(thread_col.height);
+        let avail_t = thread_col.height.saturating_sub(th + tf);
+        let max_tin = avail_t.saturating_sub(3).max(2).min(avail_t);
+        let tin = (trows + 1).min(max_tin);
+        let tmsgs_h = avail_t.saturating_sub(tin);
+        let thread_header = Rect::new(thread_col.x, thread_col.y, thread_col.width, th);
+        let thread_msgs = Rect::new(
+            thread_col.x,
+            thread_header.bottom(),
+            thread_col.width,
+            tmsgs_h,
+        );
+        let thread_input = Rect::new(thread_col.x, thread_msgs.bottom(), thread_col.width, tin);
+        let thread_footer =
+            (tf > 0).then(|| Rect::new(thread_col.x, thread_input.bottom(), thread_col.width, tf));
+
+        LayoutAreas {
+            header,
+            main_msgs,
+            main_input,
+            thread_header: Some(thread_header),
+            thread_msgs: Some(thread_msgs),
+            thread_input: Some(thread_input),
+            thread_footer,
+            divider: Some(divider),
+            status,
+            ..Default::default()
+        }
+    } else {
+        let thread_h = (body.height * 45 / 100)
+            .max(6)
+            .min(body.height.saturating_sub(6));
+        let main_h = body.height.saturating_sub(thread_h);
+        let main_row = Rect::new(body.x, body.y, body.width, main_h);
+        let thread_row = Rect::new(body.x, body.y + main_h, body.width, thread_h);
+
+        let max_main_in = main_row
+            .height
+            .saturating_sub(2)
+            .max(2)
+            .min(main_row.height);
+        let main_in_h = (mrows + 1).min(max_main_in);
+        let main_msgs = Rect::new(
+            main_row.x,
+            main_row.y,
+            main_row.width,
+            main_row.height.saturating_sub(main_in_h),
+        );
+        let main_input = Rect::new(main_row.x, main_msgs.bottom(), main_row.width, main_in_h);
+
+        let th = 1.min(thread_row.height);
+        let tf = if thread_row.height > 4 { 1 } else { 0 };
+        let avail_t = thread_row.height.saturating_sub(th + tf);
+        let max_tin = avail_t.saturating_sub(2).max(2).min(avail_t);
+        let tin = (trows + 1).min(max_tin);
+        let tmsgs_h = avail_t.saturating_sub(tin);
+        let thread_header = Rect::new(thread_row.x, thread_row.y, thread_row.width, th);
+        let thread_msgs = Rect::new(
+            thread_row.x,
+            thread_header.bottom(),
+            thread_row.width,
+            tmsgs_h,
+        );
+        let thread_input = Rect::new(thread_row.x, thread_msgs.bottom(), thread_row.width, tin);
+        let thread_footer =
+            (tf > 0).then(|| Rect::new(thread_row.x, thread_input.bottom(), thread_row.width, tf));
+
+        LayoutAreas {
+            header,
+            main_msgs,
+            main_input,
+            thread_header: Some(thread_header),
+            thread_msgs: Some(thread_msgs),
+            thread_input: Some(thread_input),
+            thread_footer,
+            divider: None,
+            status,
+            ..Default::default()
+        }
+    }
+}
+
+/// The colour that identifies `name` everywhere it shows up: header pill,
+/// name, rail, spinners, tool rows, `Running:` segment and `@mentions`.
+/// Status colours (✓ green, ✗ red) stay fixed regardless of who acted.
+pub(super) fn member_color(state: &ChannelState, name: &str) -> Color {
+    match name {
+        "you" => Color::Indexed(75),
+        "system" => Color::DarkGray,
+        "claude" => Color::Yellow,
+        "gemini" | "agy" => Color::Cyan,
+        _ => {
+            // Give dynamically added instances (e.g. `@ramanujan`, `@youyou`) a
+            // distinct color from the default `@claude`/`@gemini` seats.
+            const PALETTE: &[Color] = &[
+                Color::Magenta,
+                Color::Green,
+                Color::LightBlue,
+                Color::LightMagenta,
+                Color::LightGreen,
+                Color::LightYellow,
+                Color::LightCyan,
+            ];
+            if state.members.contains_key(name) {
+                let hash = name.bytes().fold(0usize, |acc, b| {
+                    acc.wrapping_mul(31).wrapping_add(b as usize)
+                });
+                PALETTE[hash % PALETTE.len()]
+            } else {
+                Color::Green
+            }
+        }
+    }
+}
+
+pub(super) fn truncate_chars(s: &str, max: usize) -> String {
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(max).collect();
+    if it.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+pub(super) fn fmt_dur_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        let secs = ms as f64 / 1000.0;
+        if secs < 10.0 {
+            format!("{secs:.1}s")
+        } else {
+            format!("{}s", secs.round() as u64)
+        }
+    }
+}
+
+pub(super) trait RenderInto {
+    fn render_into(self, area: Rect, buf: &mut ratatui::buffer::Buffer);
+}
+
+impl<'a> RenderInto for Paragraph<'a> {
+    fn render_into(self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        use ratatui::widgets::Widget;
+        self.render(area, buf);
+    }
+}
+
+impl ChannelApp {
+    pub(super) fn sidebar_visible(&self, term_width: u16) -> bool {
+        if term_width < 90 {
+            return false;
+        }
+        match self.sidebar_override {
+            Some(v) => v,
+            None => self.open_order.len() > 1,
+        }
+    }
+
+    pub(super) fn toggle_sidebar(&mut self) {
+        let cur = self.sidebar_visible(self.areas.header.width.max(120));
+        self.sidebar_override = Some(!cur);
+        self.say(if !cur {
+            "Sidebar shown (C-\\ b to hide)"
+        } else {
+            "Sidebar hidden (C-\\ b to show)"
+        });
+    }
+
+    pub(super) fn draw(&mut self, f: &mut ratatui::Frame) {
+        let area = f.area();
+        let has_vim = self.vim.is_some();
+        let has_thread = !has_vim && self.open_thread.is_some();
+        let show_sidebar = self.sidebar_visible(area.width);
+        let thread_focused = has_thread
+            && (self.focus == Focus::Thread
+                || (self.focus == Focus::Dispatch && self.dispatch_prev_focus == Focus::Thread));
+
+        // Keep the vertical sidebar open alongside Main, Thread, and Vim so
+        // multi-channel status stays glanceable at all times.
+        let inner_area = if show_sidebar {
+            let rx = SIDEBAR_WIDTH + 1;
+            Rect::new(
+                area.x + rx,
+                area.y,
+                area.width.saturating_sub(rx),
+                area.height,
+            )
+        } else {
+            area
+        };
+
+        let (main_w, thread_w) = if has_vim && inner_area.width >= 100 {
+            let vw = (inner_area.width * 64 / 100)
+                .max(52)
+                .min(inner_area.width.saturating_sub(36));
+            (inner_area.width.saturating_sub(vw + 1), 0)
+        } else if has_thread && inner_area.width >= 96 {
+            split_main_thread_widths(inner_area.width, thread_focused)
+        } else {
+            (inner_area.width, inner_area.width)
+        };
+        let (_, mprompt_w) = self.main_prompt_spans();
+        let (mwrapped, _, _) = wrap_input_lines(
+            mprompt_w,
+            &self.main_input.text,
+            self.main_input.cursor,
+            main_w as usize,
+        );
+        self.areas = if has_vim {
+            compute_vim_layout(inner_area, mwrapped.len() as u16)
+        } else {
+            let (twrapped, _, _) = wrap_input_lines(
+                3,
+                &self.thread_input.text,
+                self.thread_input.cursor,
+                thread_w as usize,
+            );
+            compute_layout(
+                inner_area,
+                has_thread,
+                thread_focused,
+                mwrapped.len() as u16,
+                twrapped.len() as u16,
+            )
+        };
+        self.areas.header = Rect::new(area.x, area.y, area.width, 1.min(area.height));
+        self.areas.status = Rect::new(
+            area.x,
+            area.bottom().saturating_sub(1),
+            area.width,
+            1.min(area.height),
+        );
+        if show_sidebar {
+            let body_y = area.y + self.areas.header.height;
+            let body_h = area
+                .height
+                .saturating_sub(self.areas.header.height + self.areas.status.height);
+            self.areas.sidebar = Some(Rect::new(area.x, body_y, SIDEBAR_WIDTH, body_h));
+            self.areas.sidebar_divider = Some(Rect::new(area.x + SIDEBAR_WIDTH, body_y, 1, body_h));
+        }
+        self.msg_hits.clear();
+        self.trace_hits.clear();
+        self.header_hits.clear();
+        self.threads_btn_hit = None;
+        self.live_strip_hits.clear();
+        self.chan_pill_hit = None;
+        self.dnd_hit = None;
+        self.dispatch_badge_hit = None;
+        self.sidebar_chan_hits.clear();
+        self.sidebar_thread_hits.clear();
+        self.sidebar_new_hit = None;
+        self.dispatch_hits.clear();
+        self.switcher.hits.clear();
+        self.thread_switcher.hits.clear();
+        self.thread_post_hit = None;
+        self.thread_close_hit = None;
+        self.vim_close_hit = None;
+        self.vim_tangerine_hit = None;
+        self.tangerine.rect = None;
+        self.tangerine.promote_hit = None;
+        self.checkbox_hit = None;
+        self.mention_hits.clear();
+        self.slash_hits.clear();
+        self.perm_hits.clear();
+        self.question_hits.clear();
+        if self.slash_dismissed {
+            let input = match self.focus {
+                Focus::Main => Some(&self.main_input),
+                Focus::Thread => Some(&self.thread_input),
+                Focus::Vim | Focus::Tangerine | Focus::Dispatch => None,
+            };
+            if input.and_then(slash_query).is_none() {
+                self.slash_dismissed = false;
+            }
+        }
+        // Forget an Esc-dismissal once the cursor leaves that `@token`.
+        if let Some((focus, at)) = self.mention_dismissed {
+            let input = match focus {
+                Focus::Main => Some(&self.main_input),
+                Focus::Thread => Some(&self.thread_input),
+                Focus::Vim | Focus::Tangerine | Focus::Dispatch => None,
+            };
+            if focus != self.focus || input.and_then(mention_query).map(|(a, _)| a) != Some(at) {
+                self.mention_dismissed = None;
+            }
+        }
+
+        let has_perm = !self.perm_queue.is_empty();
+        let perm_in_thread = self
+            .perm_queue
+            .front()
+            .is_some_and(|r| r.thread_root.is_some() && r.thread_root == self.open_thread);
+        let perm_h = self.perm_queue.front().map_or(0u16, |r| {
+            let has_reason = !r.reason.is_empty() && r.reason != r.summary;
+            let choices = if r.can_always { 3 } else { 2 };
+            // rule (1) + header (1) + optional reason (0/1) + question (1) + choices (2/3)
+            3 + u16::from(has_reason) + choices
+        });
+
+        let question_in_thread = !has_perm
+            && self
+                .question_queue
+                .front()
+                .is_some_and(|r| r.thread_root.is_some() && r.thread_root == self.open_thread);
+        let question_h = if !has_perm
+            && let Some(req) = self.question_queue.front()
+            && let Some(q) = req.questions.get(self.question_ui.q_idx)
+        {
+            let opt_rows = (q.options.len() + 1).min(8) as u16;
+            // rule (1) + header (1) + question (1) + options + other + optional multi-select bar
+            3 + opt_rows + u16::from(q.multi_select)
+        } else {
+            0
+        };
+
+        let inline_in_thread = if has_perm {
+            perm_in_thread
+        } else {
+            question_in_thread
+        };
+        let inline_h = if has_perm { perm_h } else { question_h };
+
+        let (main_msgs_area, main_perm_area) = if inline_h > 0 && !inline_in_thread {
+            let m = self.areas.main_msgs;
+            let total_h = m.height + self.areas.main_input.height;
+            let ph = inline_h.min(total_h);
+            let mh = total_h.saturating_sub(ph);
+            (
+                Rect::new(m.x, m.y, m.width, mh),
+                Some(Rect::new(m.x, m.y + mh, m.width, ph)),
+            )
+        } else {
+            (self.areas.main_msgs, None)
+        };
+
+        self.draw_header(f, self.areas.header);
+        if let Some(sb) = self.areas.sidebar {
+            self.draw_sidebar(f, sb);
+        }
+        if let Some(sd) = self.areas.sidebar_divider {
+            let buf = f.buffer_mut();
+            for y in sd.y..sd.bottom() {
+                buf[(sd.x, y)]
+                    .set_symbol("│")
+                    .set_style(Style::default().fg(Color::DarkGray));
+            }
+        }
+        if has_vim {
+            if let Some(vh) = self.areas.vim_header {
+                self.draw_vim_header(f, vh);
+            }
+            if let Some(vb) = self.areas.vim_body {
+                if let Some(v) = &mut self.vim {
+                    v.resize(vb.height, vb.width);
+                }
+                if self.tangerine.open {
+                    self.draw_vim_with_inline_tangerine(f, vb);
+                } else if let Some(v) = &self.vim {
+                    screen::draw_screen(v.screen(), vb, f.buffer_mut());
+                }
+            }
+        }
+        let (main_msgs_area, live_strip_area) =
+            if main_perm_area.is_none() && self.running.len() >= 2 && main_msgs_area.height >= 4 {
+                let rows =
+                    (self.running.len().min(5) as u16).min(main_msgs_area.height.saturating_sub(3));
+                if rows > 0 {
+                    let sh = rows + 1;
+                    let mh = main_msgs_area.height.saturating_sub(sh);
+                    (
+                        Rect::new(main_msgs_area.x, main_msgs_area.y, main_msgs_area.width, mh),
+                        Some(Rect::new(
+                            main_msgs_area.x,
+                            main_msgs_area.y + mh,
+                            main_msgs_area.width,
+                            sh,
+                        )),
+                    )
+                } else {
+                    (main_msgs_area, None)
+                }
+            } else {
+                (main_msgs_area, None)
+            };
+        self.draw_main_messages(f, main_msgs_area);
+        if let Some(la) = live_strip_area {
+            self.draw_live_strip(f, la);
+        }
+        if let Some(pa) = main_perm_area {
+            if has_perm {
+                self.draw_inline_permission(f, pa);
+            } else {
+                self.draw_inline_question(f, pa);
+            }
+        } else {
+            self.draw_main_input(f, self.areas.main_input);
+        }
+
+        if let Some(d) = self.areas.divider {
+            let buf = f.buffer_mut();
+            for y in d.y..d.bottom() {
+                buf[(d.x, y)]
+                    .set_symbol("│")
+                    .set_style(Style::default().fg(Color::DarkGray));
+            }
+        }
+        if !has_vim && let Some(root_id) = self.open_thread {
+            if let Some(h) = self.areas.thread_header {
+                self.draw_thread_header(f, h);
+            }
+            if let Some(m) = self.areas.thread_msgs {
+                let (t_msgs_area, t_perm_area) = if inline_h > 0 && inline_in_thread {
+                    let in_h = self.areas.thread_input.map_or(0, |r| r.height);
+                    let ft_h = self.areas.thread_footer.map_or(0, |r| r.height);
+                    let total_h = m.height + in_h + ft_h;
+                    let ph = inline_h.min(total_h);
+                    let mh = total_h.saturating_sub(ph);
+                    (
+                        Rect::new(m.x, m.y, m.width, mh),
+                        Some(Rect::new(m.x, m.y + mh, m.width, ph)),
+                    )
+                } else {
+                    (m, None)
+                };
+                self.draw_thread_messages(f, t_msgs_area, root_id);
+                if let Some(pa) = t_perm_area {
+                    if has_perm {
+                        self.draw_inline_permission(f, pa);
+                    } else {
+                        self.draw_inline_question(f, pa);
+                    }
+                } else {
+                    if let Some(i) = self.areas.thread_input {
+                        self.draw_thread_input(f, i);
+                    }
+                    if let Some(ft) = self.areas.thread_footer {
+                        self.draw_thread_footer(f, ft);
+                    }
+                }
+            }
+        }
+        self.draw_status(f, self.areas.status);
+        if self.help {
+            self.draw_help(f, area);
+        } else if self.switcher.open {
+            self.draw_channel_switcher(f, area);
+        } else if self.focus == Focus::Dispatch {
+            self.draw_dispatch_modal(f, area);
+        } else if self.thread_switcher.open {
+            self.draw_thread_list(f, area);
+        } else {
+            if !self.dnd {
+                self.draw_dispatch_toast(f, area);
+            }
+            if self.perm_queue.is_empty() && self.question_queue.is_empty() {
+                self.draw_slash_popup(f, area);
+                self.draw_mention_popup(f, area);
+                self.place_cursor(f);
+            }
+        }
+    }
+
+    pub(super) fn draw_status(&self, f: &mut ratatui::Frame, area: Rect) {
+        let tools_tag = if self.tools_expanded {
+            " [trace: full]"
+        } else {
+            ""
+        };
+        let (text, style): (Line<'static>, Style) = if self.stop_picker && !self.running.is_empty()
+        {
+            let mut spans = vec![Span::styled(
+                " Stop: ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )];
+            for (key, name) in self.stop_picker_choices() {
+                spans.push(Span::styled(
+                    format!("[{key}] "),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    format!("@{name}  "),
+                    Style::default()
+                        .fg(member_color(&self.state, &name))
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            spans.push(Span::styled(
+                "[a] all  ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                "· Esc keep running",
+                Style::default().fg(Color::DarkGray),
+            ));
+            (Line::from(spans), Style::default().fg(Color::Gray))
+        } else if self.focus == Focus::Dispatch {
+            let is_q = self
+                .active_dispatch_index()
+                .is_some_and(|i| self.dispatches[i].is_question());
+            let hint = if is_q {
+                " TANGERINE HUD · a/s/d/f: pick · o: other · j: jump · l/Esc: later"
+            } else {
+                " TANGERINE HUD · y: yes · a: always · n: no · j: jump · l/Esc: later"
+            };
+            (hint.into(), Style::default().fg(TANGERINE_COLOR))
+        } else if let Some(req) = self.perm_queue.front() {
+            (
+                format!(
+                    " @{} asks permission for {} · y: yes · a: always · n: no · ↑↓ · Enter · Esc",
+                    req.member, req.tool_name
+                )
+                .into(),
+                Style::default().fg(Color::Gray),
+            )
+        } else if let Some(qreq) = self.question_queue.front() {
+            let hint = if self.question_ui.typing_other {
+                format!(
+                    " @{} asks · type answer · Enter send · Esc back",
+                    qreq.member
+                )
+            } else if qreq
+                .questions
+                .get(self.question_ui.q_idx)
+                .is_some_and(|q| q.multi_select)
+            {
+                format!(
+                    " @{} asks · a/s/d/f or Space toggle · o: other · Enter submit · Esc dismiss",
+                    qreq.member
+                )
+            } else {
+                format!(
+                    " @{} asks · a/s/d/f pick · o: other · ↑↓ · Enter · Esc dismiss",
+                    qreq.member
+                )
+            };
+            (hint.into(), Style::default().fg(Color::Gray))
+        } else if self.prefix_armed {
+            let pfx = if self.keys.prefix_label.is_empty() {
+                "C-\\"
+            } else {
+                &self.keys.prefix_label
+            };
+            (
+                format!(
+                    " {pfx} … (]: next ch · [: prev ch · -: last ch · j: attention · k: channels · a: HUD · t: Tangerine · ?: help)"
+                )
+                .into(),
+                Style::default().fg(Color::Yellow),
+            )
+        } else if let Some((n, _)) = &self.notice {
+            (format!(" {n}").into(), Style::default().fg(Color::Cyan))
+        } else if !self.running.is_empty() {
+            // One segment per running agent, each in that agent's colour.
+            let mut spans = vec![Span::raw(" Running: ")];
+            for (i, (n, r)) in self.running.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(", "));
+                }
+                let phase = match &r.tool {
+                    Some(t) => {
+                        let (verb, _) = tool_verb(t, false);
+                        format!(": {verb}")
+                    }
+                    None if r.thinking => ": thinking".into(),
+                    None => String::new(),
+                };
+                spans.push(Span::styled(
+                    format!("@{n}{phase} ({}s)", r.started.elapsed().as_secs()),
+                    Style::default().fg(member_color(&self.state, n)),
+                ));
+            }
+            let esc_hint = if self.running.len() >= 2 {
+                "Esc pick stop"
+            } else {
+                "Esc stops"
+            };
+            let steer_hint = if self.keys.send_immediately_label.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} send immediately", self.keys.send_immediately_label)
+            };
+            spans.push(Span::styled(
+                format!("{steer_hint} · {esc_hint}{tools_tag}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+            (Line::from(spans), Style::default().fg(Color::Gray))
+        } else if !self.pending.is_empty() {
+            let reason = self
+                .cross_writer_wait_label()
+                .map(|w| format!(" · {w}"))
+                .unwrap_or_else(|| " behind single-writer lock".into());
+            (
+                format!(
+                    " {} turn(s) queued{reason} · Esc stops{tools_tag}",
+                    self.pending.len()
+                )
+                .into(),
+                Style::default().fg(Color::Gray),
+            )
+        } else if !self.state.queued_inputs.is_empty() {
+            // Nothing running here but messages are parked: say why instead of
+            // falling through to the idle hint.
+            let wait = self
+                .cross_writer_wait_label()
+                .map(|w| format!(" · {w}"))
+                .unwrap_or_default();
+            (
+                format!(
+                    " {} queued{wait} · ↑ to edit{tools_tag}",
+                    self.state.queued_inputs.len()
+                )
+                .into(),
+                Style::default().fg(TANGERINE_COLOR),
+            )
+        } else if self.focus == Focus::Vim {
+            let pfx = if self.keys.prefix_label.is_empty() {
+                "C-\\"
+            } else {
+                &self.keys.prefix_label
+            };
+            let tang = if self.keys.tangerine_label.is_empty() {
+                format!("{pfx} t")
+            } else {
+                format!("{pfx} t / {}", self.keys.tangerine_label)
+            };
+            let msg = if self.vim.as_ref().is_some_and(VimSession::vim_active) {
+                format!(" VIM · {tang}: Tangerine · Tab (Normal): chat · :q back to shell")
+            } else {
+                format!(" SHELL · {tang}: Tangerine · {pfx} Tab: chat · exit closes")
+            };
+            (msg.into(), Style::default().fg(Color::DarkGray))
+        } else if self.focus == Focus::Tangerine {
+            (
+                " TANGERINE · Enter: ask · >>: move to #tangent · Esc: back".into(),
+                Style::default().fg(TANGERINE_COLOR),
+            )
+        } else {
+            let mut hints: Vec<String> = Vec::new();
+            if !self.keys.channels_label.is_empty() {
+                hints.push(format!("{} channels", self.keys.channels_label));
+            }
+            hints.push("@ mentions".into());
+            hints.push("/ commands".into());
+            if !self.keys.trace_label.is_empty() {
+                hints.push(format!("{} trace", self.keys.trace_label));
+            }
+            (
+                format!(" {}{tools_tag}", hints.join(" · ")).into(),
+                Style::default().fg(Color::DarkGray),
+            )
+        };
+        let mode_key_suffix = if self.keys.cycle_mode_label.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.keys.cycle_mode_label)
+        };
+        let (mode_name, mode_style) = match self.state.permission_policy {
+            PermissionPolicy::AcceptEdits => ("accept-edits", Style::default().fg(Color::Gray)),
+            PermissionPolicy::Auto => (
+                "auto",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            PermissionPolicy::Yolo => (
+                "yolo",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+        };
+        let mode_label = format!(" mode: {mode_name}{mode_key_suffix} ");
+        let mode_w = UnicodeWidthStr::width(mode_label.as_str()) as u16;
+        if area.width > mode_w + 8 {
+            let left_area = Rect::new(area.x, area.y, area.width - mode_w, 1);
+            let right_area = Rect::new(area.right() - mode_w, area.y, mode_w, 1);
+            f.render_widget(Paragraph::new(text).style(style), left_area);
+            f.render_widget(
+                Paragraph::new(Span::styled(mode_label, mode_style)),
+                right_area,
+            );
+        } else {
+            f.render_widget(Paragraph::new(text).style(style), area);
+        }
+    }
+
+    pub(super) fn draw_help(&self, f: &mut ratatui::Frame, area: Rect) {
+        let pfx = if self.keys.prefix_label.is_empty() {
+            "C-\\"
+        } else {
+            self.keys.prefix_label.as_str()
+        };
+        let key_pair = |primary: &str, fallback: &str| -> String {
+            match (primary.is_empty(), fallback.is_empty()) {
+                (true, true) => "(unbound)".into(),
+                (true, false) => fallback.into(),
+                (false, true) => primary.into(),
+                (false, false) => format!("{primary} / {fallback}"),
+            }
+        };
+        let next_ch = key_pair(&self.keys.next_channel_label, &format!("{pfx} ]"));
+        let prev_ch = key_pair(&self.keys.prev_channel_label, &format!("{pfx} ["));
+        let last_ch = key_pair(&self.keys.last_channel_label, &format!("{pfx} -"));
+        let ch_sw = key_pair(&self.keys.channels_label, &format!("{pfx} k"));
+        let th_sw = key_pair(&self.keys.threads_label, &format!("{pfx} l"));
+        let hud_key = key_pair(&self.keys.tangerine_label, &format!("{pfx} a"));
+        let tang_key = key_pair(&self.keys.tangerine_label, &format!("{pfx} t"));
+        let mode_key = key_pair(&self.keys.cycle_mode_label, "");
+        let trace_key = key_pair(&self.keys.trace_label, "");
+        let steer_key = key_pair(&self.keys.send_immediately_label, "/steer");
+
+        let lines = vec![
+            Line::from(" Engineering Team & Commands"),
+            Line::from(""),
+            Line::from(" /add <claude|gemini> [--model M]  spawn auto-named agent instance"),
+            Line::from(" /add <name> [claude|gemini] [--model M]  add custom-named agent"),
+            Line::from(" /remove <name>              remove an added agent from this channel"),
+            Line::from(" /writer <name>              hand single-writer edit baton to one agent"),
+            Line::from(" /default <name|last|all>    choose where unmentioned messages go"),
+            Line::from(" /permissions <accept-edits|auto|yolo>"),
+            Line::from("                             set writer tool-approval mode"),
+            Line::from(" /model <member> <M>         switch an agent's model (or `default`)"),
+            Line::from(" /opt <member> [filter]      list every option that agent's CLI supports"),
+            Line::from(" /opt <member> <key> <v>     set an option (`default` clears it)"),
+            Line::from(
+                " /effort <member> <level>    reasoning effort (claude effort / agy thought_level)",
+            ),
+            Line::from(format!(
+                " /trace [on|off]             toggle full thinking & tool trace ({trace_key})"
+            )),
+            Line::from(" /sh (or /term)              open wide interactive shell (vi auto-hooked)"),
+            Line::from(format!(
+                " {tang_key:<27} open inline Tangerine panel in shell or Vim"
+            )),
+            Line::from(" /open <member>              pop into native agy/claude TUI on demand"),
+            Line::from(" @claude @gemini @all        route a single message explicitly"),
+            Line::from(""),
+            Line::from(" Multi-Channel & Tangerine HUD"),
+            Line::from(" /new [name] [--worktree | dir]  open a new persistent channel"),
+            Line::from(" /rename <name> · /done      rename or archive active channel"),
+            Line::from(format!(" {next_ch:<27} next open channel (wraps)")),
+            Line::from(format!(" {prev_ch:<27} previous open channel (wraps)")),
+            Line::from(format!(" {last_ch:<27} toggle last visited channel")),
+            Line::from(format!(
+                " {pfx} j{:<23} jump to next channel needing attention",
+                ""
+            )),
+            Line::from(format!(
+                " {ch_sw:<27} fuzzy channel switcher & archived list"
+            )),
+            Line::from(format!(
+                " {pfx} b / /sidebar{:<13} toggle channels & threads sidebar",
+                ""
+            )),
+            Line::from(format!(
+                " {hud_key:<27} attend Tangerine HUD dispatch (y/a/n/j/l)"
+            )),
+            Line::from(format!(
+                " {pfx} d / /dnd{:<17} toggle Do Not Disturb for HUD toasts",
+                ""
+            )),
+            Line::from(" ↑ (on empty input)          edit/drop queued follow-up (or history)"),
+            Line::from(""),
+            Line::from(" Keys & Mouse  (customize under [channel.keys] in config.toml)"),
+            Line::from(" Click message               open Slack thread on that message"),
+            Line::from(" Tab                         switch focus between main and split pane"),
+            Line::from(format!(
+                " {mode_key:<27} cycle permission mode (accept-edits/auto/yolo)"
+            )),
+            Line::from(format!(
+                " {trace_key:<27} expand / collapse thinking & full tool details"
+            )),
+            Line::from(
+                " >> text / << text           start thread in main / send to main in thread",
+            ),
+            Line::from(format!(
+                " Ctrl+Enter / {pfx} Enter{:<6} same as >> / <<",
+                ""
+            )),
+            Line::from(" Ctrl-S (in thread)          toggle 'Send to main channel also'"),
+            Line::from(" PageUp / PageDown / wheel   scroll timeline"),
+            Line::from(format!(" {steer_key:<27} send immediately mid-turn")),
+            Line::from(
+                " Esc / /stop [member|all]    stop running agent (1-key picker when 2+ running)",
+            ),
+            Line::from(" Ctrl-C                      stop running agents (or clear input)"),
+            Line::from(format!(
+                " {th_sw:<27} searchable threads switcher (j/k, / search)"
+            )),
+            Line::from(" /thread N                   open thread #N (also any reply in it)"),
+            Line::from(format!(
+                " {pfx} p / /post{:<16} post thread's latest answer to main",
+                ""
+            )),
+            Line::from(" /exit (or /close)           close active thread or channel"),
+            Line::from(" Ctrl-Q / /quit              save all channels and quit tangent"),
+        ];
+        let w = 78.min(area.width);
+        let h = (lines.len() as u16 + 2).min(area.height);
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" tangent help "),
+            ),
+            rect,
+        );
+    }
+
+    pub(super) fn place_cursor(&self, f: &mut ratatui::Frame) {
+        match self.focus {
+            Focus::Main => {
+                let area = self.areas.main_input;
+                let text_rows = area.height.saturating_sub(1) as usize;
+                if text_rows > 0 && area.width > 0 {
+                    let (_, prompt_w) = self.main_prompt_spans();
+                    let (_, cur_row, cur_col) = wrap_input_lines(
+                        prompt_w,
+                        &self.main_input.text,
+                        self.main_input.cursor,
+                        area.width as usize,
+                    );
+                    let scroll = cur_row.saturating_sub(text_rows.saturating_sub(1));
+                    let vis_row = cur_row.saturating_sub(scroll) as u16;
+                    let col = (cur_col as u16).min(area.width.saturating_sub(1));
+                    f.set_cursor_position(Position::new(area.x + col, area.y + 1 + vis_row));
+                }
+            }
+            Focus::Thread => {
+                if let Some(area) = self.areas.thread_input {
+                    let text_rows = area.height.saturating_sub(1) as usize;
+                    if text_rows > 0 && area.width > 0 {
+                        let (_, cur_row, cur_col) = wrap_input_lines(
+                            3,
+                            &self.thread_input.text,
+                            self.thread_input.cursor,
+                            area.width as usize,
+                        );
+                        let scroll = cur_row.saturating_sub(text_rows.saturating_sub(1));
+                        let vis_row = cur_row.saturating_sub(scroll) as u16;
+                        let col = (cur_col as u16).min(area.width.saturating_sub(1));
+                        f.set_cursor_position(Position::new(area.x + col, area.y + 1 + vis_row));
+                    }
+                }
+            }
+            Focus::Vim => {
+                if let Some(vb) = self.areas.vim_body
+                    && let Some(v) = &self.vim
+                {
+                    let (row, col) = v.cursor_position();
+                    if row < vb.height && col < vb.width {
+                        f.set_cursor_position(Position::new(vb.x + col, vb.y + row));
+                    }
+                }
+            }
+            Focus::Tangerine => {
+                if let Some(rect) = self.tangerine.rect {
+                    let to_main = self.tangerine.input.text.trim_start().starts_with(">>");
+                    let lead: u16 = if to_main { 11 } else { 6 }; // "▎ → main > " vs "▎ ✦ > "
+                    let col = (lead + self.tangerine.input.cursor as u16)
+                        .min(rect.width.saturating_sub(1));
+                    f.set_cursor_position(Position::new(rect.x + col, self.tangerine.input_y));
+                }
+            }
+            Focus::Dispatch => {}
+        }
+    }
+}

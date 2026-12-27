@@ -1,0 +1,407 @@
+//! Mouse handling.
+
+use super::*;
+
+impl ChannelApp {
+    pub(super) fn on_mouse(&mut self, m: MouseEvent) {
+        let pos = Position::new(m.column, m.row);
+        self.hover = Some(pos);
+        match m.kind {
+            MouseEventKind::ScrollUp => {
+                if self.tangerine.open && self.tangerine.rect.is_some_and(|r| r.contains(pos)) {
+                    self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_add(3);
+                } else if self.areas.thread_msgs.is_some_and(|r| r.contains(pos)) {
+                    self.thread_scroll_up = self.thread_scroll_up.saturating_add(3);
+                } else {
+                    self.main_scroll_up = self.main_scroll_up.saturating_add(3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.tangerine.open && self.tangerine.rect.is_some_and(|r| r.contains(pos)) {
+                    self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_sub(3);
+                } else if self.areas.thread_msgs.is_some_and(|r| r.contains(pos)) {
+                    self.thread_scroll_up = self.thread_scroll_up.saturating_sub(3);
+                } else {
+                    self.main_scroll_up = self.main_scroll_up.saturating_sub(3);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.switcher.open {
+                    let query = self.switcher.query.clone();
+                    let hit = self
+                        .switcher
+                        .hits
+                        .iter()
+                        .find(|(r, _)| r.contains(pos))
+                        .map(|(_, id)| id.clone());
+                    self.switcher.close();
+                    if let Some(cid) = hit {
+                        if cid == SWITCHER_NEW_ID {
+                            self.create_new_channel(&query);
+                        } else {
+                            self.switch_channel(&cid);
+                        }
+                    }
+                    return;
+                }
+                if let Some(&(_, did, action)) =
+                    self.dispatch_hits.iter().find(|(r, _, _)| r.contains(pos))
+                {
+                    match action {
+                        DispatchClick::Decision(dec) => self.resolve_dispatch_decision(did, dec),
+                        DispatchClick::AnswerOption(opt_idx) => {
+                            if self.dispatch_question_id != Some(did) {
+                                self.dispatch_question_id = Some(did);
+                                self.dispatch_question_ui.reset_all();
+                            }
+                            let reply_opt = self
+                                .dispatches
+                                .iter()
+                                .find(|d| d.id == did)
+                                .and_then(|d| d.question())
+                                .and_then(|req| {
+                                    let q = req.questions.get(self.dispatch_question_ui.q_idx)?;
+                                    self.dispatch_question_ui.sync(q);
+                                    if opt_idx >= q.options.len() {
+                                        return None;
+                                    }
+                                    self.dispatch_question_ui.sel = opt_idx;
+                                    if q.multi_select {
+                                        self.dispatch_question_ui.checked[opt_idx] =
+                                            !self.dispatch_question_ui.checked[opt_idx];
+                                        None
+                                    } else {
+                                        match commit_question_answer(
+                                            req,
+                                            &mut self.dispatch_question_ui,
+                                            q.options[opt_idx].label.clone(),
+                                        ) {
+                                            QuestionAction::Finished(r) => Some(r),
+                                            _ => None,
+                                        }
+                                    }
+                                });
+                            if let Some(reply) = reply_opt {
+                                self.resolve_dispatch_question(did, reply);
+                            }
+                        }
+                        DispatchClick::AnswerOther => {
+                            if self.dispatch_question_id != Some(did) {
+                                self.dispatch_question_id = Some(did);
+                                self.dispatch_question_ui.reset_all();
+                            }
+                            if let Some(len) = self
+                                .dispatches
+                                .iter()
+                                .find(|d| d.id == did)
+                                .and_then(|d| d.question())
+                                .and_then(|req| req.questions.get(self.dispatch_question_ui.q_idx))
+                                .map(|q| q.options.len())
+                            {
+                                self.dispatch_question_ui.sel = len;
+                                self.dispatch_question_ui.typing_other = true;
+                            }
+                        }
+                        DispatchClick::AnswerSubmit => {
+                            let reply_opt = self
+                                .dispatches
+                                .iter()
+                                .find(|d| d.id == did)
+                                .and_then(|d| d.question())
+                                .and_then(|req| {
+                                    let q = req.questions.get(self.dispatch_question_ui.q_idx)?;
+                                    self.dispatch_question_ui.sync(q);
+                                    let ans =
+                                        collect_multi_select_answer(q, &self.dispatch_question_ui);
+                                    if ans.is_empty() {
+                                        return None;
+                                    }
+                                    match commit_question_answer(
+                                        req,
+                                        &mut self.dispatch_question_ui,
+                                        ans,
+                                    ) {
+                                        QuestionAction::Finished(r) => Some(r),
+                                        _ => None,
+                                    }
+                                });
+                            if let Some(reply) = reply_opt {
+                                self.resolve_dispatch_question(did, reply);
+                            }
+                        }
+                        DispatchClick::FocusModal => self.open_dispatch_modal(),
+                        DispatchClick::Jump => {
+                            if let Some(cid) = self
+                                .dispatches
+                                .iter()
+                                .find(|d| d.id == did)
+                                .map(|d| d.channel_id.clone())
+                            {
+                                self.close_dispatch_modal();
+                                self.switch_channel(&cid);
+                            }
+                        }
+                        DispatchClick::Snooze => self.snooze_dispatch(did),
+                        DispatchClick::Dismiss => self.dismiss_dispatch(did),
+                    }
+                    return;
+                }
+                if self.focus == Focus::Dispatch {
+                    self.close_dispatch_modal();
+                    return;
+                }
+                if self.chan_pill_hit.is_some_and(|r| r.contains(pos)) {
+                    self.header_flash = Some(("__chan__".into(), Instant::now()));
+                    self.switcher.open_fresh();
+                    return;
+                }
+                if self.dnd_hit.is_some_and(|r| r.contains(pos)) {
+                    self.header_flash = Some(("__dnd__".into(), Instant::now()));
+                    self.toggle_dnd();
+                    return;
+                }
+                if self.dispatch_badge_hit.is_some_and(|r| r.contains(pos)) {
+                    self.header_flash = Some(("__dispatch__".into(), Instant::now()));
+                    self.open_dispatch_modal();
+                    return;
+                }
+                if self.sidebar_new_hit.is_some_and(|r| r.contains(pos)) {
+                    self.create_new_channel("");
+                    return;
+                }
+                if let Some((_, cid)) = self
+                    .sidebar_chan_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .cloned()
+                {
+                    self.switch_channel(&cid);
+                    return;
+                }
+                if let Some(&(_, root_id)) = self
+                    .sidebar_thread_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                {
+                    if self.vim.is_some() {
+                        self.close_vim();
+                    }
+                    self.open_thread = Some(root_id);
+                    self.focus = Focus::Thread;
+                    self.thread_scroll_up = 0;
+                    return;
+                }
+                if !self.perm_queue.is_empty() {
+                    if let Some((_, dec)) = self
+                        .perm_hits
+                        .iter()
+                        .find(|(r, _)| r.contains(pos))
+                        .copied()
+                    {
+                        self.resolve_permission(dec);
+                    }
+                    return;
+                }
+                if !self.question_queue.is_empty() {
+                    if let Some((_, hit)) = self
+                        .question_hits
+                        .iter()
+                        .find(|(r, _)| r.contains(pos))
+                        .copied()
+                    {
+                        let action = if let Some(req) = self.question_queue.front() {
+                            if let Some(q) = req.questions.get(self.question_ui.q_idx) {
+                                self.question_ui.sync(q);
+                                match hit {
+                                    QuestionHit::Option(i) if i < q.options.len() => {
+                                        self.question_ui.sel = i;
+                                        if q.multi_select {
+                                            self.question_ui.checked[i] =
+                                                !self.question_ui.checked[i];
+                                            QuestionAction::None
+                                        } else {
+                                            commit_question_answer(
+                                                req,
+                                                &mut self.question_ui,
+                                                q.options[i].label.clone(),
+                                            )
+                                        }
+                                    }
+                                    QuestionHit::Other => {
+                                        self.question_ui.sel = q.options.len();
+                                        self.question_ui.typing_other = true;
+                                        QuestionAction::None
+                                    }
+                                    QuestionHit::Submit => {
+                                        let ans = collect_multi_select_answer(q, &self.question_ui);
+                                        if ans.is_empty() {
+                                            QuestionAction::None
+                                        } else {
+                                            commit_question_answer(req, &mut self.question_ui, ans)
+                                        }
+                                    }
+                                    _ => QuestionAction::None,
+                                }
+                            } else {
+                                QuestionAction::None
+                            }
+                        } else {
+                            QuestionAction::None
+                        };
+                        if let QuestionAction::Finished(reply) = action {
+                            self.resolve_question(reply);
+                        }
+                    }
+                    return;
+                }
+                if self.thread_switcher.open {
+                    let hit = self
+                        .thread_switcher
+                        .hits
+                        .iter()
+                        .find(|(r, _)| r.contains(pos))
+                        .map(|(_, id)| *id);
+                    self.thread_switcher.close();
+                    if let Some(id) = hit {
+                        self.open_thread = Some(id);
+                        self.focus = Focus::Thread;
+                        self.thread_scroll_up = 0;
+                    }
+                    return;
+                }
+                if let Some(&(_, i)) = self.slash_hits.iter().find(|(r, _)| r.contains(pos))
+                    && let Some(sp) = self.slash_popup()
+                    && let Some(opt) = sp.options.get(i)
+                {
+                    return self.accept_slash(opt, true);
+                }
+                if let Some(&(_, i)) = self.mention_hits.iter().find(|(r, _)| r.contains(pos))
+                    && let Some(p) = self.mention_popup()
+                    && let Some(opt) = p.options.get(i)
+                {
+                    return self.accept_mention(p.at, &opt.handle);
+                }
+                if let Some(&(_, maybe_root)) =
+                    self.live_strip_hits.iter().find(|(r, _)| r.contains(pos))
+                {
+                    if let Some(root_id) = maybe_root {
+                        if self.vim.is_some() {
+                            self.close_vim();
+                        }
+                        self.open_thread = Some(root_id);
+                        self.focus = Focus::Thread;
+                        self.thread_scroll_up = 0;
+                    } else {
+                        self.focus = Focus::Main;
+                        self.main_scroll_up = 0;
+                    }
+                    return;
+                }
+                if self.threads_btn_hit.is_some_and(|r| r.contains(pos)) {
+                    self.header_flash = Some(("__threads__".into(), Instant::now()));
+                    if !self.threads_blocked_by_vim() {
+                        if self.thread_switcher.open {
+                            self.thread_switcher.close();
+                        } else {
+                            self.thread_switcher.open_fresh();
+                        }
+                    }
+                    return;
+                }
+                if self.thread_post_hit.is_some_and(|r| r.contains(pos)) {
+                    if let Some(root) = self.open_thread {
+                        self.post_thread_outcome(root);
+                    }
+                    return;
+                }
+                if self.vim_close_hit.is_some_and(|r| r.contains(pos)) {
+                    self.close_vim();
+                    return;
+                }
+                if self.vim_tangerine_hit.is_some_and(|r| r.contains(pos)) {
+                    if self.tangerine.open {
+                        self.tangerine.open = false;
+                        self.focus = Focus::Vim;
+                    } else {
+                        self.open_tangerine();
+                    }
+                    return;
+                }
+                if self.tangerine.open {
+                    if self.tangerine.promote_hit.is_some_and(|r| r.contains(pos)) {
+                        self.promote_tangerine_to_main(None);
+                        return;
+                    }
+                    if self.tangerine.rect.is_some_and(|r| r.contains(pos)) {
+                        self.focus = Focus::Tangerine;
+                        return;
+                    }
+                    self.tangerine.open = false;
+                }
+                if self.thread_close_hit.is_some_and(|r| r.contains(pos)) {
+                    self.open_thread = None;
+                    self.focus = Focus::Main;
+                    return;
+                }
+                if self.checkbox_hit.is_some_and(|r| r.contains(pos)) {
+                    self.thread_also_main = !self.thread_also_main;
+                    return;
+                }
+                if let Some((_, name)) = self
+                    .header_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .cloned()
+                {
+                    let msg = if matches!(self.state.default_target, state::DefaultTarget::Last)
+                        && self.state.members.get(&name).is_some_and(|m| m.enabled)
+                    {
+                        self.state.last_addressed = Some(name.clone());
+                        Ok(format!("Default target → {}", self.state.default_label()))
+                    } else {
+                        self.state.set_default(&name)
+                    };
+                    if let Ok(msg) = msg {
+                        self.header_flash = Some((name, Instant::now()));
+                        self.say(msg);
+                        self.save();
+                    }
+                    return;
+                }
+                if let Some((_, id, anchor)) = self
+                    .trace_hits
+                    .iter()
+                    .find(|(r, _, _)| r.contains(pos))
+                    .copied()
+                {
+                    self.toggle_trace(id, anchor);
+                    return;
+                }
+                if let Some((_, id)) = self.msg_hits.iter().find(|(r, _)| r.contains(pos)).copied()
+                {
+                    self.open_thread = Some(id);
+                    self.focus = Focus::Thread;
+                    self.thread_scroll_up = 0;
+                    return;
+                }
+                if self.areas.vim_body.is_some_and(|r| r.contains(pos))
+                    || self.areas.vim_header.is_some_and(|r| r.contains(pos))
+                {
+                    if self.vim.is_some() {
+                        self.focus = Focus::Vim;
+                    }
+                } else if self.areas.thread_input.is_some_and(|r| r.contains(pos))
+                    || self.areas.thread_msgs.is_some_and(|r| r.contains(pos))
+                {
+                    if self.open_thread.is_some() {
+                        self.focus = Focus::Thread;
+                    }
+                } else if self.areas.main_input.contains(pos) || self.areas.main_msgs.contains(pos)
+                {
+                    self.focus = Focus::Main;
+                }
+            }
+            _ => {}
+        }
+    }
+}

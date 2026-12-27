@@ -1,0 +1,224 @@
+use super::*;
+
+#[test]
+fn main_wakes_once_after_thread_replies_to_a_cross_post() {
+    let mut app = app();
+    let root = app
+        .state
+        .push_message("claude", "✎", "root", None, false, false);
+    app.state
+        .push_message("you", "", "also to main", Some(root), true, false);
+    let reply = app
+        .state
+        .push_message("gemini", "", "answer", Some(root), true, false);
+
+    // Another answer to the cross-post is still queued: don't wake yet.
+    app.pending.push_back(PendingTurn {
+        member: "claude".into(),
+        thread_root: Some(root),
+        up_to_msg_id: reply,
+        auto_hops: 0,
+        also_main: true,
+    });
+    app.wake_main_after_thread(root);
+    assert_eq!(app.pending.len(), 1);
+
+    app.pending.clear();
+    app.wake_main_after_thread(root);
+    app.wake_main_after_thread(root);
+    let main: Vec<&PendingTurn> = app
+        .pending
+        .iter()
+        .filter(|p| p.thread_root.is_none())
+        .collect();
+    assert_eq!(main.len(), 1, "{:?}", app.pending);
+    assert_eq!(main[0].member, "claude");
+    assert_eq!(main[0].up_to_msg_id, reply);
+    assert!(!main[0].also_main);
+}
+
+#[test]
+fn cross_channel_same_repo_writer_guard_blocks_only_matching_cwd() {
+    let mut app = app();
+    app.state.cwd = "/tmp/repo-a".into();
+    let a1 = app.state.id.clone();
+
+    app.create_new_channel("a2");
+    app.state.cwd = "/tmp/repo-a".into();
+    let a2 = app.state.id.clone();
+
+    app.create_new_channel("b1");
+    app.state.cwd = "/tmp/repo-b".into();
+    let _b1 = app.state.id.clone();
+
+    // Mark writer running in background channel a1 (/tmp/repo-a).
+    app.bg_channels.get_mut(&a1).unwrap().running.insert(
+        "claude".into(),
+        RunningTurn {
+            pid: 0,
+            steer: None,
+            msg_id: 1,
+            can_write: true,
+            tool: None,
+            thinking: false,
+            after_step: false,
+            started: Instant::now(),
+            thread_root: None,
+            also_main: false,
+        },
+    );
+
+    // /tmp/repo-b is NOT blocked; /tmp/repo-a IS blocked.
+    assert!(!app.active_writer_busy_for_cwd("/tmp/repo-b"));
+    assert!(app.active_writer_busy_for_cwd("/tmp/repo-a"));
+    app.switch_channel(&a2);
+    assert!(app.member_busy_for_scope("claude", None));
+    assert!(!app.member_busy_for_scope("gemini", None));
+}
+
+#[test]
+fn queued_writer_message_names_cross_channel_lock_holder() {
+    let mut app = app();
+    app.state.cwd = "/tmp/repo-a".into();
+    app.state.name = "busy".into();
+    let busy = app.state.id.clone();
+    app.create_new_channel("idle");
+    app.state.cwd = "/tmp/repo-a".into();
+    let writer = app.state.writer.clone();
+    app.bg_channels.get_mut(&busy).unwrap().running.insert(
+        writer.clone(),
+        RunningTurn {
+            pid: 0,
+            steer: None,
+            msg_id: 1,
+            can_write: true,
+            tool: None,
+            thinking: false,
+            after_step: false,
+            started: Instant::now(),
+            thread_root: None,
+            also_main: false,
+        },
+    );
+    let wait = format!("waiting on #busy (@{writer} ✎)");
+    let (w, h) = (160u16, 30u16);
+    let screen = |app: &mut ChannelApp| {
+        app.notice = None;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        render_rows(term.backend().buffer(), w, h)
+            .into_iter()
+            .map(|r| r.concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Pre-delivery queued message: badge + footer both name the blocker.
+    app.state.queued_inputs.push(QueuedMessage {
+        text: "please edit".into(),
+        thread_root: None,
+        also_in_main: false,
+        targets: vec![writer.clone()],
+    });
+    let s = screen(&mut app);
+    assert!(s.contains(&format!("queued · {wait} · ↑ to edit")), "{s}");
+    assert!(
+        s.contains(&format!(" 1 queued · {wait} · ↑ to edit")),
+        "{s}"
+    );
+    assert!(
+        !s.contains("Ctrl-K channels"),
+        "must not show idle hint: {s}"
+    );
+
+    // Delivered but still pending behind the lock.
+    app.state.queued_inputs.clear();
+    app.pending.push_back(PendingTurn {
+        member: writer.clone(),
+        thread_root: None,
+        up_to_msg_id: 1,
+        auto_hops: 0,
+        also_main: false,
+    });
+    let s = screen(&mut app);
+    assert!(
+        s.contains(&format!("1 turn(s) queued · {wait} · Esc stops")),
+        "{s}"
+    );
+
+    // Lock released: generic text, no stale blocker.
+    app.bg_channels.get_mut(&busy).unwrap().running.clear();
+    let s = screen(&mut app);
+    assert!(
+        s.contains("1 turn(s) queued behind single-writer lock"),
+        "{s}"
+    );
+    assert!(!s.contains("waiting on #busy"), "{s}");
+}
+
+#[test]
+fn esc_opens_one_key_stop_picker_and_stops_only_chosen_agent() {
+    let mut app = app();
+    let cm = app
+        .state
+        .push_message("claude", "✎", "working", None, false, true);
+    let gm = app
+        .state
+        .push_message("gemini", "", "reviewing", None, false, true);
+    app.running.insert(
+        "claude".into(),
+        RunningTurn {
+            pid: 0,
+            steer: None,
+            msg_id: cm,
+            can_write: true,
+            tool: None,
+            thinking: false,
+            after_step: false,
+            started: Instant::now(),
+            thread_root: None,
+            also_main: false,
+        },
+    );
+    app.running.insert(
+        "gemini".into(),
+        RunningTurn {
+            pid: 0,
+            steer: None,
+            msg_id: gm,
+            can_write: false,
+            tool: None,
+            thinking: false,
+            after_step: false,
+            started: Instant::now(),
+            thread_root: None,
+            also_main: false,
+        },
+    );
+
+    // Esc with 2+ agents opens the 1-key stop picker instead of killing both.
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.stop_picker);
+    assert_eq!(app.running.len(), 2);
+
+    let (w, h) = (120u16, 20u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let status = render_rows(term.backend().buffer(), w, h)[h as usize - 1].concat();
+    assert!(status.contains("[c] @claude"), "{status}");
+    assert!(status.contains("[g] @gemini"), "{status}");
+    assert!(status.contains("[a] all"), "{status}");
+
+    // Pressing `c` stops ONLY claude and leaves gemini running!
+    app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(!app.stop_picker);
+    assert!(!app.running.contains_key("claude"));
+    assert!(app.running.contains_key("gemini"));
+    assert!(app.state.get_msg(cm).unwrap().text.contains("[cancelled]"));
+    assert!(app.state.get_msg(gm).unwrap().streaming);
+
+    // `/stop gemini` stops the remaining agent cleanly.
+    app.run_slash("stop gemini");
+    assert!(app.running.is_empty());
+    assert!(app.state.get_msg(gm).unwrap().text.contains("[cancelled]"));
+}
