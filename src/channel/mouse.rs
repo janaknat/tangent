@@ -12,6 +12,26 @@ impl ChannelApp {
                     self.switcher.sel = self.switcher.sel.saturating_sub(1);
                 } else if self.thread_switcher.open {
                     self.thread_switcher.sel = self.thread_switcher.sel.saturating_sub(1);
+                } else if self.focus == Focus::Dispatch {
+                    if self
+                        .active_dispatch_index()
+                        .is_some_and(|i| self.dispatches[i].is_question())
+                    {
+                        self.dispatch_question_ui.scroll =
+                            self.dispatch_question_ui.scroll.saturating_sub(3);
+                        self.dispatch_question_ui.manual_scroll = true;
+                    } else {
+                        self.dispatch_scroll = self.dispatch_scroll.saturating_sub(3);
+                    }
+                } else if !self.perm_queue.is_empty()
+                    && self.inline_prompt_rect.is_some_and(|r| r.contains(pos))
+                {
+                    self.perm_scroll = self.perm_scroll.saturating_sub(3);
+                } else if !self.question_queue.is_empty()
+                    && self.inline_prompt_rect.is_some_and(|r| r.contains(pos))
+                {
+                    self.question_ui.scroll = self.question_ui.scroll.saturating_sub(3);
+                    self.question_ui.manual_scroll = true;
                 } else if self.tangerine.open
                     && self.tangerine.rect.is_some_and(|r| r.contains(pos))
                 {
@@ -30,6 +50,26 @@ impl ChannelApp {
                 } else if self.thread_switcher.open {
                     let last = self.thread_switcher_candidates().len().saturating_sub(1);
                     self.thread_switcher.sel = (self.thread_switcher.sel + 1).min(last);
+                } else if self.focus == Focus::Dispatch {
+                    if self
+                        .active_dispatch_index()
+                        .is_some_and(|i| self.dispatches[i].is_question())
+                    {
+                        self.dispatch_question_ui.scroll =
+                            self.dispatch_question_ui.scroll.saturating_add(3);
+                        self.dispatch_question_ui.manual_scroll = true;
+                    } else {
+                        self.dispatch_scroll = self.dispatch_scroll.saturating_add(3);
+                    }
+                } else if !self.perm_queue.is_empty()
+                    && self.inline_prompt_rect.is_some_and(|r| r.contains(pos))
+                {
+                    self.perm_scroll = self.perm_scroll.saturating_add(3);
+                } else if !self.question_queue.is_empty()
+                    && self.inline_prompt_rect.is_some_and(|r| r.contains(pos))
+                {
+                    self.question_ui.scroll = self.question_ui.scroll.saturating_add(3);
+                    self.question_ui.manual_scroll = true;
                 } else if self.tangerine.open
                     && self.tangerine.rect.is_some_and(|r| r.contains(pos))
                 {

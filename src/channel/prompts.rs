@@ -17,6 +17,8 @@ pub(super) struct QuestionUiState {
     pub(super) typing_other: bool,
     pub(super) other_buf: String,
     pub(super) answers: BTreeMap<String, String>,
+    pub(super) scroll: usize,
+    pub(super) manual_scroll: bool,
 }
 
 impl QuestionUiState {
@@ -35,11 +37,140 @@ impl QuestionUiState {
         self.checked.clear();
         self.typing_other = false;
         self.other_buf.clear();
+        self.scroll = 0;
+        self.manual_scroll = false;
     }
 
     pub(super) fn reset_all(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Wraps potentially multi-line text into lines of at most `width` display cols,
+/// preserving explicit newlines and applying `indent` on every line.
+pub(super) fn wrap_prompt_lines(
+    text: &str,
+    width: usize,
+    indent: &str,
+    style: Style,
+) -> Vec<Line<'static>> {
+    let body_w = width.saturating_sub(UnicodeWidthStr::width(indent)).max(4);
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        for seg in wrap_text(raw, body_w) {
+            out.push(Line::from(Span::styled(format!("{indent}{seg}"), style)));
+        }
+    }
+    out
+}
+
+/// Option shortcut label (`[a]`..`[h]`, `[1]`..`[9]`, or `•` for 15+).
+pub(super) fn question_option_badge(i: usize) -> String {
+    if let Some(&k) = QUESTION_KEYS.get(i) {
+        format!("[{k}]")
+    } else if i < 9 {
+        format!("[{}]", i + 1)
+    } else {
+        "•".into()
+    }
+}
+
+/// Wraps one question option (`badge + label + optional description`) into one
+/// or more lines so long labels/descriptions are never cut off.
+pub(super) fn wrap_question_option(
+    i: usize,
+    opt: &runner::QuestionOption,
+    checked: Option<bool>,
+    active: bool,
+    width: usize,
+    accent: Color,
+    lead_prefix: &str,
+) -> Vec<Line<'static>> {
+    let badge = question_option_badge(i);
+    let check = match checked {
+        Some(true) => "[x] ",
+        Some(false) => "[ ] ",
+        None => "",
+    };
+    let head = format!("{badge} {check}{}", opt.label);
+    let full = if opt.description.is_empty() {
+        head
+    } else {
+        format!("{head} — {}", opt.description)
+    };
+    let active_prefix = format!("{lead_prefix}❯ ");
+    let idle_prefix = format!("{lead_prefix}  ");
+    let cont_prefix = format!("{lead_prefix}    ");
+    let wrap_w = width
+        .saturating_sub(UnicodeWidthStr::width(cont_prefix.as_str()))
+        .max(8);
+    let wrapped = wrap_text(&full, wrap_w);
+    let mut out = Vec::with_capacity(wrapped.len().max(1));
+    for (li, seg) in wrapped.into_iter().enumerate() {
+        if li == 0 {
+            if active {
+                out.push(Line::from(vec![
+                    Span::styled(
+                        active_prefix.clone(),
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        seg,
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            } else {
+                out.push(Line::from(Span::styled(
+                    format!("{idle_prefix}{seg}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        } else {
+            let st = if active {
+                Style::default().fg(accent)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            out.push(Line::from(Span::styled(format!("{cont_prefix}{seg}"), st)));
+        }
+    }
+    out
+}
+
+/// Draws the top horizontal divider rule for an inline prompt, embedding a
+/// compact scroll indicator when the prompt content overflows its viewport.
+fn paint_prompt_rule(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    color: Color,
+    scroll: usize,
+    avail: usize,
+    total: usize,
+) {
+    let w = area.width as usize;
+    let line = if total > avail && avail > 0 {
+        let first = scroll + 1;
+        let last = (scroll + avail).min(total);
+        let tag = format!(" ↑↓ PgUp/PgDn or scroll ({first}-{last}/{total}) ");
+        let tag_w = UnicodeWidthStr::width(tag.as_str());
+        if w > tag_w + 4 {
+            let left = 2;
+            let right = w.saturating_sub(left + tag_w);
+            Line::from(vec![
+                Span::styled("─".repeat(left), Style::default().fg(color)),
+                Span::styled(tag, Style::default().fg(Color::Yellow)),
+                Span::styled("─".repeat(right), Style::default().fg(color)),
+            ])
+        } else {
+            Line::from(Span::styled("─".repeat(w), Style::default().fg(color)))
+        }
+    } else {
+        Line::from(Span::styled("─".repeat(w), Style::default().fg(color)))
+    };
+    Paragraph::new(line).render_into(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
 pub(super) enum QuestionAction {
@@ -142,15 +273,26 @@ pub(super) fn handle_question_key(
     match k.code {
         KeyCode::Up | KeyCode::Char('k') => {
             ui.sel = (ui.sel + n_rows - 1) % n_rows;
+            ui.manual_scroll = false;
         }
         KeyCode::Down => {
             ui.sel = (ui.sel + 1) % n_rows;
+            ui.manual_scroll = false;
+        }
+        KeyCode::PageUp => {
+            ui.scroll = ui.scroll.saturating_sub(4);
+            ui.manual_scroll = true;
+        }
+        KeyCode::PageDown => {
+            ui.scroll = ui.scroll.saturating_add(4);
+            ui.manual_scroll = true;
         }
         KeyCode::Char('j') | KeyCode::Char('J') => {
             if allow_hud_keys {
                 return QuestionAction::Jump;
             }
             ui.sel = (ui.sel + 1) % n_rows;
+            ui.manual_scroll = false;
         }
         KeyCode::Char('l') | KeyCode::Char('L') if allow_hud_keys => {
             return QuestionAction::Snooze;
@@ -165,6 +307,7 @@ pub(super) fn handle_question_key(
         KeyCode::Char('o') | KeyCode::Char('O') => {
             ui.sel = q.options.len();
             ui.typing_other = true;
+            ui.manual_scroll = false;
         }
         KeyCode::Char(' ') if q.multi_select => {
             if ui.sel < q.options.len() {
@@ -215,6 +358,7 @@ pub(super) fn handle_question_key(
 impl ChannelApp {
     pub(super) fn resolve_permission(&mut self, decision: PermissionDecision) {
         self.perm_sel = 0;
+        self.perm_scroll = 0;
         if let Some(req) = self.perm_queue.pop_front() {
             if decision == PermissionDecision::Always {
                 self.always_allowed_tools.insert(req.tool_name.clone());
@@ -227,7 +371,11 @@ impl ChannelApp {
             let target = if req.summary.is_empty() {
                 req.tool_name.clone()
             } else {
-                format!("{}({})", req.tool_name, truncate_chars(&req.summary, 40))
+                format!(
+                    "{}({})",
+                    req.tool_name,
+                    crate::util::quote(&req.summary, 40)
+                )
             };
             let _ = req.reply.send(decision);
             self.say(format!("{label} @{}: {target}", req.member));
@@ -236,6 +384,7 @@ impl ChannelApp {
 
     pub(super) fn deny_all_permissions(&mut self) {
         self.perm_sel = 0;
+        self.perm_scroll = 0;
         while let Some(req) = self.perm_queue.pop_front() {
             let _ = req.reply.send(PermissionDecision::Deny);
         }
@@ -270,9 +419,132 @@ impl ChannelApp {
         }
     }
 
+    /// Builds the scrollable body lines for the front permission request
+    /// (header + wrapped command/args + wrapped reason).
+    fn permission_body_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let Some(req) = self.perm_queue.front() else {
+            return Vec::new();
+        };
+        let color = member_color(&self.state, &req.member);
+        let content_w = width.saturating_sub(2).max(1) as usize;
+        let queued = self.perm_queue.len();
+        let in_other_thread = req.thread_root.is_some() && req.thread_root != self.open_thread;
+
+        let member_tag = if in_other_thread {
+            format!("  (@{}, in thread)", req.member)
+        } else {
+            format!("  (@{})", req.member)
+        };
+        let pending_tag = if queued > 1 {
+            format!("  +{} pending", queued - 1)
+        } else {
+            String::new()
+        };
+        let suffix_w = UnicodeWidthStr::width(member_tag.as_str())
+            + UnicodeWidthStr::width(pending_tag.as_str());
+        let call_str = if req.summary.is_empty() {
+            req.tool_name.clone()
+        } else {
+            format!("{}({})", req.tool_name, req.summary)
+        };
+        let fits_one_line = !call_str.contains('\n')
+            && UnicodeWidthStr::width(call_str.as_str()) + suffix_w <= content_w;
+
+        let mut head_spans: Vec<Span<'static>> = vec![
+            Span::styled(
+                if fits_one_line {
+                    call_str
+                } else {
+                    req.tool_name.clone()
+                },
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(member_tag, Style::default().fg(color)),
+        ];
+        if !pending_tag.is_empty() {
+            head_spans.push(Span::styled(
+                pending_tag,
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+
+        let mut body = vec![Line::from(head_spans)];
+        if !fits_one_line && !req.summary.is_empty() {
+            body.extend(wrap_prompt_lines(
+                &req.summary,
+                content_w,
+                "  ",
+                Style::default().fg(Color::White),
+            ));
+        }
+        if !req.reason.is_empty() && req.reason != req.summary {
+            body.extend(wrap_prompt_lines(
+                &req.reason,
+                content_w,
+                "  ",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        body
+    }
+
+    /// Desired total height (including top rule and pinned choice lines) for
+    /// the front inline permission card at `width`.
+    pub(super) fn inline_permission_height(&self, width: u16) -> u16 {
+        let Some(req) = self.perm_queue.front() else {
+            return 0;
+        };
+        let body_h = self.permission_body_lines(width).len() as u16;
+        let choices_h = if req.can_always { 4 } else { 3 }; // "Do you want to proceed?" + 2/3 choices
+        1 + body_h + choices_h
+    }
+
+    /// Desired total height (including top rule, header, wrapped question and
+    /// wrapped options) for the front inline question card at `width`.
+    pub(super) fn inline_question_height(&self, width: u16) -> u16 {
+        let Some(req) = self.question_queue.front() else {
+            return 0;
+        };
+        let Some(q) = req.questions.get(self.question_ui.q_idx) else {
+            return 0;
+        };
+        let content_w = width.saturating_sub(2).max(1) as usize;
+        let q_lines = wrap_prompt_lines(&q.question, content_w, "", Style::default())
+            .len()
+            .max(1);
+        let mut opt_lines = 0usize;
+        for (i, opt) in q.options.iter().enumerate() {
+            opt_lines += wrap_question_option(
+                i,
+                opt,
+                q.multi_select.then_some(false),
+                false,
+                content_w,
+                Color::White,
+                "",
+            )
+            .len();
+        }
+        let other_lines = if self.question_ui.typing_other {
+            wrap_text(
+                &format!("❯ [o] Other: {}", self.question_ui.other_buf),
+                content_w,
+            )
+            .len()
+            .max(1)
+        } else {
+            1
+        };
+        // rule (1) + header (1) + question + options + other + optional submit
+        (2 + q_lines + opt_lines + other_lines + usize::from(q.multi_select)) as u16
+    }
+
     /// Renders the pending tool-permission prompt directly in place of the asking
     /// pane's input box (matching Claude Code / `agy`'s inline numbered selector
     /// with `❯`, `↑↓`, `Enter`, `1/2/3`, `y/a/n`, and click — never a modal).
+    /// Long commands wrap cleanly and scroll while the choices stay pinned below.
     pub(super) fn draw_inline_permission(&mut self, f: &mut ratatui::Frame, area: Rect) {
         if area.height == 0 || area.width < 8 {
             return;
@@ -281,69 +553,10 @@ impl ChannelApp {
             return;
         };
         let color = member_color(&self.state, &req.member);
-        let content_w = area.width.saturating_sub(2).max(1) as usize;
-        let queued = self.perm_queue.len();
-        let in_other_thread = req.thread_root.is_some() && req.thread_root != self.open_thread;
+        let can_always = req.can_always;
+        let body = self.permission_body_lines(area.width);
 
-        let buf = f.buffer_mut();
-        // Top rule replacing the normal input divider.
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(area.width as usize),
-            Style::default().fg(color),
-        )))
-        .render_into(Rect::new(area.x, area.y, area.width, 1), buf);
-
-        let call_str = if req.summary.is_empty() {
-            req.tool_name.clone()
-        } else {
-            format!("{}({})", req.tool_name, req.summary)
-        };
-        let mut head_spans: Vec<Span<'static>> = vec![
-            Span::styled(
-                truncate_chars(&call_str, content_w.saturating_sub(18).max(12)),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if in_other_thread {
-                    format!("  (@{}, in thread)", req.member)
-                } else {
-                    format!("  (@{})", req.member)
-                },
-                Style::default().fg(color),
-            ),
-        ];
-        if queued > 1 {
-            head_spans.push(Span::styled(
-                format!("  +{} pending", queued - 1),
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-
-        let mut rows: Vec<(Line<'static>, Option<PermissionDecision>)> =
-            vec![(Line::from(head_spans), None)];
-        if !req.reason.is_empty() && req.reason != req.summary {
-            rows.push((
-                Line::from(Span::styled(
-                    format!(
-                        "  {}",
-                        truncate_chars(&req.reason, content_w.saturating_sub(2))
-                    ),
-                    Style::default().fg(Color::DarkGray),
-                )),
-                None,
-            ));
-        }
-        rows.push((
-            Line::from(Span::styled(
-                "Do you want to proceed?",
-                Style::default().fg(Color::Gray),
-            )),
-            None,
-        ));
-
-        let choices: Vec<(&'static str, PermissionDecision)> = if req.can_always {
+        let choices: Vec<(&'static str, PermissionDecision)> = if can_always {
             vec![
                 ("[y] Yes", PermissionDecision::Allow),
                 ("[a] Always allow for this tool", PermissionDecision::Always),
@@ -357,6 +570,13 @@ impl ChannelApp {
         };
         let sel = self.perm_sel.min(choices.len() - 1);
         self.perm_sel = sel;
+        let mut action_rows: Vec<(Line<'static>, Option<PermissionDecision>)> = vec![(
+            Line::from(Span::styled(
+                "Do you want to proceed?",
+                Style::default().fg(Color::Gray),
+            )),
+            None,
+        )];
         for (i, &(label, dec)) in choices.iter().enumerate() {
             let active = i == sel;
             let line = if active {
@@ -376,24 +596,42 @@ impl ChannelApp {
                     Style::default().fg(Color::Gray),
                 ))
             };
-            rows.push((line, Some(dec)));
+            action_rows.push((line, Some(dec)));
         }
 
         let avail = area.height.saturating_sub(1) as usize;
-        for (i, (line, dec)) in rows.into_iter().take(avail).enumerate() {
-            let y = area.y + 1 + i as u16;
+        let action_h = action_rows.len().min(avail);
+        let body_avail = avail.saturating_sub(action_h);
+        let max_scroll = body.len().saturating_sub(body_avail);
+        self.perm_scroll = self.perm_scroll.min(max_scroll);
+        let scroll = self.perm_scroll;
+
+        let buf = f.buffer_mut();
+        paint_prompt_rule(buf, area, color, scroll, body_avail, body.len());
+
+        let mut y_off = 0usize;
+        for line in body.into_iter().skip(scroll).take(body_avail) {
+            let y = area.y + 1 + y_off as u16;
+            let line_area = Rect::new(area.x + 1, y, area.width.saturating_sub(1), 1);
+            Paragraph::new(line).render_into(line_area, buf);
+            y_off += 1;
+        }
+        for (line, dec) in action_rows.into_iter().take(action_h) {
+            let y = area.y + 1 + y_off as u16;
             let line_area = Rect::new(area.x + 1, y, area.width.saturating_sub(1), 1);
             Paragraph::new(line).render_into(line_area, buf);
             if let Some(d) = dec {
                 self.perm_hits
                     .push((Rect::new(area.x, y, area.width, 1), d));
             }
+            y_off += 1;
         }
     }
 
     /// Renders an inline `AskUserQuestion` card in place of the asking pane's
     /// input box with home-row alpha keys (`[a]/[s]/[d]/[f]`), multi-select
-    /// checkboxes, `[o] Other` free-text entry, and direct mouse click support.
+    /// checkboxes, `[o] Other` free-text entry, full line wrapping, scrolling,
+    /// and direct mouse click support.
     pub(super) fn draw_inline_question(&mut self, f: &mut ratatui::Frame, area: Rect) {
         if area.height == 0 || area.width < 8 {
             return;
@@ -419,13 +657,6 @@ impl ChannelApp {
         let content_w = area.width.saturating_sub(2).max(1) as usize;
         let queued = self.question_queue.len();
         let in_other_thread = thread_root.is_some() && thread_root != self.open_thread;
-
-        let buf = f.buffer_mut();
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(area.width as usize),
-            Style::default().fg(color),
-        )))
-        .render_into(Rect::new(area.x, area.y, area.width, 1), buf);
 
         let title_tag = if q_len > 1 {
             format!("Question {}/{q_len}", q_idx + 1)
@@ -462,82 +693,96 @@ impl ChannelApp {
                 Style::default().fg(Color::DarkGray),
             ));
         }
+        let header_line = Line::from(head_spans);
 
-        let mut rows: Vec<(Line<'static>, Option<QuestionHit>)> = vec![
-            (Line::from(head_spans), None),
-            (
-                Line::from(Span::styled(
-                    truncate_chars(&q_clone.question, content_w),
-                    Style::default().fg(Color::White),
-                )),
-                None,
-            ),
-        ];
-
-        for (i, opt) in q_clone.options.iter().take(6).enumerate() {
-            let key = QUESTION_KEYS.get(i).copied().unwrap_or(' ');
-            let active = !typing_other && sel == i;
-            let check = if q_clone.multi_select {
-                if checked.get(i).copied().unwrap_or(false) {
-                    "[x] "
-                } else {
-                    "[ ] "
-                }
-            } else {
-                ""
-            };
-            let desc = if opt.description.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", opt.description)
-            };
-            let body = truncate_chars(
-                &format!("[{key}] {check}{}{desc}", opt.label),
-                content_w.saturating_sub(2),
-            );
-            let line = if active {
-                Line::from(vec![
-                    Span::styled(
-                        "❯ ",
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        body,
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                ])
-            } else {
-                Line::from(Span::styled(
-                    format!("  {body}"),
-                    Style::default().fg(Color::Gray),
-                ))
-            };
-            rows.push((line, Some(QuestionHit::Option(i))));
+        // Build all scrollable rows below the pinned header: wrapped question,
+        // every wrapped option (no 6-item cap), Other input, and Submit bar.
+        // Track the row span of the currently selected item for auto-scrolling.
+        let mut rows: Vec<(Line<'static>, Option<QuestionHit>)> = Vec::new();
+        for ql in wrap_prompt_lines(
+            &q_clone.question,
+            content_w,
+            "",
+            Style::default().fg(Color::White),
+        ) {
+            rows.push((ql, None));
         }
 
-        let other_row_idx = rows.len();
+        let mut selected_span: Option<(usize, usize)> = None;
+        for (i, opt) in q_clone.options.iter().enumerate() {
+            let active = !typing_other && sel == i;
+            let start = rows.len();
+            let lines = wrap_question_option(
+                i,
+                opt,
+                q_clone
+                    .multi_select
+                    .then(|| checked.get(i).copied().unwrap_or(false)),
+                active,
+                content_w,
+                color,
+                "",
+            );
+            for line in lines {
+                rows.push((line, Some(QuestionHit::Option(i))));
+            }
+            if active {
+                selected_span = Some((start, rows.len()));
+            }
+        }
+
+        let other_start = rows.len();
         let other_active = typing_other || sel == q_clone.options.len();
-        let other_line = if typing_other {
-            let shown = truncate_chars(&other_buf, content_w.saturating_sub(14));
-            Line::from(vec![
-                Span::styled(
-                    "❯ [o] Other: ",
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(shown, Style::default().fg(Color::White)),
-            ])
+        let mut other_cursor: Option<(usize, u16)> = None;
+        if typing_other {
+            let prefix = "❯ [o] Other: ";
+            let wrapped = wrap_text(&format!("{prefix}{other_buf}"), content_w);
+            for (li, seg) in wrapped.iter().enumerate() {
+                if li == 0 {
+                    let rest = seg.strip_prefix(prefix).unwrap_or(seg.as_str()).to_string();
+                    rows.push((
+                        Line::from(vec![
+                            Span::styled(
+                                prefix,
+                                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(rest, Style::default().fg(Color::White)),
+                        ]),
+                        Some(QuestionHit::Other),
+                    ));
+                } else {
+                    rows.push((
+                        Line::from(Span::styled(seg.clone(), Style::default().fg(Color::White))),
+                        Some(QuestionHit::Other),
+                    ));
+                }
+            }
+            if let Some(last) = wrapped.last() {
+                other_cursor = Some((
+                    other_start + wrapped.len() - 1,
+                    UnicodeWidthStr::width(last.as_str()) as u16,
+                ));
+            }
         } else if other_active {
-            Line::from(Span::styled(
-                "❯ [o] Other (type custom answer)",
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ))
+            rows.push((
+                Line::from(Span::styled(
+                    "❯ [o] Other (type custom answer)",
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )),
+                Some(QuestionHit::Other),
+            ));
         } else {
-            Line::from(Span::styled(
-                "  [o] Other (type custom answer)",
-                Style::default().fg(Color::DarkGray),
-            ))
-        };
-        rows.push((other_line, Some(QuestionHit::Other)));
+            rows.push((
+                Line::from(Span::styled(
+                    "  [o] Other (type custom answer)",
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Some(QuestionHit::Other),
+            ));
+        }
+        if other_active {
+            selected_span = Some((other_start, rows.len()));
+        }
 
         if q_clone.multi_select {
             rows.push((
@@ -551,9 +796,34 @@ impl ChannelApp {
             ));
         }
 
-        let avail = area.height.saturating_sub(1) as usize;
-        for (i, (line, hit)) in rows.into_iter().take(avail).enumerate() {
-            let y = area.y + 1 + i as u16;
+        let avail_total = area.height.saturating_sub(1) as usize;
+        if avail_total == 0 {
+            return;
+        }
+        let body_avail = avail_total.saturating_sub(1);
+        let max_scroll = rows.len().saturating_sub(body_avail);
+        if !self.question_ui.manual_scroll
+            && let Some((sel_start, sel_end)) = selected_span
+            && body_avail > 0
+        {
+            if sel_start < self.question_ui.scroll {
+                self.question_ui.scroll = sel_start;
+            } else if sel_end > self.question_ui.scroll + body_avail {
+                self.question_ui.scroll = sel_end.saturating_sub(body_avail);
+            }
+        }
+        self.question_ui.scroll = self.question_ui.scroll.min(max_scroll);
+        let scroll = self.question_ui.scroll;
+
+        let buf = f.buffer_mut();
+        paint_prompt_rule(buf, area, color, scroll, body_avail, rows.len());
+        Paragraph::new(header_line).render_into(
+            Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(1), 1),
+            buf,
+        );
+
+        for (i, (line, hit)) in rows.into_iter().skip(scroll).take(body_avail).enumerate() {
+            let y = area.y + 2 + i as u16;
             let line_area = Rect::new(area.x + 1, y, area.width.saturating_sub(1), 1);
             Paragraph::new(line).render_into(line_area, buf);
             if let Some(h) = hit {
@@ -561,10 +831,12 @@ impl ChannelApp {
                     .push((Rect::new(area.x, y, area.width, 1), h));
             }
         }
-        if typing_other && other_row_idx < avail {
-            let cy = area.y + 1 + other_row_idx as u16;
-            let cx = (area.x + 1 + 13 + UnicodeWidthStr::width(other_buf.as_str()) as u16)
-                .min(area.right().saturating_sub(1));
+        if let Some((row_idx, col_w)) = other_cursor
+            && row_idx >= scroll
+            && row_idx - scroll < body_avail
+        {
+            let cy = area.y + 2 + (row_idx - scroll) as u16;
+            let cx = (area.x + 1 + col_w).min(area.right().saturating_sub(1));
             f.set_cursor_position(Position::new(cx, cy));
         }
     }

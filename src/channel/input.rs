@@ -1206,6 +1206,12 @@ impl ChannelApp {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.perm_sel = (sel + 1) % n;
                 }
+                KeyCode::PageUp => {
+                    self.perm_scroll = self.perm_scroll.saturating_sub(4);
+                }
+                KeyCode::PageDown => {
+                    self.perm_scroll = self.perm_scroll.saturating_add(4);
+                }
                 KeyCode::Enter => {
                     self.resolve_permission(choices[sel]);
                 }

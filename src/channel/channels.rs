@@ -491,6 +491,7 @@ impl ChannelApp {
         };
         self.bg_channels.insert(old_id.clone(), old_slot);
         self.last_channel_id = Some(old_id);
+        self.perm_scroll = 0;
         self.question_ui.reset_all();
         self.history_idx = None;
         self.stop_picker = false;
@@ -570,6 +571,7 @@ impl ChannelApp {
                 self.question_queue = next.question_queue;
                 self.always_allowed_tools = next.always_allowed_tools;
                 self.expanded_traces = next.expanded_traces;
+                self.perm_scroll = 0;
                 self.question_ui.reset_all();
                 self.state.mark_read();
             }

@@ -977,6 +977,49 @@ fn summarize_params(params: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
+/// Full, multi-line-preserving detail for permission prompts so long commands
+/// and file paths aren't pre-truncated to 52 chars before the wrapping card renders.
+fn permission_detail(params: &serde_json::Value) -> String {
+    const MAX_CHARS: usize = 4000;
+    let Some(obj) = params.as_object() else {
+        return String::new();
+    };
+    let cap = |s: &str| {
+        let trimmed = s.trim();
+        let mut chars = trimmed.chars();
+        let head: String = chars.by_ref().take(MAX_CHARS).collect();
+        if chars.next().is_some() {
+            format!("{head}…")
+        } else {
+            head
+        }
+    };
+    for key in [
+        "command",
+        "CommandLine",
+        "file_path",
+        "Path",
+        "path",
+        "url",
+        "Url",
+        "pattern",
+        "Pattern",
+        "query",
+        "Query",
+        "description",
+    ] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str())
+            && !s.trim().is_empty()
+        {
+            return cap(s);
+        }
+    }
+    obj.values()
+        .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+        .map(cap)
+        .unwrap_or_default()
+}
+
 fn format_tool_input(params: &serde_json::Value) -> Option<String> {
     let obj = params.as_object()?;
     if obj.is_empty() {
@@ -1242,7 +1285,7 @@ fn parse_claude(v: &serde_json::Value) -> ParsedLine {
                     .unwrap_or("tool")
                     .to_string();
                 let input = req["input"].clone();
-                let summary = summarize_params(&input);
+                let summary = permission_detail(&input);
                 let reason = req["description"]
                     .as_str()
                     .or_else(|| req["decision_reason"].as_str())
@@ -1398,7 +1441,7 @@ fn parse_agy(v: &serde_json::Value) -> ParsedLine {
                     .unwrap_or("tool")
                     .to_string();
                 let input = req["input"].clone();
-                let summary = summarize_params(&input);
+                let summary = permission_detail(&input);
                 let reason = req["description"]
                     .as_str()
                     .or_else(|| req["decision_reason"].as_str())
@@ -1572,6 +1615,7 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
         let mut final_text: Option<String> = None;
         let mut final_stats: Option<TurnStats> = None;
         let mut result_error: Option<String> = None;
+        let mut denied_tool: Option<String> = None;
         let mut plan_tool_ids: HashSet<String> = HashSet::new();
         // `TaskCreate` entries wait for their tool result, which carries the
         // session's task id (`Task #12 created …`) that `TaskUpdate`s use.
@@ -1734,6 +1778,7 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
                                 spec.thread_root.is_some(),
                                 &tool_name,
                             ) {
+                                denied_tool = Some(format!("{tool_name} ({msg})"));
                                 if let Ok(mut guard) = shared_stdin.lock()
                                     && let Some(sin) = guard.as_mut()
                                 {
@@ -1787,13 +1832,16 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
                             let _ = tx.send(RunnerEvent::PermissionRequest(PermissionRequest {
                                 member: spec.member.clone(),
                                 thread_root: spec.thread_root,
-                                tool_name,
+                                tool_name: tool_name.clone(),
                                 summary,
                                 reason,
                                 can_always,
                                 reply: dec_tx,
                             }));
                             let decision = dec_rx.recv().unwrap_or(PermissionDecision::Deny);
+                            if decision == PermissionDecision::Deny {
+                                denied_tool = Some(tool_name);
+                            }
                             if let Ok(mut guard) = shared_stdin.lock()
                                 && let Some(sin) = guard.as_mut()
                             {
@@ -1893,6 +1941,13 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
             }
             Err(e) => Some(e.to_string()),
         };
+        let final_text = if error.is_some() {
+            final_text
+        } else {
+            final_text.or_else(|| {
+                denied_tool.map(|tool| format!("[stopped: permission denied for {tool}]"))
+            })
+        };
         let _ = tx.send(RunnerEvent::Finished {
             member: spec.member,
             msg_id: spec.msg_id,
@@ -1973,6 +2028,8 @@ fn run_agy_acp_loop(
     let mut prompt_sent = false;
     let mut tried_resume = false;
     let mut plan_tool_ids: HashSet<String> = HashSet::new();
+    let mut denied_tool: Option<String> = None;
+    let mut stop_reason: Option<String> = None;
 
     if let Some(out) = stdout {
         let mut reader = BufReader::new(out);
@@ -1994,7 +2051,7 @@ fn run_agy_acp_loop(
                         let tc = &params["toolCall"];
                         let tool_name = tc["name"].as_str().unwrap_or("tool").to_string();
                         let tc_args = acp_tool_args(tc);
-                        let summary = summarize_params(tc_args);
+                        let summary = permission_detail(tc_args);
                         let summary = if summary.is_empty() {
                             tc["title"].as_str().unwrap_or("").to_string()
                         } else {
@@ -2030,13 +2087,10 @@ fn run_agy_acp_loop(
                             .unwrap_or("deny")
                             .to_string();
 
-                        let chosen = if auto_deny_reason(
-                            spec.can_write,
-                            spec.thread_root.is_some(),
-                            &tool_name,
-                        )
-                        .is_some()
+                        let chosen = if let Some(why) =
+                            auto_deny_reason(spec.can_write, spec.thread_root.is_some(), &tool_name)
                         {
+                            denied_tool = Some(format!("{tool_name} ({why})"));
                             deny_id
                         } else if should_auto_allow_tool(
                             spec.can_write,
@@ -2067,7 +2121,10 @@ fn run_agy_acp_loop(
                                     always_allowed.insert(tool_name);
                                     always_id.unwrap_or(allow_id)
                                 }
-                                PermissionDecision::Deny => deny_id,
+                                PermissionDecision::Deny => {
+                                    denied_tool = Some(tool_name);
+                                    deny_id
+                                }
                             }
                         };
                         let resp = serde_json::json!({
@@ -2321,6 +2378,10 @@ fn run_agy_acp_loop(
                                         .to_string(),
                                 );
                             } else {
+                                stop_reason = v["result"]["stopReason"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(str::to_string);
                                 let u = &v["result"]["usage"];
                                 if u.is_object() {
                                     final_stats = Some(TurnStats {
@@ -2377,13 +2438,27 @@ fn run_agy_acp_loop(
             first.to_string()
         });
     }
+    let final_text = if error.is_some() {
+        None
+    } else if let Some(ref tool) = denied_tool {
+        Some(format!("[stopped: permission denied for {tool}]"))
+    } else if let Some(ref reason) = stop_reason
+        && !matches!(
+            reason.as_str(),
+            "end_turn" | "endTurn" | "completed" | "stop"
+        )
+    {
+        Some(format!("[stopped: {reason}]"))
+    } else {
+        None
+    };
     let _ = tx.send(RunnerEvent::Finished {
         member: spec.member,
         msg_id: spec.msg_id,
         thread_root: spec.thread_root,
         auto_hops: spec.auto_hops,
         session_id,
-        final_text: None,
+        final_text,
         stats: final_stats,
         error,
     });
@@ -3483,6 +3558,114 @@ for line in sys.stdin:
                     status: PlanStatus::Done,
                 }],
             }
+        );
+    }
+
+    #[test]
+    fn permission_detail_preserves_multiline_commands_and_acp_denial_reports_stop() {
+        let multiline_cmd = "git add src/a.rs src/b.rs\ngit commit -m \"Wrap long permission and question cards cleanly\"";
+        let claude_line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-ml",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": { "command": multiline_cmd },
+                "description": "Commit changes"
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            parse_stream_line(MemberKind::Claude, &claude_line),
+            ParsedLine::ControlPermission { ref summary, .. } if summary == multiline_cmd
+        ));
+
+        // Fake `agy acp` sends a multi-line permission request, gets denied,
+        // and immediately ends `session/prompt` with `stopReason: "cancelled"`.
+        let dir = std::env::temp_dir().join(format!("tangent-acp-deny-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_agy_deny.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+if "--help" in sys.argv:
+    sys.exit(0)
+cmd = "python3 -c '\nprint(1)\nprint(2)\nprint(3)\n'"
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid = req.get("method"), req.get("id")
+    def reply(res):
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+    if method == "initialize":
+        reply({"protocolVersion": 1})
+    elif method == "session/new":
+        reply({"sessionId": "s-deny", "configOptions": []})
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {
+                    "name": "run_command",
+                    "rawInput": {"CommandLine": cmd, "toolSummary": "Inspect state"}
+                },
+                "options": [
+                    {"kind": "allow_once", "optionId": "allow"},
+                    {"kind": "reject_once", "optionId": "deny"}
+                ]
+            }
+        }), flush=True)
+        perm_resp = json.loads(sys.stdin.readline())
+        assert perm_resp["id"] == 99
+        reply({"stopReason": "cancelled"})
+        break
+    else:
+        reply({})
+"#,
+        )
+        .unwrap();
+        let command = vec![
+            "python3".to_string(),
+            "-I".into(),
+            script.display().to_string(),
+        ];
+        let mut spec = spec_for(MemberKind::Agy, command);
+        spec.member = "gemini".into();
+        spec.permission_policy = PermissionPolicy::AcceptEdits;
+        let (tx, rx) = mpsc::channel();
+        spawn_turn(spec, tx).unwrap();
+
+        let mut perm_summary = None;
+        let mut finished_text = None;
+        let mut finished_err = None;
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            match ev {
+                RunnerEvent::PermissionRequest(req) => {
+                    perm_summary = Some(req.summary.clone());
+                    let _ = req.reply.send(PermissionDecision::Deny);
+                }
+                RunnerEvent::Finished {
+                    final_text, error, ..
+                } => {
+                    finished_text = final_text;
+                    finished_err = error;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let summary = perm_summary.expect("permission request emitted");
+        assert!(
+            summary.contains("print(1)\nprint(2)\nprint(3)"),
+            "{summary}"
+        );
+        assert_eq!(finished_err, None);
+        assert_eq!(
+            finished_text.as_deref(),
+            Some("[stopped: permission denied for run_command]")
         );
     }
 }

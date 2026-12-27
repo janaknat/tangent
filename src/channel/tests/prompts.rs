@@ -131,3 +131,214 @@ fn inline_question_card_supports_single_multi_other_and_multi_question() {
         QuestionReply::Dismiss => panic!("expected answers"),
     }
 }
+
+#[test]
+fn inline_permission_wraps_and_scrolls_long_multiline_command() {
+    let mut app = app();
+    let (tx, _rx) = mpsc::channel();
+    let cmd = (1..=12)
+        .map(|i| format!("echo CMD_LINE_{i:02} --with-extra-argument-to-ensure-wrapping"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.perm_queue.push_back(PermissionRequest {
+        member: "claude".into(),
+        thread_root: None,
+        tool_name: "Bash".into(),
+        summary: cmd,
+        reason: "Run multi-line build and commit sequence".into(),
+        can_always: true,
+        reply: tx,
+    });
+
+    let (w, h) = (72u16, 18u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let render = |app: &mut ChannelApp, term: &mut Terminal<TestBackend>| -> String {
+        term.draw(|f| app.draw(f)).unwrap();
+        render_rows(term.backend().buffer(), w, h)
+            .into_iter()
+            .map(|r| r.concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let top = render(&mut app, &mut term);
+    assert!(top.contains("CMD_LINE_01"), "{top}");
+    assert!(top.contains("PgUp/PgDn"), "{top}");
+    assert!(top.contains("[y] Yes"), "{top}");
+    assert!(top.contains("[a] Always"), "{top}");
+    assert!(top.contains("[n] No"), "{top}");
+    assert!(!top.contains("CMD_LINE_12"), "{top}");
+
+    // Scroll down with PageDown until the bottom of the command is visible.
+    for _ in 0..8 {
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    }
+    let bottom = render(&mut app, &mut term);
+    assert!(bottom.contains("CMD_LINE_12"), "{bottom}");
+    assert!(bottom.contains("[y] Yes"), "{bottom}");
+    assert!(bottom.contains("[n] No"), "{bottom}");
+
+    // Mouse wheel up inside the inline prompt rect scrolls back toward the top.
+    let rect = app.inline_prompt_rect.expect("inline_prompt_rect recorded");
+    for _ in 0..10 {
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: rect.x + 2,
+            row: rect.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    let back_top = render(&mut app, &mut term);
+    assert!(back_top.contains("CMD_LINE_01"), "{back_top}");
+}
+
+#[test]
+fn inline_question_wraps_long_options_shows_more_than_six_and_scrolls() {
+    let mut app = app();
+    let (q_tx, _q_rx) = mpsc::channel();
+    let options: Vec<runner::QuestionOption> = (1..=8)
+        .map(|i| runner::QuestionOption {
+            label: format!("Choice {i}"),
+            description: format!(
+                "Detailed multi-word explanation for option number {i} ending with OPT_{i}_TAIL"
+            ),
+        })
+        .collect();
+    app.question_queue.push_back(QuestionRequest {
+        member: "claude".into(),
+        thread_root: None,
+        questions: vec![QuestionItem {
+            header: "Architecture".into(),
+            question: "Which long multi-line architecture option should we choose for the next milestone? QUESTION_END_MARKER".into(),
+            multi_select: false,
+            options,
+        }],
+        reply: q_tx,
+        handoff: None,
+    });
+
+    let (w, h) = (68u16, 20u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let render = |app: &mut ChannelApp, term: &mut Terminal<TestBackend>| -> String {
+        term.draw(|f| app.draw(f)).unwrap();
+        render_rows(term.backend().buffer(), w, h)
+            .into_iter()
+            .map(|r| r.concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let initial = render(&mut app, &mut term);
+    assert!(initial.contains("QUESTION_END_MARKER"), "{initial}");
+    assert!(initial.contains("OPT_1_TAIL"), "{initial}");
+    assert!(initial.contains("PgUp/PgDn"), "{initial}");
+
+    // Move selection down to the 8th option (past the old 6-option cap); auto-scroll reveals it.
+    for _ in 0..7 {
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let _ = render(&mut app, &mut term);
+    }
+    let at_opt8 = render(&mut app, &mut term);
+    assert!(at_opt8.contains("Choice 8"), "{at_opt8}");
+    assert!(at_opt8.contains("OPT_8_TAIL"), "{at_opt8}");
+
+    // Manual scroll up via PageUp brings the wrapped question back into view.
+    for _ in 0..8 {
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    }
+    let scrolled_up = render(&mut app, &mut term);
+    assert!(scrolled_up.contains("QUESTION_END_MARKER"), "{scrolled_up}");
+    assert!(app.question_ui.manual_scroll);
+
+    // Moving selection again clears manual_scroll and snaps back to the selected option.
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert!(!app.question_ui.manual_scroll);
+    let snapped = render(&mut app, &mut term);
+    assert!(snapped.contains("[o] Other"), "{snapped}");
+}
+
+#[test]
+fn dispatch_modal_wraps_and_scrolls_long_question_and_permission() {
+    let mut app = app();
+    let (q_tx, _q_rx) = mpsc::channel();
+    let options: Vec<runner::QuestionOption> = (1..=8)
+        .map(|i| runner::QuestionOption {
+            label: format!("BgOpt {i}"),
+            description: format!("Long description for background choice {i} BG_OPT_{i}_END"),
+        })
+        .collect();
+    app.push_dispatch(
+        "bg-chan".into(),
+        "bg".into(),
+        DispatchKind::Question(QuestionRequest {
+            member: "claude".into(),
+            thread_root: None,
+            questions: vec![QuestionItem {
+                header: "Bg".into(),
+                question: "Pick a background strategy from this long wrapped list".into(),
+                multi_select: false,
+                options,
+            }],
+            reply: q_tx,
+            handoff: None,
+        }),
+    );
+    app.open_dispatch_modal();
+
+    let (w, h) = (76u16, 18u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let render = |app: &mut ChannelApp, term: &mut Terminal<TestBackend>| -> String {
+        term.draw(|f| app.draw(f)).unwrap();
+        render_rows(term.backend().buffer(), w, h)
+            .into_iter()
+            .map(|r| r.concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let q_top = render(&mut app, &mut term);
+    assert!(q_top.contains("BG_OPT_1_END"), "{q_top}");
+    assert!(q_top.contains("PgUp/PgDn"), "{q_top}");
+
+    for _ in 0..7 {
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let _ = render(&mut app, &mut term);
+    }
+    let q_bottom = render(&mut app, &mut term);
+    assert!(q_bottom.contains("BgOpt 8"), "{q_bottom}");
+    assert!(q_bottom.contains("BG_OPT_8_END"), "{q_bottom}");
+
+    // Now test a long multi-line background permission in the HUD modal.
+    app.dispatches.clear();
+    let (p_tx, _p_rx) = mpsc::channel();
+    let long_cmd = (1..=14)
+        .map(|i| format!("step_{i:02} --flag=value"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.push_dispatch(
+        "bg-chan".into(),
+        "bg".into(),
+        DispatchKind::Permission(PermissionRequest {
+            member: "claude".into(),
+            thread_root: None,
+            tool_name: "Bash".into(),
+            summary: long_cmd,
+            reason: "BG_REASON_TAIL".into(),
+            can_always: true,
+            reply: p_tx,
+        }),
+    );
+    app.open_dispatch_modal();
+
+    let p_top = render(&mut app, &mut term);
+    assert!(p_top.contains("step_01"), "{p_top}");
+    assert!(p_top.contains("[y] Yes"), "{p_top}");
+    assert!(p_top.contains("PgUp/PgDn"), "{p_top}");
+
+    for _ in 0..6 {
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    }
+    let p_bottom = render(&mut app, &mut term);
+    assert!(p_bottom.contains("BG_REASON_TAIL"), "{p_bottom}");
+    assert!(p_bottom.contains("[y] Yes"), "{p_bottom}");
+}

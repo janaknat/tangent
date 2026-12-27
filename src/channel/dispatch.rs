@@ -90,6 +90,12 @@ impl ChannelApp {
             KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Esc => {
                 self.snooze_dispatch(dispatch_id);
             }
+            KeyCode::PageUp => {
+                self.dispatch_scroll = self.dispatch_scroll.saturating_sub(4);
+            }
+            KeyCode::PageDown => {
+                self.dispatch_scroll = self.dispatch_scroll.saturating_add(4);
+            }
             KeyCode::Enter => {
                 if is_perm {
                     self.resolve_dispatch_decision(dispatch_id, PermissionDecision::Allow);
@@ -119,6 +125,7 @@ impl ChannelApp {
         if self.focus != Focus::Dispatch {
             self.dispatch_prev_focus = self.focus;
         }
+        self.dispatch_scroll = 0;
         self.focus = Focus::Dispatch;
     }
 
@@ -134,6 +141,7 @@ impl ChannelApp {
     }
 
     pub(super) fn resolve_dispatch_decision(&mut self, dispatch_id: u64, dec: PermissionDecision) {
+        self.dispatch_scroll = 0;
         if let Some(pos) = self.dispatches.iter().position(|d| d.id == dispatch_id) {
             let item = self.dispatches.remove(pos).unwrap();
             let label = match dec {
@@ -207,6 +215,7 @@ impl ChannelApp {
     }
 
     pub(super) fn snooze_dispatch(&mut self, dispatch_id: u64) {
+        self.dispatch_scroll = 0;
         if let Some(item) = self.dispatches.iter_mut().find(|d| d.id == dispatch_id) {
             item.snoozed = true;
             let name = item.channel_name.clone();
@@ -221,6 +230,7 @@ impl ChannelApp {
     }
 
     pub(super) fn dismiss_dispatch(&mut self, dispatch_id: u64) {
+        self.dispatch_scroll = 0;
         if let Some(pos) = self.dispatches.iter().position(|d| d.id == dispatch_id) {
             self.dispatches.remove(pos);
         }
@@ -286,7 +296,10 @@ impl ChannelApp {
         let inner_w = w.saturating_sub(2) as usize;
 
         let line0 = Line::from(Span::styled(
-            format!(" {}", truncate_chars(&headline, inner_w.saturating_sub(1))),
+            format!(
+                " {}",
+                crate::util::quote(&headline, inner_w.saturating_sub(1))
+            ),
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -404,9 +417,9 @@ impl ChannelApp {
             let other_buf = self.dispatch_question_ui.other_buf.clone();
             let checked = self.dispatch_question_ui.checked.clone();
 
-            let w = 72u16.min(area.width.saturating_sub(2)).max(32);
-            let inner_w = w.saturating_sub(4) as usize;
-            let mut lines: Vec<(Line<'static>, Option<DispatchClick>)> = Vec::new();
+            let w = 78u16.min(area.width.saturating_sub(2)).max(32);
+            let inner_w = w.saturating_sub(3) as usize;
+            let mut rows: Vec<(Line<'static>, Option<DispatchClick>)> = Vec::new();
             let q_prefix = if q_len > 1 {
                 format!("Q{}/{q_len}: ", q_idx + 1)
             } else if !q_clone.header.is_empty() {
@@ -414,97 +427,139 @@ impl ChannelApp {
             } else {
                 String::new()
             };
-            lines.push((
-                Line::from(Span::styled(
-                    format!(
-                        " {}",
-                        truncate_chars(&format!("{q_prefix}{}", q_clone.question), inner_w)
-                    ),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                None,
-            ));
-            for (i, opt) in q_clone.options.iter().take(6).enumerate() {
-                let key = QUESTION_KEYS.get(i).copied().unwrap_or(' ');
-                let active = !typing_other && sel == i;
-                let check = if q_clone.multi_select {
-                    if checked.get(i).copied().unwrap_or(false) {
-                        "[x] "
-                    } else {
-                        "[ ] "
-                    }
-                } else {
-                    ""
-                };
-                let desc = if opt.description.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", opt.description)
-                };
-                let body = truncate_chars(
-                    &format!("[{key}] {check}{}{desc}", opt.label),
-                    inner_w.saturating_sub(2),
-                );
-                let line = if active {
-                    Line::from(vec![
-                        Span::styled(
-                            " ❯ ",
-                            Style::default()
-                                .fg(TANGERINE_COLOR)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            body,
-                            Style::default()
-                                .fg(TANGERINE_COLOR)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ])
-                } else {
-                    Line::from(Span::styled(
-                        format!("   {body}"),
-                        Style::default().fg(Color::Gray),
-                    ))
-                };
-                lines.push((line, Some(DispatchClick::AnswerOption(i))));
+            for ql in wrap_prompt_lines(
+                &format!("{q_prefix}{}", q_clone.question),
+                inner_w,
+                " ",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ) {
+                rows.push((ql, None));
             }
+
+            let mut selected_span: Option<(usize, usize)> = None;
+            for (i, opt) in q_clone.options.iter().enumerate() {
+                let active = !typing_other && sel == i;
+                let start = rows.len();
+                for line in wrap_question_option(
+                    i,
+                    opt,
+                    q_clone
+                        .multi_select
+                        .then(|| checked.get(i).copied().unwrap_or(false)),
+                    active,
+                    inner_w,
+                    TANGERINE_COLOR,
+                    " ",
+                ) {
+                    rows.push((line, Some(DispatchClick::AnswerOption(i))));
+                }
+                if active {
+                    selected_span = Some((start, rows.len()));
+                }
+            }
+
+            let other_start = rows.len();
             let other_active = typing_other || sel == q_clone.options.len();
-            let other_line = if typing_other {
-                let shown = truncate_chars(&other_buf, inner_w.saturating_sub(14));
-                Line::from(vec![
-                    Span::styled(
-                        " ❯ [o] Other: ",
+            let mut other_cursor: Option<(usize, u16)> = None;
+            if typing_other {
+                let prefix = " ❯ [o] Other: ";
+                let wrapped = wrap_text(&format!("{prefix}{other_buf}"), inner_w);
+                for (li, seg) in wrapped.iter().enumerate() {
+                    if li == 0 {
+                        let rest = seg.strip_prefix(prefix).unwrap_or(seg.as_str()).to_string();
+                        rows.push((
+                            Line::from(vec![
+                                Span::styled(
+                                    prefix,
+                                    Style::default()
+                                        .fg(TANGERINE_COLOR)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(rest, Style::default().fg(Color::White)),
+                            ]),
+                            Some(DispatchClick::AnswerOther),
+                        ));
+                    } else {
+                        rows.push((
+                            Line::from(Span::styled(
+                                format!(" {seg}"),
+                                Style::default().fg(Color::White),
+                            )),
+                            Some(DispatchClick::AnswerOther),
+                        ));
+                    }
+                }
+                if let Some(last) = wrapped.last() {
+                    let extra = if wrapped.len() > 1 { 1 } else { 0 };
+                    other_cursor = Some((
+                        other_start + wrapped.len() - 1,
+                        (UnicodeWidthStr::width(last.as_str()) + extra) as u16,
+                    ));
+                }
+            } else if other_active {
+                rows.push((
+                    Line::from(Span::styled(
+                        " ❯ [o] Other (type custom answer)",
                         Style::default()
                             .fg(TANGERINE_COLOR)
                             .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(shown, Style::default().fg(Color::White)),
-                ])
-            } else if other_active {
-                Line::from(Span::styled(
-                    " ❯ [o] Other (type custom answer)",
-                    Style::default()
-                        .fg(TANGERINE_COLOR)
-                        .add_modifier(Modifier::BOLD),
-                ))
+                    )),
+                    Some(DispatchClick::AnswerOther),
+                ));
             } else {
-                Line::from(Span::styled(
-                    "   [o] Other (type custom answer)",
-                    Style::default().fg(Color::DarkGray),
-                ))
-            };
-            let other_row_idx = lines.len();
-            lines.push((other_line, Some(DispatchClick::AnswerOther)));
-            lines.push((Line::from(""), None));
+                rows.push((
+                    Line::from(Span::styled(
+                        "   [o] Other (type custom answer)",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    Some(DispatchClick::AnswerOther),
+                ));
+            }
+            if other_active {
+                selected_span = Some((other_start, rows.len()));
+            }
 
-            let h = (lines.len() as u16 + 3).min(area.height);
+            let max_h = area.height.saturating_sub(2).max(6).min(area.height);
+            let h = (rows.len() as u16 + 4).min(max_h);
+            let body_avail = h.saturating_sub(4) as usize;
+            let max_scroll = rows.len().saturating_sub(body_avail);
+            if !self.dispatch_question_ui.manual_scroll
+                && let Some((sel_start, sel_end)) = selected_span
+                && body_avail > 0
+            {
+                if sel_start < self.dispatch_question_ui.scroll {
+                    self.dispatch_question_ui.scroll = sel_start;
+                } else if sel_end > self.dispatch_question_ui.scroll + body_avail {
+                    self.dispatch_question_ui.scroll = sel_end.saturating_sub(body_avail);
+                }
+            }
+            self.dispatch_question_ui.scroll = self.dispatch_question_ui.scroll.min(max_scroll);
+            let scroll = self.dispatch_question_ui.scroll;
+            let total_rows = rows.len();
+
             let rx = area.x + area.width.saturating_sub(w) / 2;
             let ry = area.y + area.height.saturating_sub(h) / 3;
             let rect = Rect::new(rx, ry, w, h);
 
-            let btn_y = ry + 1 + lines.len() as u16;
+            let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(body_avail + 2);
+            for (row_i, (line, hit)) in rows.into_iter().skip(scroll).take(body_avail).enumerate() {
+                if let Some(act) = hit {
+                    let y = ry + 1 + row_i as u16;
+                    if y < rect.bottom().saturating_sub(1) {
+                        self.dispatch_hits.push((
+                            Rect::new(rx + 1, y, w.saturating_sub(2), 1),
+                            did,
+                            act,
+                        ));
+                    }
+                }
+                rendered_lines.push(line);
+            }
+            rendered_lines.push(Line::from(""));
+
+            let btn_y = ry + 1 + rendered_lines.len() as u16;
             let mut bx = rx + 2;
             let mut action_spans = vec![Span::raw(" ")];
             let mut actions: Vec<(&str, Color, DispatchClick)> = Vec::new();
@@ -519,7 +574,7 @@ impl ChannelApp {
             actions.push((" [l] Later ", Color::Gray, DispatchClick::Snooze));
             for (lbl, bg, act) in actions {
                 let bw = lbl.len() as u16;
-                if bx + bw < rect.right() {
+                if bx + bw < rect.right() && btn_y < rect.bottom().saturating_sub(1) {
                     self.dispatch_hits
                         .push((Rect::new(bx, btn_y, bw, 1), did, act));
                     action_spans.push(Span::styled(
@@ -533,41 +588,34 @@ impl ChannelApp {
                     bx += bw + 1;
                 }
             }
-            let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(lines.len() + 1);
-            for (row_i, (line, hit)) in lines.into_iter().enumerate() {
-                if let Some(act) = hit {
-                    let y = ry + 1 + row_i as u16;
-                    if y < rect.bottom().saturating_sub(1) {
-                        self.dispatch_hits.push((
-                            Rect::new(rx + 1, y, w.saturating_sub(2), 1),
-                            did,
-                            act,
-                        ));
-                    }
-                }
-                rendered_lines.push(line);
-            }
             rendered_lines.push(Line::from(action_spans));
 
+            let mut block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(TANGERINE_COLOR))
+                .title(Span::styled(
+                    truncate_chars(&title, w.saturating_sub(2) as usize),
+                    Style::default()
+                        .fg(TANGERINE_COLOR)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            if total_rows > body_avail && body_avail > 0 {
+                let first = scroll + 1;
+                let last = (scroll + body_avail).min(total_rows);
+                block = block.title_bottom(Span::styled(
+                    format!(" ↑↓ PgUp/PgDn or scroll ({first}-{last}/{total_rows}) "),
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+
             f.render_widget(Clear, rect);
-            f.render_widget(
-                Paragraph::new(rendered_lines).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(TANGERINE_COLOR))
-                        .title(Span::styled(
-                            truncate_chars(&title, w.saturating_sub(2) as usize),
-                            Style::default()
-                                .fg(TANGERINE_COLOR)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                ),
-                rect,
-            );
-            if typing_other {
-                let cy = ry + 1 + other_row_idx as u16;
-                let cx = (rx + 1 + 14 + UnicodeWidthStr::width(other_buf.as_str()) as u16)
-                    .min(rect.right().saturating_sub(2));
+            f.render_widget(Paragraph::new(rendered_lines).block(block), rect);
+            if let Some((row_idx, col_w)) = other_cursor
+                && row_idx >= scroll
+                && row_idx - scroll < body_avail
+            {
+                let cy = ry + 1 + (row_idx - scroll) as u16;
+                let cx = (rx + 1 + col_w).min(rect.right().saturating_sub(2));
                 if cy < rect.bottom().saturating_sub(1) {
                     f.set_cursor_position(Position::new(cx, cy));
                 }
@@ -578,26 +626,40 @@ impl ChannelApp {
         let headline = d.headline();
         let reason = d.reason().to_string();
 
-        let w = 68u16.min(area.width.saturating_sub(2)).max(28);
-        let inner_w = w.saturating_sub(4) as usize;
-        let mut lines = vec![Line::from(Span::styled(
-            format!(" {}", truncate_chars(&headline, inner_w)),
+        let w = 76u16.min(area.width.saturating_sub(2)).max(28);
+        let inner_w = w.saturating_sub(3) as usize;
+        let mut body = wrap_prompt_lines(
+            &headline,
+            inner_w,
+            " ",
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
-        ))];
+        );
         if !reason.is_empty() && reason != headline {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", truncate_chars(&reason, inner_w)),
+            body.extend(wrap_prompt_lines(
+                &reason,
+                inner_w,
+                " ",
                 Style::default().fg(Color::Gray),
-            )));
+            ));
         }
-        lines.push(Line::from(""));
 
-        let h = (lines.len() as u16 + 3).min(area.height);
+        let max_h = area.height.saturating_sub(2).max(6).min(area.height);
+        let h = (body.len() as u16 + 4).min(max_h);
+        let body_avail = h.saturating_sub(4) as usize;
+        let max_scroll = body.len().saturating_sub(body_avail);
+        self.dispatch_scroll = self.dispatch_scroll.min(max_scroll);
+        let scroll = self.dispatch_scroll;
+        let total_rows = body.len();
+
         let rx = area.x + area.width.saturating_sub(w) / 2;
         let ry = area.y + area.height.saturating_sub(h) / 3;
         let rect = Rect::new(rx, ry, w, h);
+
+        let mut lines: Vec<Line<'static>> =
+            body.into_iter().skip(scroll).take(body_avail).collect();
+        lines.push(Line::from(""));
 
         let btn_y = ry + 1 + lines.len() as u16;
         let mut bx = rx + 2;
@@ -632,7 +694,7 @@ impl ChannelApp {
         };
         for (lbl, bg, act) in actions {
             let bw = lbl.len() as u16;
-            if bx + bw < rect.right() {
+            if bx + bw < rect.right() && btn_y < rect.bottom().saturating_sub(1) {
                 self.dispatch_hits
                     .push((Rect::new(bx, btn_y, bw, 1), did, act));
                 action_spans.push(Span::styled(
@@ -648,20 +710,25 @@ impl ChannelApp {
         }
         lines.push(Line::from(action_spans));
 
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(TANGERINE_COLOR))
+            .title(Span::styled(
+                truncate_chars(&title, w.saturating_sub(2) as usize),
+                Style::default()
+                    .fg(TANGERINE_COLOR)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        if total_rows > body_avail && body_avail > 0 {
+            let first = scroll + 1;
+            let last = (scroll + body_avail).min(total_rows);
+            block = block.title_bottom(Span::styled(
+                format!(" ↑↓ PgUp/PgDn or scroll ({first}-{last}/{total_rows}) "),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+
         f.render_widget(Clear, rect);
-        f.render_widget(
-            Paragraph::new(lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(TANGERINE_COLOR))
-                    .title(Span::styled(
-                        truncate_chars(&title, w.saturating_sub(2) as usize),
-                        Style::default()
-                            .fg(TANGERINE_COLOR)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-            ),
-            rect,
-        );
+        f.render_widget(Paragraph::new(lines).block(block), rect);
     }
 }

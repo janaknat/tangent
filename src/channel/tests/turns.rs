@@ -222,3 +222,30 @@ fn esc_opens_one_key_stop_picker_and_stops_only_chosen_agent() {
     assert!(app.running.is_empty());
     assert!(app.state.get_msg(gm).unwrap().text.contains("[cancelled]"));
 }
+
+#[test]
+fn start_turn_skips_empty_prompt_without_pushing_blank_message() {
+    let mut app = app();
+    let user_msg = app
+        .state
+        .push_message("you", "", "hello", None, false, false);
+    {
+        let m = app.state.members.get_mut("claude").unwrap();
+        m.session_id = Some("sess-1".into());
+        m.command = vec!["nonexistent-binary-must-not-spawn".into()];
+    }
+    app.state.mark_briefed("claude", user_msg);
+    let before = app.state.messages.len();
+
+    // `up_to_msg_id <= last_seen_id` with an active session and unchanged brief
+    // yields an empty prompt; start_turn must no-op without pushing a bubble.
+    app.start_turn(PendingTurn {
+        member: "claude".into(),
+        thread_root: None,
+        up_to_msg_id: user_msg,
+        auto_hops: 0,
+        also_main: false,
+    });
+    assert!(app.running.is_empty());
+    assert_eq!(app.state.messages.len(), before);
+}

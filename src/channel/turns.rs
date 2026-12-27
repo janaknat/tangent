@@ -146,6 +146,9 @@ pub(super) fn start_turn_in(
     if !editor_ctx.is_empty() {
         prompt = format!("{editor_ctx}{prompt}");
     }
+    if prompt.trim().is_empty() {
+        return Ok(());
+    }
     let (session_id, fork_session) = match turn.thread_root {
         Some(root) => {
             if let Some(tid) = state.thread_session(root, &member.name) {

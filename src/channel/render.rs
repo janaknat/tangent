@@ -455,6 +455,7 @@ impl ChannelApp {
         self.slash_hits.clear();
         self.perm_hits.clear();
         self.question_hits.clear();
+        self.inline_prompt_rect = None;
         // Forget an Esc-dismissal once the cursor leaves that `@token`.
         if let Some((focus, at)) = self.mention_dismissed {
             let input = match focus {
@@ -472,45 +473,41 @@ impl ChannelApp {
             .perm_queue
             .front()
             .is_some_and(|r| r.thread_root.is_some() && r.thread_root == self.open_thread);
-        let perm_h = self.perm_queue.front().map_or(0u16, |r| {
-            let has_reason = !r.reason.is_empty() && r.reason != r.summary;
-            let choices = if r.can_always { 3 } else { 2 };
-            // rule (1) + header (1) + optional reason (0/1) + question (1) + choices (2/3)
-            3 + u16::from(has_reason) + choices
-        });
-
         let question_in_thread = !has_perm
             && self
                 .question_queue
                 .front()
                 .is_some_and(|r| r.thread_root.is_some() && r.thread_root == self.open_thread);
-        let question_h = if !has_perm
-            && let Some(req) = self.question_queue.front()
-            && let Some(q) = req.questions.get(self.question_ui.q_idx)
-        {
-            let opt_rows = (q.options.len() + 1).min(8) as u16;
-            // rule (1) + header (1) + question (1) + options + other + optional multi-select bar
-            3 + opt_rows + u16::from(q.multi_select)
-        } else {
-            0
-        };
-
         let inline_in_thread = if has_perm {
             perm_in_thread
         } else {
             question_in_thread
         };
-        let inline_h = if has_perm { perm_h } else { question_h };
+        let prompt_w = if inline_in_thread {
+            self.areas
+                .thread_msgs
+                .map_or(self.areas.main_msgs.width, |t| t.width)
+        } else {
+            self.areas.main_msgs.width
+        };
+        let inline_h = if has_perm {
+            self.inline_permission_height(prompt_w)
+        } else {
+            self.inline_question_height(prompt_w)
+        };
 
         let (main_msgs_area, main_perm_area) = if inline_h > 0 && !inline_in_thread {
             let m = self.areas.main_msgs;
             let total_h = m.height + self.areas.main_input.height;
-            let ph = inline_h.min(total_h);
+            let max_h = (total_h * 65 / 100)
+                .max(8)
+                .min(total_h.saturating_sub(3).max(4))
+                .min(total_h);
+            let ph = inline_h.min(max_h);
             let mh = total_h.saturating_sub(ph);
-            (
-                Rect::new(m.x, m.y, m.width, mh),
-                Some(Rect::new(m.x, m.y + mh, m.width, ph)),
-            )
+            let pa = Rect::new(m.x, m.y + mh, m.width, ph);
+            self.inline_prompt_rect = Some(pa);
+            (Rect::new(m.x, m.y, m.width, mh), Some(pa))
         } else {
             (self.areas.main_msgs, None)
         };
@@ -595,12 +592,15 @@ impl ChannelApp {
                     let in_h = self.areas.thread_input.map_or(0, |r| r.height);
                     let ft_h = self.areas.thread_footer.map_or(0, |r| r.height);
                     let total_h = m.height + in_h + ft_h;
-                    let ph = inline_h.min(total_h);
+                    let max_h = (total_h * 65 / 100)
+                        .max(8)
+                        .min(total_h.saturating_sub(3).max(4))
+                        .min(total_h);
+                    let ph = inline_h.min(max_h);
                     let mh = total_h.saturating_sub(ph);
-                    (
-                        Rect::new(m.x, m.y, m.width, mh),
-                        Some(Rect::new(m.x, m.y + mh, m.width, ph)),
-                    )
+                    let pa = Rect::new(m.x, m.y + mh, m.width, ph);
+                    self.inline_prompt_rect = Some(pa);
+                    (Rect::new(m.x, m.y, m.width, mh), Some(pa))
                 } else {
                     (m, None)
                 };
