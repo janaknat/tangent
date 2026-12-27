@@ -211,14 +211,14 @@ impl ChannelApp {
         let Some(sp) = self.slash_popup() else {
             return;
         };
-        let n = sp.options.len();
+        let n = sp.items.len();
         let sel = self.slash_sel.min(n.saturating_sub(1));
         self.slash_sel = sel;
         let anchor = match sp.focus {
             Focus::Main | Focus::Vim | Focus::Tangerine | Focus::Dispatch => self.areas.main_input,
             Focus::Thread => self.areas.thread_input.unwrap_or(self.areas.main_input),
         };
-        let w = 62.min(anchor.width.max(30)).min(area.width);
+        let w = 72.min(anchor.width.max(36)).min(area.width);
         let max_vis = 10usize.min(anchor.y.saturating_sub(area.y + 2) as usize);
         if max_vis == 0 {
             return;
@@ -230,19 +230,31 @@ impl ChannelApp {
         }
         let scroll = sel.saturating_sub(vis.saturating_sub(1));
         let rect = Rect::new(anchor.x, anchor.y - h, w, h);
+        let inner_w = w.saturating_sub(2) as usize;
+        let label_w = sp
+            .items
+            .iter()
+            .map(|i| UnicodeWidthStr::width(i.label.as_str()))
+            .max()
+            .unwrap_or(10)
+            .clamp(10, 26)
+            .min(inner_w.saturating_sub(6).max(6));
+        let desc_w = inner_w.saturating_sub(label_w + 3);
         let mut lines = Vec::new();
-        for (row_idx, (opt_idx, opt)) in sp
-            .options
+        for (row_idx, (opt_idx, item)) in sp
+            .items
             .iter()
             .enumerate()
             .skip(scroll)
             .take(vis)
             .enumerate()
         {
-            let cmd = format!("/{}", opt.name);
+            let lbl = truncate_chars(&item.label, label_w);
+            let pad = label_w.saturating_sub(UnicodeWidthStr::width(lbl.as_str()));
+            let desc = truncate_chars(&item.desc, desc_w);
             let line = if opt_idx == sel {
                 Line::from(Span::styled(
-                    format!(" {cmd:<13} {}", opt.desc),
+                    format!(" {lbl}{:pad$}  {desc}", ""),
                     Style::default()
                         .fg(Color::Black)
                         .bg(Color::Cyan)
@@ -251,12 +263,10 @@ impl ChannelApp {
             } else {
                 Line::from(vec![
                     Span::styled(
-                        format!(" {cmd:<13} "),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
+                        format!(" {lbl}{:pad$}  ", ""),
+                        Style::default().fg(item.color).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(opt.desc, Style::default().fg(Color::Gray)),
+                    Span::styled(desc, Style::default().fg(Color::Gray)),
                 ])
             };
             lines.push(line);
@@ -268,11 +278,7 @@ impl ChannelApp {
         }
         f.render_widget(Clear, rect);
         f.render_widget(
-            Paragraph::new(lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" / commands (↑↓ · Tab/Enter · Esc) "),
-            ),
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(sp.title)),
             rect,
         );
     }

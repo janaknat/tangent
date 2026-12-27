@@ -315,10 +315,634 @@ pub(super) fn slash_options(query: &str) -> Vec<&'static SlashOption> {
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SlashItem {
+    pub(super) label: String,
+    pub(super) insert: String,
+    pub(super) desc: String,
+    pub(super) color: Color,
+    /// Execute immediately when picked with Enter or a mouse click.
+    pub(super) execute: bool,
+    /// Append a trailing space when inserted without executing so the next
+    /// argument's popup opens right away.
+    pub(super) add_space: bool,
+    /// When the user already typed `label` exactly (no trailing space), let
+    /// Enter run the current input line instead of advancing to another arg.
+    pub(super) enter_runs_exact: bool,
+    /// Member whose CLI options should be discovered in the background when
+    /// this item is accepted (e.g. picking `<member>` for `/model` or `/opt`).
+    pub(super) probe_member: Option<String>,
+}
+
 pub(super) struct SlashPopup {
     pub(super) focus: Focus,
+    pub(super) title: String,
     pub(super) query: String,
-    pub(super) options: Vec<&'static SlashOption>,
+    pub(super) items: Vec<SlashItem>,
+}
+
+/// Parses an in-progress `/cmd arg1 arg2…` at the cursor once at least one
+/// whitespace separator follows `/cmd`. Returns `None` when the cursor isn't
+/// at the end of the line (editing mid-line shouldn't pop completions).
+struct SlashArgQuery<'a> {
+    cmd: String,
+    done: Vec<&'a str>,
+    partial: &'a str,
+}
+
+fn slash_arg_query(input: &TextInput) -> Option<SlashArgQuery<'_>> {
+    let cur_b = input.byte_index(input.cursor);
+    if !input.text[cur_b..].trim().is_empty() {
+        return None;
+    }
+    let before = input.text[..cur_b].trim_start();
+    let rest = before.strip_prefix('/')?;
+    let ws = rest.find(char::is_whitespace)?;
+    let cmd = rest[..ws].to_ascii_lowercase();
+    if cmd.is_empty() {
+        return None;
+    }
+    let after_cmd = &rest[ws..];
+    let trailing_ws = after_cmd.chars().last().is_some_and(char::is_whitespace);
+    let mut tokens: Vec<&str> = after_cmd.split_whitespace().collect();
+    let partial = if trailing_ws {
+        ""
+    } else {
+        tokens.pop().unwrap_or("")
+    };
+    Some(SlashArgQuery {
+        cmd,
+        done: tokens,
+        partial,
+    })
+}
+
+fn filter_items(items: Vec<SlashItem>, partial: &str) -> Vec<SlashItem> {
+    let q = partial.trim().trim_start_matches('@').to_ascii_lowercase();
+    if q.is_empty() {
+        return items;
+    }
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+    for item in items {
+        let lbl = item.label.to_ascii_lowercase();
+        let desc = item.desc.to_ascii_lowercase();
+        if lbl.starts_with(&q) {
+            starts.push(item);
+        } else if lbl.contains(&q) || desc.contains(&q) {
+            contains.push(item);
+        }
+    }
+    starts.extend(contains);
+    starts
+}
+
+fn member_items(
+    state: &ChannelState,
+    prefix: &str,
+    execute: bool,
+    enter_runs_exact: bool,
+    probe: bool,
+    desc_fn: impl Fn(&MemberState) -> String,
+) -> Vec<SlashItem> {
+    state
+        .active_members()
+        .into_iter()
+        .map(|m| SlashItem {
+            label: m.name.clone(),
+            insert: format!("{prefix} {}", m.name),
+            desc: desc_fn(m),
+            color: member_color(state, &m.name),
+            execute,
+            add_space: !execute,
+            enter_runs_exact,
+            probe_member: probe.then(|| m.name.clone()),
+        })
+        .collect()
+}
+
+fn member_role_desc(state: &ChannelState, m: &MemberState) -> String {
+    let provider = match m.kind {
+        MemberKind::Claude => "claude",
+        MemberKind::Agy => "gemini",
+    };
+    let role = if state.can_write(&m.name) {
+        "current writer ✎"
+    } else {
+        "read-only"
+    };
+    if m.model.is_empty() {
+        format!("{provider} · {role}")
+    } else {
+        format!("{provider} ({}) · {role}", m.model)
+    }
+}
+
+fn slash_arg_popup(
+    state: &ChannelState,
+    running: &BTreeMap<String, RunningTurn>,
+    focus: Focus,
+    q: SlashArgQuery<'_>,
+) -> Option<SlashPopup> {
+    let cmd = q.cmd.as_str();
+    let prefix = format!("/{cmd}");
+    let (title, raw): (String, Vec<SlashItem>) = match (cmd, q.done.as_slice()) {
+        ("writer" | "baton", []) => (
+            " /writer — hand write baton to ".into(),
+            member_items(state, &prefix, true, true, false, |m| {
+                member_role_desc(state, m)
+            }),
+        ),
+        ("default", []) => {
+            let mut items = member_items(state, &prefix, true, true, false, |m| {
+                let mut d = member_role_desc(state, m);
+                if matches!(&state.default_target, state::DefaultTarget::Member(n) if n == &m.name)
+                {
+                    d.push_str(" (current)");
+                }
+                d
+            });
+            let last_cur = matches!(state.default_target, state::DefaultTarget::Last);
+            let all_cur = matches!(state.default_target, state::DefaultTarget::All);
+            items.push(SlashItem {
+                label: "last".into(),
+                insert: format!("{prefix} last"),
+                desc: if last_cur {
+                    "last @mentioned member (current)".into()
+                } else {
+                    "last @mentioned member".into()
+                },
+                color: Color::Cyan,
+                execute: true,
+                add_space: false,
+                enter_runs_exact: true,
+                probe_member: None,
+            });
+            items.push(SlashItem {
+                label: "all".into(),
+                insert: format!("{prefix} all"),
+                desc: if all_cur {
+                    "every active agent (current)".into()
+                } else {
+                    "every active agent".into()
+                },
+                color: Color::Green,
+                execute: true,
+                add_space: false,
+                enter_runs_exact: true,
+                probe_member: None,
+            });
+            (" /default — unmentioned messages go to ".into(), items)
+        }
+        ("permissions" | "perm", []) => {
+            let cur = state.permission_policy;
+            let mk =
+                |name: &str, desc: &str, pol: state::PermissionPolicy, color: Color| SlashItem {
+                    label: name.into(),
+                    insert: format!("{prefix} {name}"),
+                    desc: if cur == pol {
+                        format!("{desc} (current)")
+                    } else {
+                        desc.into()
+                    },
+                    color,
+                    execute: true,
+                    add_space: false,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                };
+            (
+                " /permissions — writer approval mode ".into(),
+                vec![
+                    mk(
+                        "accept-edits",
+                        "edits auto-approved, commands prompt",
+                        state::PermissionPolicy::AcceptEdits,
+                        Color::Gray,
+                    ),
+                    mk(
+                        "auto",
+                        "safe commands auto-approved",
+                        state::PermissionPolicy::Auto,
+                        Color::Green,
+                    ),
+                    mk(
+                        "yolo",
+                        "all tool permissions auto-approved",
+                        state::PermissionPolicy::Yolo,
+                        Color::Red,
+                    ),
+                ],
+            )
+        }
+        ("remove" | "rm" | "kick", []) => (
+            " /remove — remove agent from channel ".into(),
+            member_items(state, &prefix, true, true, false, |m| {
+                member_role_desc(state, m)
+            }),
+        ),
+        ("stop", []) => {
+            let mut items: Vec<SlashItem> = if running.is_empty() {
+                member_items(state, &prefix, true, true, false, |m| {
+                    member_role_desc(state, m)
+                })
+            } else {
+                running
+                    .keys()
+                    .map(|name| SlashItem {
+                        label: name.clone(),
+                        insert: format!("{prefix} {name}"),
+                        desc: "running now".into(),
+                        color: member_color(state, name),
+                        execute: true,
+                        add_space: false,
+                        enter_runs_exact: true,
+                        probe_member: None,
+                    })
+                    .collect()
+            };
+            items.push(SlashItem {
+                label: "all".into(),
+                insert: format!("{prefix} all"),
+                desc: "stop every running agent".into(),
+                color: Color::Red,
+                execute: true,
+                add_space: false,
+                enter_runs_exact: true,
+                probe_member: None,
+            });
+            (" /stop — stop running agent ".into(), items)
+        }
+        ("open", []) => (
+            " /open — attach to native CLI TUI ".into(),
+            member_items(state, &prefix, true, true, false, |m| {
+                if running.contains_key(&m.name) {
+                    "running — stop before /open".into()
+                } else {
+                    member_role_desc(state, m)
+                }
+            }),
+        ),
+        ("add", []) => (
+            " /add — spawn another agent seat ".into(),
+            vec![
+                SlashItem {
+                    label: "claude".into(),
+                    insert: format!("{prefix} claude"),
+                    desc: "add Claude Code seat (auto-named)".into(),
+                    color: Color::Indexed(215),
+                    execute: true,
+                    add_space: true,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                },
+                SlashItem {
+                    label: "gemini".into(),
+                    insert: format!("{prefix} gemini"),
+                    desc: "add Antigravity/Gemini seat (auto-named)".into(),
+                    color: Color::Indexed(141),
+                    execute: true,
+                    add_space: true,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                },
+            ],
+        ),
+        ("model", []) => (
+            " /model — pick agent ".into(),
+            member_items(state, &prefix, false, false, true, |m| {
+                let cur = if m.model.is_empty() {
+                    "default"
+                } else {
+                    m.model.as_str()
+                };
+                format!("current: {cur}")
+            }),
+        ),
+        ("model", [who]) => {
+            let who = who.trim_start_matches('@');
+            let m = state.members.get(who)?;
+            let mut items = vec![SlashItem {
+                label: "default".into(),
+                insert: format!("{prefix} {who} default"),
+                desc: if m.model.is_empty() {
+                    "CLI default (current)".into()
+                } else {
+                    "reset to CLI default".into()
+                },
+                color: Color::Cyan,
+                execute: true,
+                add_space: false,
+                enter_runs_exact: true,
+                probe_member: None,
+            }];
+            let mut seen = vec!["default".to_string()];
+            if m.kind == MemberKind::Agy {
+                if let Some(specs) = options::cached_session(&m.command)
+                    && let Some(mspec) = specs.iter().find(|s| s.key == "model")
+                {
+                    for choice in &mspec.choices {
+                        seen.push(choice.clone());
+                        let mut desc = String::new();
+                        if m.model == *choice {
+                            desc.push_str("current");
+                        } else if mspec.current.as_deref() == Some(choice.as_str()) {
+                            desc.push_str("agent default");
+                        }
+                        items.push(SlashItem {
+                            label: choice.clone(),
+                            insert: format!("{prefix} {who} {choice}"),
+                            desc,
+                            color: member_color(state, who),
+                            execute: true,
+                            add_space: false,
+                            enter_runs_exact: true,
+                            probe_member: None,
+                        });
+                    }
+                }
+            } else {
+                for (alias, about) in [
+                    ("opus", "most capable Claude model"),
+                    ("sonnet", "balanced Claude model"),
+                    ("haiku", "fastest Claude model"),
+                ] {
+                    seen.push(alias.to_string());
+                    let desc = if m.model == alias {
+                        format!("{about} (current)")
+                    } else {
+                        about.into()
+                    };
+                    items.push(SlashItem {
+                        label: alias.into(),
+                        insert: format!("{prefix} {who} {alias}"),
+                        desc,
+                        color: member_color(state, who),
+                        execute: true,
+                        add_space: false,
+                        enter_runs_exact: true,
+                        probe_member: None,
+                    });
+                }
+            }
+            if !m.model.is_empty() && !seen.contains(&m.model) {
+                items.push(SlashItem {
+                    label: m.model.clone(),
+                    insert: format!("{prefix} {who} {}", m.model),
+                    desc: "current".into(),
+                    color: member_color(state, who),
+                    execute: true,
+                    add_space: false,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                });
+            }
+            (format!(" /model @{who} — pick model "), items)
+        }
+        ("effort", []) => (
+            " /effort — pick agent (or Enter /effort for picker) ".into(),
+            member_items(state, &prefix, false, true, true, |m| {
+                let cur = options::effort_value(m.kind, &m.options).unwrap_or("default");
+                format!("current: {cur}")
+            }),
+        ),
+        ("effort", [who]) => {
+            let who = who.trim_start_matches('@');
+            let m = state.members.get(who)?;
+            let cur = options::effort_value(m.kind, &m.options);
+            let mut items = Vec::new();
+            if let Some(info) = options::effort_info(m.kind, &m.command, &m.model) {
+                for lvl in info.levels {
+                    let is_def = info.default.as_deref() == Some(lvl.as_str());
+                    let is_cur = cur == Some(lvl.as_str());
+                    let desc = match (is_cur, is_def) {
+                        (true, true) => "current · CLI default".into(),
+                        (true, false) => "current".into(),
+                        (false, true) => "CLI default".into(),
+                        (false, false) => String::new(),
+                    };
+                    items.push(SlashItem {
+                        label: lvl.clone(),
+                        insert: format!("{prefix} {who} {lvl}"),
+                        desc,
+                        color: member_color(state, who),
+                        execute: true,
+                        add_space: false,
+                        enter_runs_exact: true,
+                        probe_member: None,
+                    });
+                }
+            }
+            items.push(SlashItem {
+                label: "default".into(),
+                insert: format!("{prefix} {who} default"),
+                desc: if cur.is_none() {
+                    "CLI default (current)".into()
+                } else {
+                    "reset to CLI default".into()
+                },
+                color: Color::Cyan,
+                execute: true,
+                add_space: false,
+                enter_runs_exact: true,
+                probe_member: None,
+            });
+            (format!(" /effort @{who} — pick level "), items)
+        }
+        ("opt" | "opts" | "options", []) => (
+            " /opt — pick agent ".into(),
+            member_items(state, &prefix, false, true, true, |m| {
+                if m.options.is_empty() {
+                    "defaults".into()
+                } else {
+                    let set: Vec<String> =
+                        m.options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    set.join(" ")
+                }
+            }),
+        ),
+        ("opt" | "opts" | "options", [who]) => {
+            let who = who.trim_start_matches('@');
+            let m = state.members.get(who)?;
+            let acp = m.kind == MemberKind::Agy;
+            let flags = options::cached_flags(&options::help_argv(m.kind, &m.command, acp))
+                .unwrap_or_default();
+            let session = if acp {
+                options::cached_session(&m.command).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut items = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for s in session.iter().chain(flags.iter()) {
+                if s.key == "mode" || options::reserved(m.kind, &s.key).is_some() {
+                    continue;
+                }
+                if !seen.insert(s.key.clone()) {
+                    continue;
+                }
+                let mut desc = if !s.label.is_empty() {
+                    s.label.clone()
+                } else {
+                    s.description.clone()
+                };
+                if let Some(cur) = m.options.get(&s.key) {
+                    desc = format!("= {cur} · {desc}");
+                } else if let Some(ref cur) = s.current {
+                    desc = format!("= {cur} (default) · {desc}");
+                }
+                items.push(SlashItem {
+                    label: s.key.clone(),
+                    insert: format!("{prefix} {who} {}", s.key),
+                    desc,
+                    color: Color::Cyan,
+                    execute: false,
+                    add_space: true,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                });
+            }
+            if items.is_empty() {
+                return None;
+            }
+            (format!(" /opt @{who} — pick option "), items)
+        }
+        ("opt" | "opts" | "options", [who, key]) => {
+            let who = who.trim_start_matches('@');
+            let m = state.members.get(who)?;
+            let norm = options::normalize_key(key);
+            let acp = m.kind == MemberKind::Agy;
+            let flags = options::cached_flags(&options::help_argv(m.kind, &m.command, acp))
+                .unwrap_or_default();
+            let session = if acp {
+                options::cached_session(&m.command).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let spec = session
+                .iter()
+                .chain(flags.iter())
+                .find(|s| s.key.replace('_', "-") == norm.replace('_', "-"));
+            let cur = m.options.get(&norm).map(String::as_str);
+            let mut items = Vec::new();
+            if let Some(s) = spec {
+                if !s.choices.is_empty() {
+                    for choice in &s.choices {
+                        let desc = if cur == Some(choice.as_str()) {
+                            "current".into()
+                        } else if s.current.as_deref() == Some(choice.as_str()) {
+                            "agent default".into()
+                        } else {
+                            String::new()
+                        };
+                        items.push(SlashItem {
+                            label: choice.clone(),
+                            insert: format!("{prefix} {who} {norm} {choice}"),
+                            desc,
+                            color: member_color(state, who),
+                            execute: true,
+                            add_space: false,
+                            enter_runs_exact: true,
+                            probe_member: None,
+                        });
+                    }
+                } else if s.arg.is_empty() {
+                    for (val, about) in [("true", "enable flag"), ("false", "disable flag")] {
+                        items.push(SlashItem {
+                            label: val.into(),
+                            insert: format!("{prefix} {who} {norm} {val}"),
+                            desc: about.into(),
+                            color: Color::Cyan,
+                            execute: true,
+                            add_space: false,
+                            enter_runs_exact: true,
+                            probe_member: None,
+                        });
+                    }
+                }
+            }
+            if !items.is_empty() || cur.is_some() {
+                items.push(SlashItem {
+                    label: "default".into(),
+                    insert: format!("{prefix} {who} {norm} default"),
+                    desc: "clear override".into(),
+                    color: Color::Cyan,
+                    execute: true,
+                    add_space: false,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                });
+            }
+            if items.is_empty() {
+                return None;
+            }
+            (format!(" /opt @{who} {norm} — pick value "), items)
+        }
+        ("trace" | "thinking" | "tools", []) => (
+            " /trace — thinking & tool details ".into(),
+            vec![
+                SlashItem {
+                    label: "on".into(),
+                    insert: format!("{prefix} on"),
+                    desc: "expand full thinking & tool trace".into(),
+                    color: Color::Cyan,
+                    execute: true,
+                    add_space: false,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                },
+                SlashItem {
+                    label: "off".into(),
+                    insert: format!("{prefix} off"),
+                    desc: "collapse trace to compact summary".into(),
+                    color: Color::Cyan,
+                    execute: true,
+                    add_space: false,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                },
+            ],
+        ),
+        ("thread", []) => {
+            let mut items = Vec::new();
+            for m in &state.messages {
+                if m.thread_root.is_some() {
+                    continue;
+                }
+                let replies = state.reply_count(m.id);
+                if replies == 0 {
+                    continue;
+                }
+                let q = crate::util::quote(&m.text, 44);
+                items.push(SlashItem {
+                    label: format!("#{}", m.id),
+                    insert: format!("{prefix} {}", m.id),
+                    desc: format!(
+                        "{q} · {replies} repl{}",
+                        if replies == 1 { "y" } else { "ies" }
+                    ),
+                    color: Color::Cyan,
+                    execute: true,
+                    add_space: false,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                });
+            }
+            if items.is_empty() {
+                return None;
+            }
+            (" /thread — open side thread ".into(), items)
+        }
+        _ => return None,
+    };
+
+    let items = filter_items(raw, q.partial);
+    (!items.is_empty()).then_some(SlashPopup {
+        focus,
+        title,
+        query: q.partial.trim_start_matches('@').to_ascii_lowercase(),
+        items,
+    })
 }
 
 pub(super) struct MentionPopup {
@@ -375,11 +999,13 @@ pub(super) fn wrap_input_lines(
 impl ChannelApp {
     pub(super) fn slash_popup(&self) -> Option<SlashPopup> {
         if self.help
+            || self.effort.open
+            || self.switcher.open
             || self.thread_switcher.open
             || !self.perm_queue.is_empty()
-            || matches!(self.focus, Focus::Vim | Focus::Tangerine)
+            || !self.question_queue.is_empty()
+            || matches!(self.focus, Focus::Vim | Focus::Tangerine | Focus::Dispatch)
             || (self.focus == Focus::Thread && self.open_thread.is_none())
-            || self.slash_dismissed
         {
             return None;
         }
@@ -388,32 +1014,56 @@ impl ChannelApp {
             Focus::Thread => &self.thread_input,
             Focus::Vim | Focus::Tangerine | Focus::Dispatch => return None,
         };
-        let query = slash_query(input)?;
-        let options = slash_options(&query);
-        (!options.is_empty()).then_some(SlashPopup {
-            focus: self.focus,
-            query,
-            options,
-        })
+        if self.slash_dismissed.as_deref() == Some(input.text.as_str()) {
+            return None;
+        }
+        if let Some(query) = slash_query(input) {
+            let items: Vec<SlashItem> = slash_options(&query)
+                .into_iter()
+                .map(|o| SlashItem {
+                    label: format!("/{}", o.name),
+                    insert: format!("/{}", o.name),
+                    desc: o.desc.to_string(),
+                    color: Color::Cyan,
+                    execute: !o.takes_args,
+                    add_space: o.takes_args,
+                    enter_runs_exact: true,
+                    probe_member: None,
+                })
+                .collect();
+            return (!items.is_empty()).then_some(SlashPopup {
+                focus: self.focus,
+                title: " / commands (↑↓ · Tab/Enter · Esc) ".into(),
+                query,
+                items,
+            });
+        }
+        let arg_q = slash_arg_query(input)?;
+        slash_arg_popup(&self.state, &self.running, self.focus, arg_q)
     }
 
-    pub(super) fn accept_slash(&mut self, opt: &SlashOption, execute_if_no_args: bool) {
-        if execute_if_no_args && !opt.takes_args {
+    pub(super) fn accept_slash(&mut self, item: &SlashItem, allow_execute: bool) {
+        if allow_execute && item.execute {
+            let cmdline = item.insert.trim().trim_start_matches('/').to_string();
             self.active_input().clear();
             self.slash_sel = 0;
-            self.slash_dismissed = false;
-            self.run_slash(opt.name);
+            self.slash_dismissed = None;
+            self.run_slash(&cmdline);
             return;
         }
-        let input = self.active_input();
-        input.text = if opt.takes_args {
-            format!("/{} ", opt.name)
+        let next_text = if item.add_space {
+            format!("{} ", item.insert)
         } else {
-            format!("/{}", opt.name)
+            item.insert.clone()
         };
+        let input = self.active_input();
+        input.text = next_text.clone();
         input.cursor = input.text.chars().count();
         self.slash_sel = 0;
-        self.slash_dismissed = !opt.takes_args;
+        self.slash_dismissed = (!item.add_space).then_some(next_text);
+        if let Some(ref member) = item.probe_member {
+            self.discover_options(member, None);
+        }
     }
 
     pub(super) fn mention_popup(&self) -> Option<MentionPopup> {
@@ -910,7 +1560,7 @@ impl ChannelApp {
             return;
         }
         if let Some(sp) = self.slash_popup() {
-            let n = sp.options.len();
+            let n = sp.items.len();
             let sel = self.slash_sel.min(n - 1);
             match k.code {
                 KeyCode::Up => {
@@ -922,22 +1572,24 @@ impl ChannelApp {
                     return;
                 }
                 KeyCode::Tab => {
-                    return self.accept_slash(sp.options[sel], false);
+                    let item = sp.items[sel].clone();
+                    return self.accept_slash(&item, false);
                 }
                 KeyCode::Enter => {
-                    let opt = sp.options[sel];
-                    // If the user typed a no-arg command or picked one from the
-                    // list with Enter, run it; if it takes args, fill `/cmd `.
-                    let exact_or_no_args = !opt.takes_args || opt.name == sp.query;
-                    if exact_or_no_args && !opt.takes_args {
-                        return self.accept_slash(opt, true);
+                    let item = sp.items[sel].clone();
+                    if item.execute {
+                        return self.accept_slash(&item, true);
                     }
-                    if opt.name != sp.query {
-                        return self.accept_slash(opt, false);
+                    let exact = item
+                        .label
+                        .trim_start_matches('/')
+                        .eq_ignore_ascii_case(&sp.query);
+                    if !(exact && item.enter_runs_exact) {
+                        return self.accept_slash(&item, false);
                     }
                 }
                 KeyCode::Esc => {
-                    self.slash_dismissed = true;
+                    self.slash_dismissed = Some(self.active_input().text.clone());
                     return;
                 }
                 _ => {}

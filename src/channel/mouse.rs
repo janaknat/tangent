@@ -275,9 +275,9 @@ impl ChannelApp {
                 }
                 if let Some(&(_, i)) = self.slash_hits.iter().find(|(r, _)| r.contains(pos))
                     && let Some(sp) = self.slash_popup()
-                    && let Some(opt) = sp.options.get(i)
+                    && let Some(item) = sp.items.get(i).cloned()
                 {
-                    return self.accept_slash(opt, true);
+                    return self.accept_slash(&item, true);
                 }
                 if let Some(&(_, i)) = self.mention_hits.iter().find(|(r, _)| r.contains(pos))
                     && let Some(p) = self.mention_popup()

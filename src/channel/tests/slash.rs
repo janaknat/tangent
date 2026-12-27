@@ -229,3 +229,130 @@ fn slash_add_auto_names_and_shows_in_header() {
     app.run_slash(&format!("remove {extra}"));
     assert_eq!(app.state.active_members().len(), 3);
 }
+
+#[test]
+fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
+    let mut app = app();
+    let claude_cmd = vec!["fake-claude-argpop".to_string()];
+    let agy_cmd = vec!["fake-agy-argpop".to_string()];
+    app.state.members.get_mut("claude").unwrap().command = claude_cmd.clone();
+    app.state.members.get_mut("gemini").unwrap().command = agy_cmd.clone();
+
+    options::seed_flags(
+        &options::help_argv(MemberKind::Claude, &claude_cmd, false),
+        options::parse_help(
+            "Options:\n  --effort <level>  Effort level (low, medium, high, xhigh, max)\n  --bare  Minimal mode\n",
+        ),
+    );
+    options::store_session(
+        &agy_cmd,
+        options::parse_acp_config_options(&serde_json::json!([
+            {"id": "model", "name": "Model", "currentValue": "gemini-4-neon",
+             "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-carbon"}]},
+            {"id": "thought_level", "name": "Thinking Level", "currentValue": "high",
+             "options": [{"value": "low"}, {"value": "high"}, {"value": "xhigh"}]}
+        ])),
+    );
+    options::seed_flags(
+        &options::help_argv(MemberKind::Agy, &agy_cmd, true),
+        options::parse_help("Flags:\n  --sandbox  Run in a sandbox\n"),
+    );
+
+    let type_text = |app: &mut ChannelApp, s: &str| {
+        app.main_input.text = s.into();
+        app.main_input.cursor = s.chars().count();
+        app.slash_sel = 0;
+        app.slash_dismissed = None;
+    };
+
+    // `/writer ` lists active members; Down + Enter hands off the write baton.
+    type_text(&mut app, "/writer ");
+    let sp = app.slash_popup().expect("writer arg popup");
+    let labels: Vec<&str> = sp.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["claude", "gemini"]);
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.writer, "gemini");
+    assert!(app.main_input.text.is_empty());
+
+    // `/permissions ` lists all 3 policies and clicking one applies it.
+    type_text(&mut app, "/permissions ");
+    let _ = frame(&mut app, 110, 24);
+    let auto_hit = app
+        .slash_hits
+        .iter()
+        .find(|(_, idx)| app.slash_popup().unwrap().items[*idx].label == "auto")
+        .map(|(r, _)| *r)
+        .unwrap();
+    click(&mut app, auto_hit.x + 1, auto_hit.y);
+    assert_eq!(app.state.permission_policy, state::PermissionPolicy::Auto);
+
+    // `/default ` lists active members plus `last` and `all`.
+    type_text(&mut app, "/default ");
+    let labels: Vec<String> = app
+        .slash_popup()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(labels, ["gemini", "claude", "last", "all"]);
+
+    // 2-stage `/model ` -> pick `gemini` -> shows ACP models -> Enter applies.
+    type_text(&mut app, "/model ");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "/model gemini ");
+    let models: Vec<String> = app
+        .slash_popup()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(models, ["default", "gemini-4-neon", "gemini-4-carbon"]);
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.members["gemini"].model, "gemini-4-neon");
+
+    // 3-stage `/opt ` -> `claude` -> `effort` -> `high`.
+    type_text(&mut app, "/opt cl");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "/opt claude ");
+    let opts: Vec<String> = app
+        .slash_popup()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(opts, ["effort", "bare"]);
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "/opt claude effort ");
+    let vals: Vec<String> = app
+        .slash_popup()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(vals, ["low", "medium", "high", "xhigh", "max", "default"]);
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.members["claude"].options["effort"], "high");
+
+    // Exact `/opt claude` + Enter runs the listing directly (doesn't trap in Arg 2).
+    let before = app.state.messages.len();
+    type_text(&mut app, "/opt claude");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.messages.len(), before + 1);
+    assert!(app.state.messages.last().unwrap().text.contains("--effort"));
+
+    // Esc dismisses the arg popup until the text changes.
+    type_text(&mut app, "/writer ");
+    assert!(app.slash_popup().is_some());
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.slash_popup().is_none());
+    app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert_eq!(app.slash_popup().unwrap().items[0].label, "claude");
+}

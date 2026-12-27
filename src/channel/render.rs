@@ -455,16 +455,6 @@ impl ChannelApp {
         self.slash_hits.clear();
         self.perm_hits.clear();
         self.question_hits.clear();
-        if self.slash_dismissed {
-            let input = match self.focus {
-                Focus::Main => Some(&self.main_input),
-                Focus::Thread => Some(&self.thread_input),
-                Focus::Vim | Focus::Tangerine | Focus::Dispatch => None,
-            };
-            if input.and_then(slash_query).is_none() {
-                self.slash_dismissed = false;
-            }
-        }
         // Forget an Esc-dismissal once the cursor leaves that `@token`.
         if let Some((focus, at)) = self.mention_dismissed {
             let input = match focus {
@@ -647,8 +637,11 @@ impl ChannelApp {
                 self.draw_dispatch_toast(f, area);
             }
             if self.perm_queue.is_empty() && self.question_queue.is_empty() {
-                self.draw_slash_popup(f, area);
-                self.draw_mention_popup(f, area);
+                if self.slash_popup().is_some() {
+                    self.draw_slash_popup(f, area);
+                } else {
+                    self.draw_mention_popup(f, area);
+                }
                 self.place_cursor(f);
             }
         }
