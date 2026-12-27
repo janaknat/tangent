@@ -1428,6 +1428,78 @@ pub struct ChannelStore {
     dir: PathBuf,
 }
 
+/// Lightweight metadata for an archived channel in the switcher modal,
+/// deserialized without allocating message bodies, tool calls, or traces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSummary {
+    pub id: String,
+    pub name: String,
+    pub cwd: String,
+    pub updated: u64,
+}
+
+impl ChannelSummary {
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() {
+            "tangent"
+        } else {
+            self.name.trim()
+        }
+    }
+
+    pub fn effective_cwd(&self) -> String {
+        if !self.cwd.is_empty() {
+            return self.cwd.clone();
+        }
+        std::env::current_dir()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Deserialize)]
+struct MessageAuthorOnly {
+    #[serde(default)]
+    author: String,
+}
+
+#[derive(Deserialize)]
+struct RawChannelSummary {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    updated: u64,
+    #[serde(default)]
+    draft: String,
+    #[serde(default)]
+    queued_inputs: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    messages: Vec<MessageAuthorOnly>,
+}
+
+impl RawChannelSummary {
+    fn is_unused(&self) -> bool {
+        let trimmed = self.name.trim();
+        let default_name = trimmed.is_empty() || trimmed == "tangent";
+        default_name
+            && !self.messages.iter().any(|m| m.author != "system")
+            && self.draft.trim().is_empty()
+            && self.queued_inputs.is_empty()
+    }
+}
+
+#[derive(Deserialize)]
+struct ChannelUpdatedOnly {
+    id: String,
+    #[serde(default)]
+    updated: u64,
+}
+
 impl ChannelStore {
     pub fn at(dir: PathBuf) -> ChannelStore {
         ChannelStore { dir }
@@ -1466,13 +1538,29 @@ impl ChannelStore {
     /// Deletes persisted welcome-only unused channels that aren't currently open,
     /// returning the deleted channel IDs so callers can prune them from archives.
     pub fn prune_unused(&self, open_ids: &[String]) -> Vec<String> {
-        let Ok(all) = self.list_all() else {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
         let mut deleted = Vec::new();
-        for st in all {
-            if !open_ids.contains(&st.id) && st.is_unused() && self.delete(&st.id).is_ok() {
-                deleted.push(st.id);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json")
+                || path.file_name().and_then(|s| s.to_str()) == Some("workspace.json")
+            {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && open_ids.iter().any(|id| id == stem)
+            {
+                continue;
+            }
+            if let Ok(b) = std::fs::read(&path)
+                && let Ok(raw) = serde_json::from_slice::<RawChannelSummary>(&b)
+                && !open_ids.contains(&raw.id)
+                && raw.is_unused()
+                && self.delete(&raw.id).is_ok()
+            {
+                deleted.push(raw.id);
             }
         }
         deleted
@@ -1530,7 +1618,10 @@ impl ChannelStore {
         Ok(st)
     }
 
-    pub fn list_all(&self) -> Result<Vec<ChannelState>> {
+    /// Lists non-unused archived channels (skipping `skip_ids` before reading
+    /// from disk) using a lightweight deserializer that skips message bodies
+    /// and trace payloads.
+    pub fn list_archived_summaries(&self, skip_ids: &[String]) -> Result<Vec<ChannelSummary>> {
         if !self.dir.exists() {
             return Ok(Vec::new());
         }
@@ -1542,13 +1633,25 @@ impl ChannelStore {
             {
                 continue;
             }
-            if let Ok(b) = std::fs::read(&path)
-                && let Ok(st) = serde_json::from_slice::<ChannelState>(&b)
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && skip_ids.iter().any(|id| id == stem)
             {
-                out.push(st);
+                continue;
+            }
+            if let Ok(b) = std::fs::read(&path)
+                && let Ok(raw) = serde_json::from_slice::<RawChannelSummary>(&b)
+                && !skip_ids.iter().any(|id| id == &raw.id)
+                && !raw.is_unused()
+            {
+                out.push(ChannelSummary {
+                    id: raw.id,
+                    name: raw.name,
+                    cwd: raw.cwd,
+                    updated: raw.updated,
+                });
             }
         }
-        out.sort_by_key(|st| std::cmp::Reverse(st.updated));
+        out.sort_by_key(|s| std::cmp::Reverse(s.updated));
         Ok(out)
     }
 
@@ -1579,7 +1682,7 @@ impl ChannelStore {
                 continue;
             }
             if let Ok(b) = std::fs::read(&path)
-                && let Ok(st) = serde_json::from_slice::<ChannelState>(&b)
+                && let Ok(st) = serde_json::from_slice::<ChannelUpdatedOnly>(&b)
                 && best.as_ref().is_none_or(|(t, _)| st.updated > *t)
             {
                 best = Some((st.updated, st.id));

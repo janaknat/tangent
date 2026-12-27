@@ -293,6 +293,39 @@ fn channel_switcher_puts_archived_channels_at_bottom_under_heading() {
     assert!(filtered.iter().any(|i| i.name == "sprint-0"));
     app.switcher.query.clear();
 
+    // Navigating and wheel-scrolling inside the open switcher never re-reads
+    // archived channel JSONs from disk, and wheel scroll moves selection.
+    assert_eq!(app.switcher.archived_loads, 1);
+    for _ in 0..8 {
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        term.draw(|f| app.draw(f)).unwrap();
+    }
+    assert_eq!(app.switcher.sel, 6);
+    for _ in 0..8 {
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        term.draw(|f| app.draw(f)).unwrap();
+    }
+    assert_eq!(app.switcher.sel, 0);
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 20,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.switcher.sel, 1);
+    assert_eq!(app.main_scroll_up, 0, "wheel scrolls modal, not main");
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 20,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.switcher.sel, 0);
+    assert_eq!(
+        app.switcher.archived_loads, 1,
+        "scrolling/drawing never re-reads archived channels from disk"
+    );
+
     // Re-draw unfiltered and click #sprint-6 -> hits exact row past both headings.
     term.draw(|f| app.draw(f)).unwrap();
     let arch_rect = app

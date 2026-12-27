@@ -107,6 +107,29 @@ fn is_claude_cli(command: &[String]) -> bool {
         .is_some_and(|n| matches!(n, "claude" | "claude.exe"))
 }
 
+type SettingsCache = (
+    std::path::PathBuf,
+    Option<std::time::SystemTime>,
+    Option<Value>,
+);
+
+fn cached_claude_settings(path: &std::path::Path) -> Option<Value> {
+    static CACHE: OnceLock<Mutex<Option<SettingsCache>>> = OnceLock::new();
+    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    if let Some((ref cached_path, cached_mtime, ref cached_val)) = *guard
+        && cached_path == path
+        && cached_mtime == mtime
+    {
+        return cached_val.clone();
+    }
+    let parsed = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    *guard = Some((path.to_path_buf(), mtime, parsed.clone()));
+    parsed
+}
+
 fn claude_default_effort(command: &[String], model: &str) -> Option<String> {
     if !is_claude_cli(command) {
         return None;
@@ -125,8 +148,7 @@ fn claude_default_effort(command: &[String], model: &str) -> Option<String> {
                 .filter(|v| !v.is_empty())
                 .map(|h| std::path::PathBuf::from(h).join(".claude"))
         })?;
-    let raw = std::fs::read_to_string(dir.join("settings.json")).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
+    let val = cached_claude_settings(&dir.join("settings.json"))?;
     claude_effort_from_settings(&val, model)
 }
 

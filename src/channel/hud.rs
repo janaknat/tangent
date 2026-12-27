@@ -103,6 +103,13 @@ pub enum DispatchClick {
     Dismiss,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedEntry {
+    pub id: String,
+    pub name: String,
+    pub dir: String,
+}
+
 #[derive(Default)]
 pub struct ChannelSwitcher {
     pub open: bool,
@@ -113,6 +120,11 @@ pub struct ChannelSwitcher {
     pub renaming: Option<String>,
     pub rename_buf: String,
     pub hits: Vec<(Rect, String)>,
+    /// Archived channels loaded once when the switcher opens, so scrolling and
+    /// typing never re-read every channel JSON from disk.
+    pub archived_cache: Option<Vec<ArchivedEntry>>,
+    #[cfg(test)]
+    pub archived_loads: usize,
 }
 
 impl ChannelSwitcher {
@@ -125,6 +137,7 @@ impl ChannelSwitcher {
         self.renaming = None;
         self.rename_buf.clear();
         self.hits.clear();
+        self.archived_cache = None;
     }
 
     pub fn close(&mut self) {
@@ -136,6 +149,7 @@ impl ChannelSwitcher {
         self.renaming = None;
         self.rename_buf.clear();
         self.hits.clear();
+        self.archived_cache = None;
     }
 }
 

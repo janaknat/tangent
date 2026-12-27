@@ -8,7 +8,13 @@ impl ChannelApp {
         self.hover = Some(pos);
         match m.kind {
             MouseEventKind::ScrollUp => {
-                if self.tangerine.open && self.tangerine.rect.is_some_and(|r| r.contains(pos)) {
+                if self.switcher.open {
+                    self.switcher.sel = self.switcher.sel.saturating_sub(1);
+                } else if self.thread_switcher.open {
+                    self.thread_switcher.sel = self.thread_switcher.sel.saturating_sub(1);
+                } else if self.tangerine.open
+                    && self.tangerine.rect.is_some_and(|r| r.contains(pos))
+                {
                     self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_add(3);
                 } else if self.areas.thread_msgs.is_some_and(|r| r.contains(pos)) {
                     self.thread_scroll_up = self.thread_scroll_up.saturating_add(3);
@@ -17,7 +23,16 @@ impl ChannelApp {
                 }
             }
             MouseEventKind::ScrollDown => {
-                if self.tangerine.open && self.tangerine.rect.is_some_and(|r| r.contains(pos)) {
+                if self.switcher.open {
+                    self.ensure_switcher_archived();
+                    let last = self.switcher_candidates().len().saturating_sub(1);
+                    self.switcher.sel = (self.switcher.sel + 1).min(last);
+                } else if self.thread_switcher.open {
+                    let last = self.thread_switcher_candidates().len().saturating_sub(1);
+                    self.thread_switcher.sel = (self.thread_switcher.sel + 1).min(last);
+                } else if self.tangerine.open
+                    && self.tangerine.rect.is_some_and(|r| r.contains(pos))
+                {
                     self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_sub(3);
                 } else if self.areas.thread_msgs.is_some_and(|r| r.contains(pos)) {
                     self.thread_scroll_up = self.thread_scroll_up.saturating_sub(3);

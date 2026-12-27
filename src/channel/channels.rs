@@ -19,6 +19,7 @@ impl ChannelApp {
             self.switcher.close();
             return;
         }
+        self.ensure_switcher_archived();
         let items = self.switcher_candidates();
         let n = items.len();
         let last = n.saturating_sub(1);
@@ -315,7 +316,7 @@ impl ChannelApp {
             }
         }
         if let Some(store) = &self.store
-            && let Ok(all) = store.list_all()
+            && let Ok(all) = store.list_archived_summaries(&self.open_order)
         {
             for st in all {
                 if st.id.to_ascii_lowercase() == q || st.display_name().to_ascii_lowercase() == q {
@@ -365,6 +366,7 @@ impl ChannelApp {
             let old = st.display_name().to_string();
             st.name = slug.to_string();
             store.save(&st)?;
+            self.switcher.archived_cache = None;
             return Ok(format!("Renamed archived #{old} → #{slug}"));
         }
         anyhow::bail!("channel `{channel_id}` not found")
@@ -659,6 +661,31 @@ impl ChannelApp {
         }
     }
 
+    /// Loads archived channel summaries from disk once per open switcher modal
+    /// so scrolling, filtering, and spinner frames do zero disk I/O.
+    pub(super) fn ensure_switcher_archived(&mut self) {
+        if self.switcher.archived_cache.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.switcher.archived_loads += 1;
+        }
+        let list = self
+            .store
+            .as_ref()
+            .and_then(|s| s.list_archived_summaries(&self.open_order).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| hud::ArchivedEntry {
+                name: s.display_name().to_string(),
+                dir: short_dir_name(&s.effective_cwd()),
+                id: s.id,
+            })
+            .collect();
+        self.switcher.archived_cache = Some(list);
+    }
+
     pub(super) fn switcher_candidates(&self) -> Vec<SwitcherEntry> {
         self.switcher_candidates_with_totals().0
     }
@@ -744,33 +771,43 @@ impl ChannelApp {
             is_new: true,
         });
         let mut total_archived = 0usize;
-        if let Some(store) = &self.store
-            && let Ok(all) = store.list_all()
-        {
-            const ARCHIVED_UNFILTERED_CAP: usize = 5;
-            for st in all {
-                if self.open_order.contains(&st.id) || st.is_unused() {
-                    continue;
-                }
-                let name = st.display_name().to_string();
-                let dir = short_dir_name(&st.effective_cwd());
-                if q.is_empty()
-                    || name.to_ascii_lowercase().contains(&q)
-                    || dir.to_ascii_lowercase().contains(&q)
-                {
-                    total_archived += 1;
-                    if !q.is_empty() || total_archived <= ARCHIVED_UNFILTERED_CAP {
-                        out.push(SwitcherEntry {
-                            id: st.id.clone(),
-                            name,
-                            dir,
-                            rank: 5,
-                            status: "archived".into(),
-                            is_active: false,
-                            archived: true,
-                            is_new: false,
-                        });
-                    }
+        const ARCHIVED_UNFILTERED_CAP: usize = 5;
+        let fallback_archived;
+        let archived: &[hud::ArchivedEntry] = match self.switcher.archived_cache.as_deref() {
+            Some(cached) => cached,
+            None => {
+                fallback_archived = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.list_archived_summaries(&self.open_order).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| hud::ArchivedEntry {
+                        name: s.display_name().to_string(),
+                        dir: short_dir_name(&s.effective_cwd()),
+                        id: s.id,
+                    })
+                    .collect::<Vec<_>>();
+                &fallback_archived
+            }
+        };
+        for st in archived {
+            if q.is_empty()
+                || st.name.to_ascii_lowercase().contains(&q)
+                || st.dir.to_ascii_lowercase().contains(&q)
+            {
+                total_archived += 1;
+                if !q.is_empty() || total_archived <= ARCHIVED_UNFILTERED_CAP {
+                    out.push(SwitcherEntry {
+                        id: st.id.clone(),
+                        name: st.name.clone(),
+                        dir: st.dir.clone(),
+                        rank: 5,
+                        status: "archived".into(),
+                        is_active: false,
+                        archived: true,
+                        is_new: false,
+                    });
                 }
             }
         }

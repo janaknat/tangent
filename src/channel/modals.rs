@@ -10,6 +10,7 @@ impl ChannelApp {
             MoreArchived(usize),
         }
 
+        self.ensure_switcher_archived();
         let (items, total_archived) = self.switcher_candidates_with_totals();
         let sel = self.switcher.sel.min(items.len().saturating_sub(1));
         self.switcher.sel = sel;
