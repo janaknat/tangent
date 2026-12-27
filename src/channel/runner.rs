@@ -301,11 +301,15 @@ pub fn build_ask_user_question_response(
 }
 
 /// Returns a denial message when a tool permission request must be rejected
-/// automatically without prompting the user (read-only edit guard and thread
-/// `ExitPlanMode`).
+/// automatically without prompting the user (read-only edit guard and
+/// plan-mode transitions on read-only seats/threads).
 pub fn auto_deny_reason(can_write: bool, is_thread: bool, tool_name: &str) -> Option<&'static str> {
-    if is_thread && tool_name == "ExitPlanMode" {
-        return Some("Side threads are read-only Q&A; do not exit plan mode or edit files here.");
+    if !can_write && matches!(tool_name, "ExitPlanMode" | "EnterPlanMode") {
+        return Some(if is_thread {
+            "Side threads are read-only Q&A; answer directly in prose instead of using plan mode."
+        } else {
+            "Read-only seats cannot exit plan mode or edit files; reply directly in prose."
+        });
     }
     if !can_write
         && matches!(
@@ -688,18 +692,12 @@ pub fn build_command(spec: &TurnSpec) -> Vec<String> {
                 "--verbose".into(),
                 "--include-partial-messages".into(),
             ]);
-            if spec.thread_root.is_some() {
-                // Side threads stay conversational (no `--permission-mode plan`
-                // plan-file ceremony), while `auto_deny_reason` strictly blocks
-                // file edits and `ExitPlanMode`.
+            if !spec.can_write || spec.thread_root.is_some() {
+                // Read-only seats and side threads stay conversational (no
+                // `--permission-mode plan` plan-file ceremony), while
+                // `auto_deny_reason` strictly blocks file edits and
+                // `ExitPlanMode`/`EnterPlanMode` over stdio permissions.
                 argv.extend(["--permission-prompt-tool".into(), "stdio".into()]);
-            } else if !spec.can_write {
-                argv.extend([
-                    "--permission-mode".into(),
-                    "plan".into(),
-                    "--permission-prompt-tool".into(),
-                    "stdio".into(),
-                ]);
             } else {
                 match spec.permission_policy {
                     PermissionPolicy::AcceptEdits => {
@@ -2968,6 +2966,37 @@ for line in sys.stdin:
                 .any(|w| w == ["--permission-prompt-tool", "stdio"])
         );
 
+        let claude_ro_main = build_command(&TurnSpec {
+            channel_id: String::new(),
+            member: "claude".into(),
+            kind: MemberKind::Claude,
+            command: vec!["claude".into()],
+            model: String::new(),
+            session_id: None,
+            fork_session: false,
+            can_write: false,
+            permission_policy: PermissionPolicy::AcceptEdits,
+            always_allowed_tools: HashSet::new(),
+            prompt: "plan detach".into(),
+            thread_root: None,
+            msg_id: 3,
+            auto_hops: 0,
+            cwd: None,
+            options: Default::default(),
+            extra_args: Vec::new(),
+        });
+        assert!(
+            !claude_ro_main
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "plan"]),
+            "Read-only Claude in main must not use --permission-mode plan: {claude_ro_main:?}"
+        );
+        assert!(
+            claude_ro_main
+                .windows(2)
+                .any(|w| w == ["--permission-prompt-tool", "stdio"])
+        );
+
         let agy_plan = build_command(&TurnSpec {
             channel_id: String::new(),
             member: "agy".into(),
@@ -3259,9 +3288,11 @@ for line in sys.stdin:
         assert!(auto_deny_reason(false, true, "ExitPlanMode").is_some());
         assert!(auto_deny_reason(false, true, "Bash").is_none());
         assert!(auto_deny_reason(false, true, "run_command").is_none());
-        // Read-only main seats block edits too.
+        // Read-only main seats block edits and plan-mode transitions too.
         assert!(auto_deny_reason(false, false, "Edit").is_some());
         assert!(auto_deny_reason(false, false, "write_file").is_some());
+        assert!(auto_deny_reason(false, false, "ExitPlanMode").is_some());
+        assert!(auto_deny_reason(false, false, "EnterPlanMode").is_some());
         // Active writer in main is allowed to edit.
         assert!(auto_deny_reason(true, false, "Edit").is_none());
         assert!(auto_deny_reason(true, false, "Bash").is_none());

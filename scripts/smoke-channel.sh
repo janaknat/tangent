@@ -399,7 +399,7 @@ expect "Writer permissions: accept-edits" "/permissions restores accept-edits po
 key '/add worker claude --model sonnet' Enter
 expect "Added @worker" "/add activates a 3rd worker agent"
 key '@worker write unit test' Enter
-expect "claude[plan:sonnet] heard: [you]: @worker write unit test" "added worker runs read-only while agy holds write baton"
+expect "claude[default:sonnet] heard: [you]: @worker write unit test" "added worker runs read-only while agy holds write baton"
 
 key '/writer worker' Enter
 expect "Write baton handed to worker" "/writer transfers single-writer baton to worker"

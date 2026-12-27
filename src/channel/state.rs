@@ -89,6 +89,10 @@ pub struct MemberState {
     /// Highest channel message ID already sent to this member.
     #[serde(default)]
     pub last_seen_id: u64,
+    /// Main-channel message IDs `<= last_seen_id` that were still streaming
+    /// when this member last ran and should be delivered once they finish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_seen_ids: Vec<u64>,
     /// Snapshot of the last team/write status briefed to this member.
     #[serde(default)]
     pub last_briefed: Option<String>,
@@ -410,6 +414,7 @@ impl ChannelState {
                     enabled: true,
                     session_id: None,
                     last_seen_id: 0,
+                    deferred_seen_ids: Vec::new(),
                     last_briefed: None,
                 },
             );
@@ -627,6 +632,7 @@ impl ChannelState {
                 enabled: true,
                 session_id: None,
                 last_seen_id: 0,
+                deferred_seen_ids: Vec::new(),
                 last_briefed: None,
             });
         if entry.kind != kind || entry.model != model {
@@ -1288,8 +1294,9 @@ impl ChannelState {
                     let own_main_reply = m.author == member_name
                         && m.thread_root.is_none()
                         && m.posted_from.is_none();
-                    m.id > member.last_seen_id
-                        && m.id <= up_to_msg_id
+                    let in_window = (m.id > member.last_seen_id && m.id <= up_to_msg_id)
+                        || member.deferred_seen_ids.contains(&m.id);
+                    in_window
                         && (m.thread_root.is_none() || m.also_in_main)
                         && m.author != "system"
                         && !m.streaming
@@ -1366,10 +1373,34 @@ impl ChannelState {
             })
             .collect();
         let can_write = self.can_write(member_name);
+        let Some((prev_seen, prev_deferred)) = self
+            .members
+            .get(member_name)
+            .map(|m| (m.last_seen_id, m.deferred_seen_ids.clone()))
+        else {
+            return;
+        };
+        let mut next_deferred: Vec<u64> = prev_deferred
+            .into_iter()
+            .filter(|&id| self.get_msg(id).is_some_and(|msg| msg.streaming))
+            .collect();
+        for msg in &self.messages {
+            if msg.id > prev_seen
+                && msg.id <= up_to_msg_id
+                && msg.streaming
+                && (msg.thread_root.is_none() || msg.also_in_main)
+                && msg.author != "system"
+                && msg.author != member_name
+                && !next_deferred.contains(&msg.id)
+            {
+                next_deferred.push(msg.id);
+            }
+        }
         if let Some(m) = self.members.get_mut(member_name) {
             let provider = provider_label(m.kind);
             m.last_briefed = Some(format!("{provider}:{can_write}:{}", roster.join(",")));
             m.last_seen_id = m.last_seen_id.max(up_to_msg_id);
+            m.deferred_seen_ids = next_deferred;
         }
     }
 }
@@ -2045,5 +2076,69 @@ mod tests {
         assert!(rm.contains("write baton"), "{rm}");
         assert!(!st.members[&added[0]].enabled);
         assert_ne!(st.writer, added[0]);
+    }
+
+    #[test]
+    fn build_turn_prompt_delivers_peer_reply_that_finished_after_last_seen_id() {
+        let mut st = ChannelState::from_config(&ChannelConfig::default());
+        st.members.get_mut("gemini").unwrap().session_id = Some("g-1".into());
+        st.members.get_mut("claude").unwrap().session_id = Some("c-1".into());
+
+        // User asks Claude for a plan; Claude starts streaming (msg id = claude_reply).
+        let ask_claude = st.push_message("you", "", "@claude plan detach", None, false, false);
+        let claude_reply = st.push_message("claude", "", "", None, false, true);
+        st.mark_briefed("claude", ask_claude);
+
+        // While Claude is still streaming, user messages Gemini.
+        let ask_gemini = st.push_message("you", "", "@gemini optimize perf", None, false, false);
+        let p1 = st.build_turn_prompt("gemini", None, ask_gemini);
+        assert!(p1.contains("@claude plan detach"), "{p1}");
+        assert!(p1.contains("@gemini optimize perf"), "{p1}");
+        st.mark_briefed("gemini", ask_gemini);
+        assert_eq!(st.members["gemini"].deferred_seen_ids, vec![claude_reply]);
+
+        // Another Gemini turn while Claude is STILL streaming keeps claude_reply deferred.
+        let follow1 = st.push_message("you", "", "@gemini status?", None, false, false);
+        let p2 = st.build_turn_prompt("gemini", None, follow1);
+        assert!(p2.contains("@gemini status?"), "{p2}");
+        st.mark_briefed("gemini", follow1);
+        assert_eq!(st.members["gemini"].deferred_seen_ids, vec![claude_reply]);
+
+        // Claude finishes streaming its earlier message (id < gemini.last_seen_id).
+        {
+            let m = st.get_msg_mut(claude_reply).unwrap();
+            m.text = "Native detach plan: Unix socket daemon.".into();
+            m.streaming = false;
+        }
+
+        // Next Gemini turn receives Claude's finished reply exactly once, in order.
+        let follow2 = st.push_message(
+            "you",
+            "",
+            "@gemini review claude's plan",
+            None,
+            false,
+            false,
+        );
+        let p3 = st.build_turn_prompt("gemini", None, follow2);
+        assert!(
+            p3.contains("Native detach plan: Unix socket daemon."),
+            "{p3}"
+        );
+        assert!(p3.contains("@gemini review claude's plan"), "{p3}");
+        let idx_claude = p3.find("Native detach plan").unwrap();
+        let idx_user = p3.find("review claude's plan").unwrap();
+        assert!(
+            idx_claude < idx_user,
+            "peer reply must precede newer message"
+        );
+        st.mark_briefed("gemini", follow2);
+        assert!(st.members["gemini"].deferred_seen_ids.is_empty());
+
+        // Subsequent turn does not re-send Claude's reply.
+        let follow3 = st.push_message("you", "", "@gemini next step", None, false, false);
+        let p4 = st.build_turn_prompt("gemini", None, follow3);
+        assert!(!p4.contains("Native detach plan"), "{p4}");
+        assert!(p4.contains("@gemini next step"), "{p4}");
     }
 }
