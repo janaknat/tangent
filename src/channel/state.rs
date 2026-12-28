@@ -96,6 +96,25 @@ pub struct MemberState {
     /// Snapshot of the last team/write status briefed to this member.
     #[serde(default)]
     pub last_briefed: Option<String>,
+    /// Latest main-channel context tokens used (`0` when unknown).
+    #[serde(default)]
+    pub context_used: u64,
+    /// Compaction threshold in tokens (`100%` means compaction begins; `0` when unknown).
+    #[serde(default)]
+    pub context_limit: u64,
+}
+
+impl MemberState {
+    /// Percentage toward auto-compaction (`0..=100`, where `100%` means
+    /// `context_used >= context_limit`), or `None` if unknown.
+    pub fn compaction_pct(&self) -> Option<u8> {
+        if self.context_limit == 0 {
+            return None;
+        }
+        let pct =
+            (self.context_used.saturating_mul(100) + self.context_limit / 2) / self.context_limit;
+        Some(pct.min(100) as u8)
+    }
 }
 
 fn yes() -> bool {
@@ -419,6 +438,8 @@ impl ChannelState {
                     last_seen_id: 0,
                     deferred_seen_ids: Vec::new(),
                     last_briefed: None,
+                    context_used: 0,
+                    context_limit: 0,
                 },
             );
         }
@@ -637,10 +658,14 @@ impl ChannelState {
                 last_seen_id: 0,
                 deferred_seen_ids: Vec::new(),
                 last_briefed: None,
+                context_used: 0,
+                context_limit: 0,
             });
         if entry.kind != kind || entry.model != model {
             entry.session_id = None;
             entry.last_briefed = None;
+            entry.context_used = 0;
+            entry.context_limit = 0;
         }
         if entry.kind != kind {
             // Option names are per-CLI.

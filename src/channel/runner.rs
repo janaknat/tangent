@@ -113,6 +113,13 @@ pub enum RunnerEvent {
         thread_root: Option<u64>,
         session_id: String,
     },
+    /// Latest context fill (`used` tokens out of compaction threshold `limit`).
+    ContextUsage {
+        member: String,
+        thread_root: Option<u64>,
+        used: u64,
+        limit: u64,
+    },
     Chunk {
         msg_id: u64,
         text: String,
@@ -966,6 +973,141 @@ fn cache_claude_init_commands(command: &[String], line: &str) {
     }
 }
 
+const CLAUDE_CTX_REQ_ID: &str = "tangent-ctx";
+
+/// Computes Claude Code's effective auto-compaction token limit from its
+/// `get_context_usage` control response:
+/// `min(autoCompactThreshold, autoWindowAhead - (maxTokens - autoCompactThreshold))`.
+fn claude_compact_threshold(resp: &serde_json::Value) -> Option<u64> {
+    let max_tokens = resp["maxTokens"].as_u64().unwrap_or(0);
+    let auto_compact = resp["autoCompactThreshold"].as_u64().unwrap_or(0);
+    let window_ahead = resp["autoWindowAhead"].as_u64().unwrap_or(0);
+    if auto_compact > 0 && window_ahead > 0 && max_tokens >= auto_compact {
+        let buffer = max_tokens - auto_compact;
+        let ahead_limit = window_ahead.saturating_sub(buffer);
+        let limit = auto_compact.min(ahead_limit);
+        if limit > 0 {
+            return Some(limit);
+        }
+    }
+    if auto_compact > 0 {
+        return Some(auto_compact);
+    }
+    if max_tokens > 0 {
+        return Some((max_tokens.saturating_mul(4) / 5).max(1));
+    }
+    None
+}
+
+/// Tracks Claude Code's live main-context fill and effective compaction limit
+/// across a turn (from `get_context_usage`, top-level `assistant` steps,
+/// `compact_boundary` events, and `result`).
+#[derive(Default)]
+struct ClaudeContextTracker {
+    used: Option<u64>,
+    limit: Option<u64>,
+    observed_auto_limit: Option<u64>,
+}
+
+impl ClaudeContextTracker {
+    fn observe_line(&mut self, line: &str) -> Option<(u64, u64)> {
+        let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+        match v["type"].as_str().unwrap_or("") {
+            "control_response" => {
+                let r = &v["response"];
+                if r["request_id"].as_str() != Some(CLAUDE_CTX_REQ_ID)
+                    || r["subtype"].as_str() != Some("success")
+                {
+                    return None;
+                }
+                let body = &r["response"];
+                if let Some(lim) = claude_compact_threshold(body) {
+                    self.limit = self.observed_auto_limit.or(Some(lim));
+                }
+                let total = body["totalTokens"].as_u64().unwrap_or(0);
+                if total > 0 {
+                    self.used = Some(total);
+                }
+                match (self.used, self.limit) {
+                    (Some(used), Some(limit)) if limit > 0 => Some((used, limit)),
+                    _ => None,
+                }
+            }
+            "assistant" if v["parent_tool_use_id"].is_null() => {
+                let u = &v["message"]["usage"];
+                let used = u["input_tokens"].as_u64().unwrap_or(0)
+                    + u["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                    + u["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                    + u["output_tokens"].as_u64().unwrap_or(0);
+                if used > 0 {
+                    self.used = Some(used);
+                    if let Some(limit) = self.limit.filter(|&l| l > 0) {
+                        return Some((used, limit));
+                    }
+                }
+                None
+            }
+            "system" if v["subtype"].as_str() == Some("compact_boundary") => {
+                let meta = v
+                    .get("compact_metadata")
+                    .or_else(|| v.get("compactMetadata"))
+                    .unwrap_or(&serde_json::Value::Null);
+                let trigger = meta["trigger"].as_str().unwrap_or("");
+                let pre = meta["pre_tokens"]
+                    .as_u64()
+                    .or_else(|| meta["preTokens"].as_u64())
+                    .unwrap_or(0);
+                let post = meta["post_tokens"]
+                    .as_u64()
+                    .or_else(|| meta["postTokens"].as_u64())
+                    .or_else(|| meta["new_tokens"].as_u64())
+                    .unwrap_or(0);
+                if trigger == "auto" && pre > 0 {
+                    self.observed_auto_limit = Some(pre);
+                    self.limit = Some(pre);
+                }
+                if post > 0 {
+                    self.used = Some(post);
+                    if let Some(limit) = self.limit.filter(|&l| l > 0) {
+                        return Some((post, limit));
+                    }
+                }
+                None
+            }
+            "result" => {
+                if v["local_command"].as_str() == Some("clear") && v["is_error"] != true {
+                    self.used = Some(0);
+                    return Some((0, 0));
+                }
+                if self.limit.is_none() {
+                    let window = v["modelUsage"]
+                        .as_object()
+                        .or_else(|| v["model_usage_since_last_result"].as_object())
+                        .and_then(|map| {
+                            map.values()
+                                .filter_map(|m| m["contextWindow"].as_u64())
+                                .max()
+                        })
+                        .unwrap_or(0);
+                    if window > 0 {
+                        self.limit = Some((window.saturating_mul(4) / 5).max(1));
+                    }
+                }
+                let limit = self.limit.filter(|&l| l > 0)?;
+                let used = self.used.unwrap_or_else(|| {
+                    let u = &v["usage"];
+                    u["input_tokens"].as_u64().unwrap_or(0)
+                        + u["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                        + u["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                        + u["output_tokens"].as_u64().unwrap_or(0)
+                });
+                (used > 0).then_some((used, limit))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Parses one NDJSON line emitted by either Claude Code or Antigravity CLI.
 pub fn parse_stream_line(kind: MemberKind, line: &str) -> ParsedLine {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
@@ -1205,8 +1347,9 @@ fn permission_detail(params: &serde_json::Value) -> String {
         let trimmed = s.trim();
         let mut chars = trimmed.chars();
         let head: String = chars.by_ref().take(MAX_CHARS).collect();
-        if chars.next().is_some() {
-            format!("{head}…")
+        let rem = chars.count();
+        if rem > 0 {
+            format!("{head}\n… ({rem} more chars truncated)")
         } else {
             head
         }
@@ -1820,6 +1963,12 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
             if let Ok(mut guard) = shared_stdin.lock()
                 && let Some(sin) = guard.as_mut()
             {
+                let ctx_req = serde_json::json!({
+                    "type": "control_request",
+                    "request_id": CLAUDE_CTX_REQ_ID,
+                    "request": { "subtype": "get_context_usage" }
+                });
+                let _ = write_json_line(sin, &ctx_req);
                 let msg = serde_json::json!({
                     "type": "user",
                     "message": { "role": "user", "content": spec.prompt }
@@ -1852,6 +2001,7 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
         let mut session_id = spec.session_id.clone();
         let mut saw_delta = false;
         let mut saw_text = false;
+        let mut claude_ctx = ClaudeContextTracker::default();
         let mut final_text: Option<String> = None;
         let mut final_stats: Option<TurnStats> = None;
         let mut result_error: Option<String> = None;
@@ -1871,6 +2021,14 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
                     Ok(_) => {
                         if spec.kind == MemberKind::Claude {
                             cache_claude_init_commands(&spec.command, &line);
+                            if let Some((used, limit)) = claude_ctx.observe_line(&line) {
+                                let _ = tx.send(RunnerEvent::ContextUsage {
+                                    member: spec.member.clone(),
+                                    thread_root: spec.thread_root,
+                                    used,
+                                    limit,
+                                });
+                            }
                         }
                         match parse_stream_line(spec.kind, &line) {
                             ParsedLine::Session(sid) => {
@@ -2590,6 +2748,12 @@ fn run_agy_acp_loop(
                                     && size > 0
                                 {
                                     last_context_usage = Some((used, size));
+                                    let _ = tx.send(RunnerEvent::ContextUsage {
+                                        member: spec.member.clone(),
+                                        thread_root: spec.thread_root,
+                                        used,
+                                        limit: (size.saturating_mul(4) / 5).max(1),
+                                    });
                                 }
                                 let tu = &u["_meta"]["antigravity"]["turnUsage"];
                                 if tu.is_object() {
@@ -4280,5 +4444,88 @@ for line in sys.stdin:
             .expect("available_commands_update cached");
         let names: Vec<&str> = cached.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["compact", "swarm"]);
+    }
+
+    #[test]
+    fn claude_context_tracker_uses_real_compact_limit_live_steps_and_boundaries() {
+        let mut tracker = ClaudeContextTracker::default();
+
+        // 1. `get_context_usage` yields real compaction limit (400k - 33k = 367k)
+        //    and initial token count at the start of the turn.
+        let ctx = serde_json::json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": CLAUDE_CTX_REQ_ID,
+                "response": {
+                    "totalTokens": 134_000,
+                    "maxTokens": 1_000_000,
+                    "autoCompactThreshold": 967_000,
+                    "autoWindowAhead": 400_000
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(tracker.observe_line(&ctx), Some((134_000, 367_000)));
+
+        // 2. Subagent assistant message must be ignored.
+        let sub = serde_json::json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_parent",
+            "message": { "usage": { "input_tokens": 500, "output_tokens": 50 } }
+        })
+        .to_string();
+        assert_eq!(tracker.observe_line(&sub), None);
+
+        // 3. Top-level assistant step updates live mid-turn against 367k.
+        let top = serde_json::json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": { "usage": {
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 10_000,
+                "cache_read_input_tokens": 150_000,
+                "output_tokens": 900
+            }}
+        })
+        .to_string();
+        assert_eq!(tracker.observe_line(&top), Some((161_000, 367_000)));
+
+        // 4. Real auto-compaction event learns `pre_tokens` and drops `used` to `post_tokens`.
+        let compact = serde_json::json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_metadata": {
+                "trigger": "auto",
+                "pre_tokens": 368_000,
+                "post_tokens": 24_000
+            }
+        })
+        .to_string();
+        assert_eq!(tracker.observe_line(&compact), Some((24_000, 368_000)));
+
+        // 5. `/clear` resets context usage.
+        let clr = serde_json::json!({
+            "type": "result",
+            "local_command": "clear",
+            "is_error": false
+        })
+        .to_string();
+        assert_eq!(tracker.observe_line(&clr), Some((0, 0)));
+
+        // 6. Fallback when `get_context_usage` wasn't seen uses 80% of modelUsage.contextWindow.
+        let mut fallback = ClaudeContextTracker::default();
+        let res = serde_json::json!({
+            "type": "result",
+            "usage": { "input_tokens": 10_000, "cache_read_input_tokens": 90_000 },
+            "modelUsage": { "claude-opus-5-6": { "contextWindow": 1_000_000 } }
+        })
+        .to_string();
+        assert_eq!(fallback.observe_line(&res), Some((100_000, 800_000)));
+
+        // 7. Over-4000-char permission commands report how many chars were truncated.
+        let huge = serde_json::json!({ "command": "x".repeat(4250) });
+        let detail = permission_detail(&huge);
+        assert!(detail.contains("… (250 more chars truncated)"), "{detail}");
     }
 }

@@ -67,6 +67,80 @@ pub(super) fn wrap_prompt_lines(
     out
 }
 
+/// Wraps a permission command preserving inner blank lines so multi-line
+/// scripts render accurately when inspected.
+fn wrap_command_lines(text: &str, width: usize, indent: &str, style: Style) -> Vec<Line<'static>> {
+    let body_w = width.saturating_sub(UnicodeWidthStr::width(indent)).max(4);
+    let trimmed = text.trim();
+    let mut out = Vec::new();
+    for raw in trimmed.lines() {
+        if raw.trim().is_empty() {
+            out.push(Line::from(""));
+        } else {
+            for seg in wrap_text(raw, body_w) {
+                out.push(Line::from(Span::styled(format!("{indent}{seg}"), style)));
+            }
+        }
+    }
+    out
+}
+
+/// Commands wrapping past this many lines collapse behind an inspect pill so
+/// big scripts don't dominate the viewport while still showing enough context
+/// (first 3 lines + last line) before approval.
+const PERM_COLLAPSE_THRESHOLD: usize = 8;
+const PERM_PREVIEW_HEAD: usize = 3;
+const PERM_PREVIEW_TAIL: usize = 1;
+
+/// Shared formatter for permission command bodies in both the inline prompt
+/// and the background HUD modal. Returns `(lines, optional inspect-pill row index)`.
+pub(super) fn build_permission_command_lines(
+    text: &str,
+    width: usize,
+    indent: &str,
+    style: Style,
+    expanded: bool,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let wrapped = wrap_command_lines(text, width, indent, style);
+    if wrapped.len() <= PERM_COLLAPSE_THRESHOLD {
+        return (wrapped, None);
+    }
+    let pill_style = Style::default()
+        .fg(Color::Cyan)
+        .bg(Color::Indexed(236))
+        .add_modifier(Modifier::BOLD);
+    if expanded {
+        let mut out = Vec::with_capacity(wrapped.len() + 1);
+        out.push(Line::from(vec![
+            Span::raw(indent.to_string()),
+            Span::styled(
+                format!(" ▾ Hide command ({} lines · i or click) ", wrapped.len()),
+                pill_style,
+            ),
+        ]));
+        out.extend(wrapped);
+        (out, Some(0))
+    } else {
+        let hidden = wrapped
+            .len()
+            .saturating_sub(PERM_PREVIEW_HEAD + PERM_PREVIEW_TAIL);
+        let mut out = Vec::with_capacity(PERM_PREVIEW_HEAD + 1 + PERM_PREVIEW_TAIL);
+        out.extend(wrapped.iter().take(PERM_PREVIEW_HEAD).cloned());
+        let pill_idx = out.len();
+        out.push(Line::from(vec![
+            Span::raw(indent.to_string()),
+            Span::styled(
+                format!(" ▸ {hidden} more lines (i or click to inspect) "),
+                pill_style,
+            ),
+        ]));
+        if let Some(last) = wrapped.last() {
+            out.push(last.clone());
+        }
+        (out, Some(pill_idx))
+    }
+}
+
 /// Option shortcut label (`[a]`..`[h]`, `[1]`..`[9]`, or `•` for 15+).
 pub(super) fn question_option_badge(i: usize) -> String {
     if let Some(&k) = QUESTION_KEYS.get(i) {
@@ -359,6 +433,7 @@ impl ChannelApp {
     pub(super) fn resolve_permission(&mut self, decision: PermissionDecision) {
         self.perm_sel = 0;
         self.perm_scroll = 0;
+        self.perm_expanded = false;
         if let Some(req) = self.perm_queue.pop_front() {
             if decision == PermissionDecision::Always {
                 self.always_allowed_tools.insert(req.tool_name.clone());
@@ -385,6 +460,7 @@ impl ChannelApp {
     pub(super) fn deny_all_permissions(&mut self) {
         self.perm_sel = 0;
         self.perm_scroll = 0;
+        self.perm_expanded = false;
         while let Some(req) = self.perm_queue.pop_front() {
             let _ = req.reply.send(PermissionDecision::Deny);
         }
@@ -420,10 +496,11 @@ impl ChannelApp {
     }
 
     /// Builds the scrollable body lines for the front permission request
-    /// (header + wrapped command/args + wrapped reason).
-    fn permission_body_lines(&self, width: u16) -> Vec<Line<'static>> {
+    /// (header + command/args or collapsible inspect pill + wrapped reason),
+    /// returning `(lines, optional inspect-pill row index)`.
+    fn permission_body_lines(&self, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
         let Some(req) = self.perm_queue.front() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let color = member_color(&self.state, &req.member);
         let content_w = width.saturating_sub(2).max(1) as usize;
@@ -471,13 +548,19 @@ impl ChannelApp {
         }
 
         let mut body = vec![Line::from(head_spans)];
+        let mut inspect_row = None;
         if !fits_one_line && !req.summary.is_empty() {
-            body.extend(wrap_prompt_lines(
+            let (cmd_lines, pill_off) = build_permission_command_lines(
                 &req.summary,
                 content_w,
                 "  ",
                 Style::default().fg(Color::White),
-            ));
+                self.perm_expanded,
+            );
+            if let Some(off) = pill_off {
+                inspect_row = Some(body.len() + off);
+            }
+            body.extend(cmd_lines);
         }
         if !req.reason.is_empty() && req.reason != req.summary {
             body.extend(wrap_prompt_lines(
@@ -487,7 +570,7 @@ impl ChannelApp {
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        body
+        (body, inspect_row)
     }
 
     /// Desired total height (including top rule and pinned choice lines) for
@@ -496,7 +579,7 @@ impl ChannelApp {
         let Some(req) = self.perm_queue.front() else {
             return 0;
         };
-        let body_h = self.permission_body_lines(width).len() as u16;
+        let body_h = self.permission_body_lines(width).0.len() as u16;
         let choices_h = if req.can_always { 4 } else { 3 }; // "Do you want to proceed?" + 2/3 choices
         1 + body_h + choices_h
     }
@@ -554,7 +637,7 @@ impl ChannelApp {
         };
         let color = member_color(&self.state, &req.member);
         let can_always = req.can_always;
-        let body = self.permission_body_lines(area.width);
+        let (body, inspect_row) = self.permission_body_lines(area.width);
 
         let choices: Vec<(&'static str, PermissionDecision)> = if can_always {
             vec![
@@ -610,10 +693,13 @@ impl ChannelApp {
         paint_prompt_rule(buf, area, color, scroll, body_avail, body.len());
 
         let mut y_off = 0usize;
-        for line in body.into_iter().skip(scroll).take(body_avail) {
+        for (body_idx, line) in body.into_iter().enumerate().skip(scroll).take(body_avail) {
             let y = area.y + 1 + y_off as u16;
             let line_area = Rect::new(area.x + 1, y, area.width.saturating_sub(1), 1);
             Paragraph::new(line).render_into(line_area, buf);
+            if inspect_row == Some(body_idx) {
+                self.perm_inspect_hit = Some(Rect::new(area.x, y, area.width, 1));
+            }
             y_off += 1;
         }
         for (line, dec) in action_rows.into_iter().take(action_h) {

@@ -150,7 +150,7 @@ fn inline_permission_wraps_and_scrolls_long_multiline_command() {
         reply: tx,
     });
 
-    let (w, h) = (72u16, 18u16);
+    let (w, h) = (72u16, 22u16);
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     let render = |app: &mut ChannelApp, term: &mut Terminal<TestBackend>| -> String {
         term.draw(|f| app.draw(f)).unwrap();
@@ -161,7 +161,30 @@ fn inline_permission_wraps_and_scrolls_long_multiline_command() {
             .join("\n")
     };
 
+    // Big multi-line commands (> 8 wrapped lines) start collapsed showing the
+    // first 3 lines, a `▸ N more lines` pill, and the last line so you never
+    // blindly approve a hidden tail command.
+    let collapsed = render(&mut app, &mut term);
+    assert!(collapsed.contains("CMD_LINE_01"), "{collapsed}");
+    assert!(collapsed.contains("CMD_LINE_02"), "{collapsed}");
+    assert!(collapsed.contains("CMD_LINE_03"), "{collapsed}");
+    assert!(collapsed.contains("more lines (i or click"), "{collapsed}");
+    assert!(collapsed.contains("CMD_LINE_12"), "{collapsed}");
+    assert!(!collapsed.contains("CMD_LINE_07"), "{collapsed}");
+    assert!(collapsed.contains("[y] Yes"), "{collapsed}");
+    assert!(collapsed.contains("[a] Always"), "{collapsed}");
+    assert!(collapsed.contains("[n] No"), "{collapsed}");
+
+    // Clicking the inspect pill expands the full wrapped & scrollable command.
+    let pill = app.perm_inspect_hit.expect("perm_inspect_hit recorded");
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pill.x + 2,
+        row: pill.y,
+        modifiers: KeyModifiers::NONE,
+    });
     let top = render(&mut app, &mut term);
+    assert!(top.contains("Hide command"), "{top}");
     assert!(top.contains("CMD_LINE_01"), "{top}");
     assert!(top.contains("PgUp/PgDn"), "{top}");
     assert!(top.contains("[y] Yes"), "{top}");
@@ -190,6 +213,12 @@ fn inline_permission_wraps_and_scrolls_long_multiline_command() {
     }
     let back_top = render(&mut app, &mut term);
     assert!(back_top.contains("CMD_LINE_01"), "{back_top}");
+
+    // Pressing `i` collapses it back behind the pill.
+    app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    let recollapsed = render(&mut app, &mut term);
+    assert!(recollapsed.contains("more lines"), "{recollapsed}");
+    assert!(!recollapsed.contains("CMD_LINE_07"), "{recollapsed}");
 }
 
 #[test]
@@ -330,8 +359,20 @@ fn dispatch_modal_wraps_and_scrolls_long_question_and_permission() {
     );
     app.open_dispatch_modal();
 
+    let p_collapsed = render(&mut app, &mut term);
+    assert!(p_collapsed.contains("step_01"), "{p_collapsed}");
+    assert!(p_collapsed.contains("step_03"), "{p_collapsed}");
+    assert!(p_collapsed.contains("more lines"), "{p_collapsed}");
+    assert!(p_collapsed.contains("step_14"), "{p_collapsed}");
+    assert!(!p_collapsed.contains("step_08"), "{p_collapsed}");
+    assert!(p_collapsed.contains("[y] Yes"), "{p_collapsed}");
+
+    // Press `i` to inspect the full command in the HUD modal, then scroll.
+    app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     let p_top = render(&mut app, &mut term);
+    assert!(p_top.contains("Hide command"), "{p_top}");
     assert!(p_top.contains("step_01"), "{p_top}");
+    assert!(p_top.contains("step_08"), "{p_top}");
     assert!(p_top.contains("[y] Yes"), "{p_top}");
     assert!(p_top.contains("PgUp/PgDn"), "{p_top}");
 

@@ -96,6 +96,10 @@ impl ChannelApp {
             KeyCode::PageDown => {
                 self.dispatch_scroll = self.dispatch_scroll.saturating_add(4);
             }
+            KeyCode::Char('i') | KeyCode::Char('I') if is_perm => {
+                self.dispatch_perm_expanded = !self.dispatch_perm_expanded;
+                self.dispatch_scroll = 0;
+            }
             KeyCode::Enter => {
                 if is_perm {
                     self.resolve_dispatch_decision(dispatch_id, PermissionDecision::Allow);
@@ -126,6 +130,7 @@ impl ChannelApp {
             self.dispatch_prev_focus = self.focus;
         }
         self.dispatch_scroll = 0;
+        self.dispatch_perm_expanded = false;
         self.focus = Focus::Dispatch;
     }
 
@@ -142,6 +147,7 @@ impl ChannelApp {
 
     pub(super) fn resolve_dispatch_decision(&mut self, dispatch_id: u64, dec: PermissionDecision) {
         self.dispatch_scroll = 0;
+        self.dispatch_perm_expanded = false;
         if let Some(pos) = self.dispatches.iter().position(|d| d.id == dispatch_id) {
             let item = self.dispatches.remove(pos).unwrap();
             let label = match dec {
@@ -216,6 +222,7 @@ impl ChannelApp {
 
     pub(super) fn snooze_dispatch(&mut self, dispatch_id: u64) {
         self.dispatch_scroll = 0;
+        self.dispatch_perm_expanded = false;
         if let Some(item) = self.dispatches.iter_mut().find(|d| d.id == dispatch_id) {
             item.snoozed = true;
             let name = item.channel_name.clone();
@@ -231,6 +238,7 @@ impl ChannelApp {
 
     pub(super) fn dismiss_dispatch(&mut self, dispatch_id: u64) {
         self.dispatch_scroll = 0;
+        self.dispatch_perm_expanded = false;
         if let Some(pos) = self.dispatches.iter().position(|d| d.id == dispatch_id) {
             self.dispatches.remove(pos);
         }
@@ -628,14 +636,20 @@ impl ChannelApp {
 
         let w = 76u16.min(area.width.saturating_sub(2)).max(28);
         let inner_w = w.saturating_sub(3) as usize;
-        let mut body = wrap_prompt_lines(
-            &headline,
-            inner_w,
-            " ",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        );
+        let head_style = Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
+        let (mut body, inspect_row) = if is_perm {
+            build_permission_command_lines(
+                &headline,
+                inner_w,
+                " ",
+                head_style,
+                self.dispatch_perm_expanded,
+            )
+        } else {
+            (wrap_prompt_lines(&headline, inner_w, " ", head_style), None)
+        };
         if !reason.is_empty() && reason != headline {
             body.extend(wrap_prompt_lines(
                 &reason,
@@ -657,8 +671,26 @@ impl ChannelApp {
         let ry = area.y + area.height.saturating_sub(h) / 3;
         let rect = Rect::new(rx, ry, w, h);
 
-        let mut lines: Vec<Line<'static>> =
-            body.into_iter().skip(scroll).take(body_avail).collect();
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_avail + 2);
+        for (row_i, (body_idx, line)) in body
+            .into_iter()
+            .enumerate()
+            .skip(scroll)
+            .take(body_avail)
+            .enumerate()
+        {
+            if inspect_row == Some(body_idx) {
+                let y = ry + 1 + row_i as u16;
+                if y < rect.bottom().saturating_sub(1) {
+                    self.dispatch_hits.push((
+                        Rect::new(rx + 1, y, w.saturating_sub(2), 1),
+                        did,
+                        DispatchClick::ToggleInspect,
+                    ));
+                }
+            }
+            lines.push(line);
+        }
         lines.push(Line::from(""));
 
         let btn_y = ry + 1 + lines.len() as u16;

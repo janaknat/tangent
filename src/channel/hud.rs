@@ -94,6 +94,7 @@ impl DispatchItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchClick {
     Decision(PermissionDecision),
+    ToggleInspect,
     AnswerOption(usize),
     AnswerOther,
     AnswerSubmit,

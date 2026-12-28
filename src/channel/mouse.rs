@@ -108,6 +108,10 @@ impl ChannelApp {
                 {
                     match action {
                         DispatchClick::Decision(dec) => self.resolve_dispatch_decision(did, dec),
+                        DispatchClick::ToggleInspect => {
+                            self.dispatch_perm_expanded = !self.dispatch_perm_expanded;
+                            self.dispatch_scroll = 0;
+                        }
                         DispatchClick::AnswerOption(opt_idx) => {
                             if self.dispatch_question_id != Some(did) {
                                 self.dispatch_question_id = Some(did);
@@ -251,6 +255,11 @@ impl ChannelApp {
                     return;
                 }
                 if !self.perm_queue.is_empty() {
+                    if self.perm_inspect_hit.is_some_and(|r| r.contains(pos)) {
+                        self.perm_expanded = !self.perm_expanded;
+                        self.perm_scroll = 0;
+                        return;
+                    }
                     if let Some((_, dec)) = self
                         .perm_hits
                         .iter()

@@ -1502,6 +1502,10 @@ impl ChannelApp {
                 KeyCode::PageDown => {
                     self.perm_scroll = self.perm_scroll.saturating_add(4);
                 }
+                KeyCode::Char('i') | KeyCode::Char('I') => {
+                    self.perm_expanded = !self.perm_expanded;
+                    self.perm_scroll = 0;
+                }
                 KeyCode::Enter => {
                     self.resolve_permission(choices[sel]);
                 }

@@ -163,6 +163,19 @@ pub(super) fn apply_runner_event(
             }
             out.save_now = true;
         }
+        RunnerEvent::ContextUsage {
+            member,
+            thread_root,
+            used,
+            limit,
+        } => {
+            if thread_root.is_none()
+                && let Some(m) = state.members.get_mut(&member)
+            {
+                m.context_used = used;
+                m.context_limit = limit;
+            }
+        }
         RunnerEvent::Chunk { msg_id, text } => {
             let author = state.get_msg(msg_id).map(|m| m.author.clone());
             let insert_break = author

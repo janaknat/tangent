@@ -454,6 +454,7 @@ impl ChannelApp {
         self.mention_hits.clear();
         self.slash_hits.clear();
         self.perm_hits.clear();
+        self.perm_inspect_hit = None;
         self.question_hits.clear();
         self.inline_prompt_rect = None;
         // Forget an Esc-dismissal once the cursor leaves that `@token`.

@@ -97,6 +97,140 @@ fn header_pills_show_active_state_and_flash_on_click() {
 }
 
 #[test]
+fn header_pills_show_compaction_pct_with_threshold_colors() {
+    let mut app = app();
+    // Compaction limit = 800k.
+    // Claude at 200k = 25% (<40% -> green); Gemini at 480k = 60% (40..=80% -> orange).
+    apply_runner_event(
+        &mut app.state,
+        &mut app.running,
+        &mut app.pending,
+        RunnerEvent::ContextUsage {
+            member: "claude".into(),
+            thread_root: None,
+            used: 200_000,
+            limit: 800_000,
+        },
+    );
+    apply_runner_event(
+        &mut app.state,
+        &mut app.running,
+        &mut app.pending,
+        RunnerEvent::ContextUsage {
+            member: "gemini".into(),
+            thread_root: None,
+            used: 480_000,
+            limit: 800_000,
+        },
+    );
+    // Side-thread usage must not overwrite main-channel context usage.
+    apply_runner_event(
+        &mut app.state,
+        &mut app.running,
+        &mut app.pending,
+        RunnerEvent::ContextUsage {
+            member: "claude".into(),
+            thread_root: Some(42),
+            used: 750_000,
+            limit: 800_000,
+        },
+    );
+
+    let (w, h) = (120u16, 1u16);
+    let draw = |app: &mut ChannelApp| {
+        app.header_hits.clear();
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw_header(f, Rect::new(0, 0, w, h)))
+            .unwrap();
+        term.backend().buffer().clone()
+    };
+
+    let buf = draw(&mut app);
+    let row = render_rows(&buf, w, h)[0].concat();
+    assert!(row.contains("claude ✎   25% "), "{row}");
+    assert!(row.contains("gemini   60% "), "{row}");
+    let idle_claude_w = app
+        .header_hits
+        .iter()
+        .find(|(_, n)| n == "claude")
+        .unwrap()
+        .0
+        .width;
+    // Account for multi-byte `✎` (1 display col, 3 UTF-8 bytes) by scanning buffer cells.
+    let find_cell = |buf: &ratatui::buffer::Buffer, needle: &str| -> u16 {
+        let chars: Vec<char> = needle.chars().collect();
+        for x in 0..w.saturating_sub(chars.len() as u16) {
+            if chars
+                .iter()
+                .enumerate()
+                .all(|(i, c)| buf[(x + i as u16, 0)].symbol() == c.to_string())
+            {
+                return x;
+            }
+        }
+        panic!("missing {needle} in header: {row}");
+    };
+    let c25 = find_cell(&buf, "25%");
+    let c60 = find_cell(&buf, "60%");
+    // Active pill (claude) keeps its own solid pill bg with dark-green text;
+    // inactive pill (gemini) keeps dark-gray bg with bright-orange text.
+    assert_eq!(buf[(c25, 0)].fg, Color::Indexed(22));
+    assert_eq!(buf[(c25, 0)].bg, member_color(&app.state, "claude"));
+    assert_eq!(buf[(c60, 0)].fg, Color::Indexed(208));
+    assert_eq!(buf[(c60, 0)].bg, Color::Indexed(236));
+
+    // Pill width stays identical when running (spinner sits in the middle slot)
+    // and for single-digit vs two-digit percentages.
+    app.running.insert(
+        "claude".into(),
+        RunningTurn {
+            pid: 0,
+            steer: None,
+            msg_id: 0,
+            can_write: true,
+            tool: None,
+            thinking: false,
+            after_step: false,
+            started: Instant::now(),
+            thread_root: None,
+            also_main: false,
+        },
+    );
+    app.state.members.get_mut("claude").unwrap().context_used = 40_000; // 5%
+    let buf_run = draw(&mut app);
+    let run_row = render_rows(&buf_run, w, h)[0].concat();
+    assert!(run_row.contains("claude ✎ ⠋  5% "), "{run_row}");
+    let running_claude_w = app
+        .header_hits
+        .iter()
+        .find(|(_, n)| n == "claude")
+        .unwrap()
+        .0
+        .width;
+    assert_eq!(idle_claude_w, running_claude_w);
+    app.running.remove("claude");
+
+    // > 80% toward compaction turns red and caps at 100%.
+    apply_runner_event(
+        &mut app.state,
+        &mut app.running,
+        &mut app.pending,
+        RunnerEvent::ContextUsage {
+            member: "gemini".into(),
+            thread_root: None,
+            used: 720_000, // 90% of 800k
+            limit: 800_000,
+        },
+    );
+    let buf2 = draw(&mut app);
+    let c90 = find_cell(&buf2, "90%");
+    assert_eq!(buf2[(c90, 0)].fg, Color::Red);
+
+    app.state.members.get_mut("gemini").unwrap().context_used = 950_000;
+    assert_eq!(app.state.members["gemini"].compaction_pct(), Some(100));
+}
+
+#[test]
 fn running_footer_colours_each_agent() {
     let mut app = app();
     for name in ["claude", "gemini"] {

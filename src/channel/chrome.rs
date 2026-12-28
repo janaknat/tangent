@@ -99,8 +99,13 @@ impl ChannelApp {
             } else {
                 " "
             };
-            let text = format!(" {}{write} {indicator} ", m.name);
-            let w = UnicodeWidthStr::width(text.as_str()) as u16;
+            let pct = m.compaction_pct();
+            let head = format!(" {}{write} {indicator} ", m.name);
+            let pct_text = pct.map(|p| format!("{p:>2}%"));
+            let tail = if pct_text.is_some() { " " } else { "" };
+            let w = (UnicodeWidthStr::width(head.as_str())
+                + pct_text.as_deref().map_or(0, UnicodeWidthStr::width)
+                + UnicodeWidthStr::width(tail)) as u16;
             let rect = Rect::new(x, area.y, w, 1);
             let color = member_color(&self.state, &m.name);
             let is_active = active_targets.iter().any(|t| t == &m.name);
@@ -134,7 +139,52 @@ impl ChannelApp {
             };
             self.header_hits.push((rect, m.name.clone()));
             x = x.saturating_add(w);
-            spans.push(Span::styled(text, st));
+            if let (Some(p), Some(p_txt)) = (pct, pct_text) {
+                let pct_st = if is_flashing {
+                    st
+                } else if is_active {
+                    let dark_fg = if p < 40 {
+                        Color::Indexed(22)
+                    } else if p <= 80 {
+                        Color::Indexed(94)
+                    } else {
+                        Color::Indexed(88)
+                    };
+                    let mut s = Style::default()
+                        .fg(dark_fg)
+                        .bg(color)
+                        .add_modifier(Modifier::BOLD);
+                    if is_hovered {
+                        s = s.add_modifier(Modifier::UNDERLINED);
+                    }
+                    s
+                } else {
+                    let bright_fg = if p < 40 {
+                        Color::Green
+                    } else if p <= 80 {
+                        Color::Indexed(208)
+                    } else {
+                        Color::Red
+                    };
+                    let mut s = Style::default()
+                        .fg(bright_fg)
+                        .bg(if is_hovered {
+                            Color::Indexed(240)
+                        } else {
+                            Color::Indexed(236)
+                        })
+                        .add_modifier(Modifier::BOLD);
+                    if is_hovered {
+                        s = s.add_modifier(Modifier::UNDERLINED);
+                    }
+                    s
+                };
+                spans.push(Span::styled(head, st));
+                spans.push(Span::styled(p_txt, pct_st));
+                spans.push(Span::styled(tail, st));
+            } else {
+                spans.push(Span::styled(format!("{head}{tail}"), st));
+            }
         }
         let def = format!("  default → {} ", self.state.default_label());
         x = x.saturating_add(UnicodeWidthStr::width(def.as_str()) as u16);
