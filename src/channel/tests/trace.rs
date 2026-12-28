@@ -16,6 +16,7 @@ fn trace_renders_live_thinking_and_expands_full_steps_with_inputs() {
             done: true,
             is_error: false,
             duration_ms: Some(120),
+            children: Vec::new(),
         }),
     ];
     // Live compact view shows a single thought preview + token count and hides raw input/output lines.
@@ -90,6 +91,7 @@ fn steps_render_human_verbs_explore_groups_and_plans() {
             done: true,
             is_error: false,
             duration_ms: Some(100),
+            children: Vec::new(),
         }),
         TraceStep::Tool(ToolCall {
             id: "2".into(),
@@ -100,6 +102,7 @@ fn steps_render_human_verbs_explore_groups_and_plans() {
             done: true,
             is_error: false,
             duration_ms: Some(150),
+            children: Vec::new(),
         }),
         TraceStep::Tool(ToolCall {
             id: "3".into(),
@@ -110,6 +113,7 @@ fn steps_render_human_verbs_explore_groups_and_plans() {
             done: true,
             is_error: false,
             duration_ms: Some(80),
+            children: Vec::new(),
         }),
         TraceStep::Tool(ToolCall {
             id: "4".into(),
@@ -120,6 +124,7 @@ fn steps_render_human_verbs_explore_groups_and_plans() {
             done: true,
             is_error: false,
             duration_ms: Some(1200),
+            children: Vec::new(),
         }),
         TraceStep::Plan {
             replace: true,
@@ -211,6 +216,7 @@ fn stage_accordion_expands_active_stage_and_collapses_completed_stages() {
             done: true,
             is_error: false,
             duration_ms: Some(120),
+            children: Vec::new(),
         }),
         TraceStep::Tool(ToolCall {
             id: "t2".into(),
@@ -221,6 +227,7 @@ fn stage_accordion_expands_active_stage_and_collapses_completed_stages() {
             done: true,
             is_error: false,
             duration_ms: Some(80),
+            children: Vec::new(),
         }),
     ];
 
@@ -281,6 +288,7 @@ fn stage_accordion_expands_active_stage_and_collapses_completed_stages() {
         done: false,
         is_error: false,
         duration_ms: None,
+        children: Vec::new(),
     }));
 
     let stage2_live: String = render_trace_lines(&steps, false, true, "⠋", 90, "", Color::Cyan)
@@ -361,6 +369,7 @@ fn stage_accordion_supports_incremental_claude_task_create_and_update() {
             done: true,
             is_error: false,
             duration_ms: Some(90),
+            children: Vec::new(),
         }),
         TraceStep::Plan {
             replace: false,
@@ -387,6 +396,7 @@ fn stage_accordion_supports_incremental_claude_task_create_and_update() {
             done: false,
             is_error: false,
             duration_ms: None,
+            children: Vec::new(),
         }),
     ];
 
@@ -431,6 +441,7 @@ fn active_stage_and_flat_trace_cap_to_last_3_and_finished_folds_to_one_line() {
             done: i < 5,
             is_error: false,
             duration_ms: Some(100),
+            children: Vec::new(),
         }));
     }
 
@@ -501,6 +512,7 @@ fn steps_between_stages_attach_to_next_pending_stage_not_preamble() {
             done: true,
             is_error: false,
             duration_ms: Some(120),
+            children: Vec::new(),
         }),
     ];
     let (preamble, stages, _post) = build_stage_accordion(&steps).unwrap();

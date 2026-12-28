@@ -59,6 +59,24 @@ pub(super) fn tool_verb(name: &str, done: bool) -> (String, StepKind) {
             if done { "Ran agent" } else { "Running agent" }.into(),
             StepKind::Agent,
         ),
+        "run_workflow" => (
+            if done {
+                "Ran workflow"
+            } else {
+                "Running workflow"
+            }
+            .into(),
+            StepKind::Agent,
+        ),
+        "send_message" => (
+            if done {
+                "Messaged agent"
+            } else {
+                "Messaging agent"
+            }
+            .into(),
+            StepKind::Agent,
+        ),
         _ => (name.to_string(), StepKind::Other),
     }
 }
@@ -228,6 +246,18 @@ pub(super) fn render_one_tool_step(
         };
         spans.push(Span::styled(formatted, Style::default().fg(Color::Gray)));
     }
+    if !t.children.is_empty() {
+        let n = t.children.len();
+        let label = if n == 1 {
+            "1 step".to_string()
+        } else {
+            format!("{n} steps")
+        };
+        spans.push(Span::styled(
+            format!(" · {label}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
     if t.done {
         if !expanded
             && kind != StepKind::Plan
@@ -254,6 +284,64 @@ pub(super) fn render_one_tool_step(
         .map(|s| (s.content.into_owned(), s.style))
         .collect();
     out.extend(wrap_styled_spans(runs, body_w, indent));
+
+    // Render nested subagent tool calls (`Agent` / `invoke_subagent`):
+    // - While running in compact mode, surface the latest active child step live.
+    // - When expanded (`Ctrl-O` / clicked trace pill), show the full child tree.
+    if !t.children.is_empty() {
+        let show_children: Vec<(usize, &ToolCall)> = if expanded {
+            t.children.iter().enumerate().collect()
+        } else if !t.done {
+            t.children
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, c)| !c.done)
+                .or_else(|| t.children.iter().enumerate().next_back())
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let total_shown = show_children.len();
+        for (pos, (_, child)) in show_children.into_iter().enumerate() {
+            let branch = if pos + 1 == total_shown {
+                "  └─ "
+            } else {
+                "  ├─ "
+            };
+            let (cverb, ckind) = tool_verb(&child.name, child.done);
+            let (icon, icon_color) = if !child.done {
+                ("▸ ", accent)
+            } else if child.is_error {
+                ("✗ ", Color::Red)
+            } else {
+                ("✓ ", Color::Green)
+            };
+            let mut cspans = vec![
+                (branch.to_string(), Style::default().fg(Color::DarkGray)),
+                (icon.to_string(), Style::default().fg(icon_color)),
+                (
+                    cverb,
+                    Style::default().fg(if child.done && !child.is_error {
+                        Color::Gray
+                    } else {
+                        icon_color
+                    }),
+                ),
+            ];
+            if !child.summary.is_empty() {
+                let s = truncate_chars(&child.summary, max_summary.saturating_sub(6).max(12));
+                let formatted = if ckind == StepKind::Other {
+                    format!("({s})")
+                } else {
+                    format!(" {s}")
+                };
+                cspans.push((formatted, Style::default().fg(Color::DarkGray)));
+            }
+            out.extend(wrap_styled_spans(cspans, body_w, indent));
+        }
+    }
 
     // Render Plan / checklist items (`update_steps`, `TodoWrite`) directly so
     // progress checklists show up cleanly just like in the native agent UI.

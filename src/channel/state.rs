@@ -118,6 +118,9 @@ pub struct ToolCall {
     pub is_error: bool,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// Nested tool calls executed inside a subagent (`Agent` / `invoke_subagent`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ToolCall>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1179,6 +1182,24 @@ impl ChannelState {
         }
     }
 
+    /// If the triggering message (`up_to_msg_id`) in a main-channel turn is a
+    /// user native CLI slash command (sent via `//cmd` or `@agent //cmd`),
+    /// returns `(msg_id, "/cmd ...")`. Kept in one helper so `build_turn_prompt`
+    /// and `mark_briefed` agree on deferring backlog and channel updates.
+    fn main_native_slash(&self, member_name: &str, up_to_msg_id: u64) -> Option<(u64, &str)> {
+        let member = self.members.get(member_name)?;
+        let msg = self.get_msg(up_to_msg_id)?;
+        if msg.id <= member.last_seen_id
+            || msg.author != "you"
+            || msg.streaming
+            || !(msg.thread_root.is_none() || msg.also_in_main)
+        {
+            return None;
+        }
+        let cmd = extract_native_slash(msg.text.trim())?;
+        Some((msg.id, cmd))
+    }
+
     /// Builds the prompt sent to `member` for a turn: includes role framing on
     /// first turn (or whenever role/write-baton changed) plus all unseen
     /// channel messages (and thread context when replying in a thread).
@@ -1191,8 +1212,13 @@ impl ChannelState {
         let Some(member) = self.members.get(member_name) else {
             return String::new();
         };
-        let provider = provider_label(member.kind);
         let is_thread = thread_root.is_some();
+        if !is_thread
+            && let Some((_, native_cmd)) = self.main_native_slash(member_name, up_to_msg_id)
+        {
+            return native_cmd.to_string();
+        }
+        let provider = provider_label(member.kind);
         let has_existing_session = match thread_root {
             Some(root) => self.thread_session(root, member_name).is_some(),
             None => member.session_id.is_some(),
@@ -1224,7 +1250,7 @@ impl ChannelState {
                  You are @{member_name} ({provider}) in an isolated side thread off the main #tangent channel.\n\
                  Side threads are READ-ONLY (do not edit files). Main channel sessions do not see thread chatter unless posted back. Be concise and focused on the thread topic."
             ));
-        } else if !is_thread && member.session_id.is_none() {
+        } else if !is_thread && (member.session_id.is_none() || member.last_briefed.is_none()) {
             let write_rule = if can_write {
                 "You currently hold the write baton and may edit files in the working tree."
             } else {
@@ -1339,6 +1365,13 @@ impl ChannelState {
             } else {
                 &replies[..]
             };
+            if let Some(last) = slice.last()
+                && last.id == up_to_msg_id
+                && last.author == "you"
+                && let Some(native_cmd) = extract_native_slash(last.text.trim())
+            {
+                return native_cmd.to_string();
+            }
             for m in slice {
                 let tag = if m.role_tag.is_empty() {
                     m.author.clone()
@@ -1355,6 +1388,47 @@ impl ChannelState {
     }
 
     pub fn mark_briefed(&mut self, member_name: &str, up_to_msg_id: u64) {
+        if let Some((slash_id, _)) = self.main_native_slash(member_name, up_to_msg_id) {
+            let Some((prev_seen, prev_deferred, has_existing_session)) =
+                self.members.get(member_name).map(|m| {
+                    (
+                        m.last_seen_id,
+                        m.deferred_seen_ids.clone(),
+                        m.session_id.is_some(),
+                    )
+                })
+            else {
+                return;
+            };
+            // None of the previously deferred messages or intervening backlog
+            // were sent during the slash-command turn: preserve all of them for
+            // the next normal turn and leave `last_briefed` untouched.
+            let mut next_deferred: Vec<u64> = prev_deferred
+                .into_iter()
+                .filter(|&id| id != slash_id && self.get_msg(id).is_some())
+                .collect();
+            for msg in &self.messages {
+                let own_main_reply = msg.author == member_name
+                    && msg.thread_root.is_none()
+                    && msg.posted_from.is_none();
+                if msg.id > prev_seen
+                    && msg.id < up_to_msg_id
+                    && msg.id != slash_id
+                    && (msg.thread_root.is_none() || msg.also_in_main)
+                    && msg.author != "system"
+                    && !(has_existing_session && own_main_reply)
+                    && !next_deferred.contains(&msg.id)
+                {
+                    next_deferred.push(msg.id);
+                }
+            }
+            if let Some(m) = self.members.get_mut(member_name) {
+                m.last_seen_id = m.last_seen_id.max(up_to_msg_id);
+                m.deferred_seen_ids = next_deferred;
+            }
+            return;
+        }
+
         let roster: Vec<String> = self
             .active_members()
             .into_iter()
@@ -1403,6 +1477,31 @@ impl ChannelState {
             m.deferred_seen_ids = next_deferred;
         }
     }
+}
+
+/// Extracts a native CLI slash command (`/cmd ...`) from a user message after
+/// skipping any leading `@handle` routing prefixes (e.g. `@claude /compact` ->
+/// `Some("/compact")`). Returns `None` for normal prose or bare `/`.
+pub fn extract_native_slash(text: &str) -> Option<&str> {
+    let mut rest = text.trim();
+    while rest.starts_with('@') {
+        let after_at = &rest[1..];
+        let end = after_at
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(after_at.len());
+        if end == 0 {
+            break;
+        }
+        rest = after_at[end..].trim_start();
+    }
+    let after_slash = rest.strip_prefix('/')?;
+    if after_slash.is_empty()
+        || after_slash.starts_with('/')
+        || after_slash.starts_with(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(rest)
 }
 
 /// Replaces each inline code span (a run of N backticks up to the next run of
@@ -2140,5 +2239,85 @@ mod tests {
         let p4 = st.build_turn_prompt("gemini", None, follow3);
         assert!(!p4.contains("Native detach plan"), "{p4}");
         assert!(p4.contains("@gemini next step"), "{p4}");
+    }
+
+    #[test]
+    fn native_slash_command_defers_backlog_and_role_update_to_next_normal_turn() {
+        let mut st = ChannelState::from_config(&ChannelConfig::default());
+        st.members.get_mut("claude").unwrap().session_id = Some("c-1".into());
+        st.members.get_mut("gemini").unwrap().session_id = Some("g-1".into());
+
+        // Initial normal turn briefs Claude as writer.
+        let m0 = st.push_message("you", "", "@claude hello", None, false, false);
+        let _ = st.build_turn_prompt("claude", None, m0);
+        st.mark_briefed("claude", m0);
+
+        // Role changes (writer moves to gemini) and several backlog messages pile up
+        // while Claude is idle.
+        st.set_writer("gemini").unwrap();
+        let b1 = st.push_message("you", "", "@gemini fix bug A", None, false, false);
+        let b2 = st.push_message("gemini", "✎", "Fixed bug A.", None, false, false);
+
+        // User sends `@claude //usage` (unwrapped to `@claude /usage`): must send
+        // ONLY `/usage` with no backlog and no `[Channel update: ...]`.
+        let cmd1 = st.push_message("you", "", "@claude /usage", None, false, false);
+        assert_eq!(st.build_turn_prompt("claude", None, cmd1), "/usage");
+        st.mark_briefed("claude", cmd1);
+        let _cmd1_reply = st.push_message("claude", "", "3% used", None, false, false);
+        assert_eq!(st.members["claude"].deferred_seen_ids, vec![b1, b2]);
+
+        // A second native command in a row (`@claude //compact`) still sends ONLY
+        // `/compact` and keeps the earlier backlog deferred.
+        let cmd2 = st.push_message("you", "", "@claude /compact", None, false, false);
+        assert_eq!(st.build_turn_prompt("claude", None, cmd2), "/compact");
+        st.mark_briefed("claude", cmd2);
+        let _cmd2_reply = st.push_message("claude", "", "Compacted.", None, false, false);
+        assert_eq!(st.members["claude"].deferred_seen_ids, vec![b1, b2]);
+
+        // Next normal turn gets the pending `[Channel update: ...]`, the deferred
+        // backlog in chronological order, and the new message — without re-sending
+        // `/usage` or `/compact`.
+        let normal1 = st.push_message("you", "", "@claude review bug A", None, false, false);
+        let prompt = st.build_turn_prompt("claude", None, normal1);
+        assert!(
+            prompt.contains("[Channel update: you are now @claude (claude, read-only"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("@gemini fix bug A"), "{prompt}");
+        assert!(prompt.contains("Fixed bug A."), "{prompt}");
+        assert!(prompt.contains("@claude review bug A"), "{prompt}");
+        assert!(!prompt.contains("/usage"), "{prompt}");
+        assert!(!prompt.contains("/compact"), "{prompt}");
+        let i1 = prompt.find("fix bug A").unwrap();
+        let i2 = prompt.find("Fixed bug A.").unwrap();
+        let i3 = prompt.find("review bug A").unwrap();
+        assert!(i1 < i2 && i2 < i3, "chronological order:\n{prompt}");
+        st.mark_briefed("claude", normal1);
+        assert!(st.members["claude"].deferred_seen_ids.is_empty());
+
+        // Turn after that delivers only the new message (no duplicate backlog or update).
+        let normal2 = st.push_message("you", "", "@claude ship it", None, false, false);
+        let prompt2 = st.build_turn_prompt("claude", None, normal2);
+        assert!(!prompt2.contains("[Channel update:"), "{prompt2}");
+        assert!(!prompt2.contains("Fixed bug A."), "{prompt2}");
+        assert_eq!(prompt2, "[you]: @claude ship it");
+    }
+
+    #[test]
+    fn native_slash_command_on_brand_new_seat_preserves_initial_briefing() {
+        let mut st = ChannelState::from_config(&ChannelConfig::default());
+        let cmd = st.push_message("you", "", "@claude /usage", None, false, false);
+        assert_eq!(st.build_turn_prompt("claude", None, cmd), "/usage");
+        st.mark_briefed("claude", cmd);
+        assert!(st.members["claude"].last_briefed.is_none());
+
+        // Even after Claude receives a session_id from `/usage`, its first normal
+        // turn still delivers the full initial channel briefing.
+        st.members.get_mut("claude").unwrap().session_id = Some("c-new".into());
+        let first = st.push_message("you", "", "@claude hi", None, false, false);
+        let prompt = st.build_turn_prompt("claude", None, first);
+        assert!(prompt.contains("[tangent channel briefing]"), "{prompt}");
+        assert!(prompt.contains("[you]: @claude hi"), "{prompt}");
+        assert!(!prompt.contains("/usage"), "{prompt}");
     }
 }

@@ -227,46 +227,88 @@ pub(super) fn apply_runner_event(
             member,
             msg_id,
             id,
+            parent_id,
             name,
             summary,
             input,
         } => {
-            if let Some(r) = running.get_mut(&member) {
-                r.tool = Some(name.clone());
-                r.thinking = false;
-                r.after_step = true;
-            }
+            let mut active_label = name.clone();
             if let Some(m) = state.get_msg_mut(msg_id) {
                 fold_interim_text_to_note(m);
-                if let Some(TraceStep::Tool(existing)) = (!id.is_empty())
-                    .then(|| {
-                        m.steps
-                            .iter_mut()
-                            .find(|s| matches!(s, TraceStep::Tool(t) if t.id == id))
-                    })
-                    .flatten()
+                let attached_child = if let Some(pid) = parent_id.as_deref()
+                    && let Some(TraceStep::Tool(parent)) = m
+                        .steps
+                        .iter_mut()
+                        .find(|s| matches!(s, TraceStep::Tool(t) if t.id == pid))
                 {
-                    if !name.is_empty() {
-                        existing.name = name;
+                    active_label = format!("{} → {name}", parent.name);
+                    if let Some(existing) = (!id.is_empty())
+                        .then(|| parent.children.iter_mut().find(|c| c.id == id))
+                        .flatten()
+                    {
+                        if !name.is_empty() {
+                            existing.name = name.clone();
+                        }
+                        if !summary.is_empty() {
+                            existing.summary = summary.clone();
+                        }
+                        if input.is_some() {
+                            existing.input = input.clone();
+                        }
+                    } else {
+                        parent.children.push(ToolCall {
+                            id: id.clone(),
+                            name: name.clone(),
+                            summary: summary.clone(),
+                            input: input.clone(),
+                            output: None,
+                            done: false,
+                            is_error: false,
+                            duration_ms: None,
+                            children: Vec::new(),
+                        });
                     }
-                    if !summary.is_empty() {
-                        existing.summary = summary;
-                    }
-                    if input.is_some() {
-                        existing.input = input;
-                    }
+                    true
                 } else {
-                    m.steps.push(TraceStep::Tool(ToolCall {
-                        id,
-                        name,
-                        summary,
-                        input,
-                        output: None,
-                        done: false,
-                        is_error: false,
-                        duration_ms: None,
-                    }));
+                    false
+                };
+                if !attached_child {
+                    if let Some(TraceStep::Tool(existing)) = (!id.is_empty())
+                        .then(|| {
+                            m.steps
+                                .iter_mut()
+                                .find(|s| matches!(s, TraceStep::Tool(t) if t.id == id))
+                        })
+                        .flatten()
+                    {
+                        if !name.is_empty() {
+                            existing.name = name;
+                        }
+                        if !summary.is_empty() {
+                            existing.summary = summary;
+                        }
+                        if input.is_some() {
+                            existing.input = input;
+                        }
+                    } else {
+                        m.steps.push(TraceStep::Tool(ToolCall {
+                            id,
+                            name,
+                            summary,
+                            input,
+                            output: None,
+                            done: false,
+                            is_error: false,
+                            duration_ms: None,
+                            children: Vec::new(),
+                        }));
+                    }
                 }
+            }
+            if let Some(r) = running.get_mut(&member) {
+                r.tool = Some(active_label);
+                r.thinking = false;
+                r.after_step = true;
             }
             out.stream_dirty = true;
         }
@@ -274,57 +316,126 @@ pub(super) fn apply_runner_event(
             member,
             msg_id,
             id,
+            parent_id,
             name,
             summary,
             output,
             is_error,
             duration_ms,
         } => {
-            if let Some(r) = running.get_mut(&member) {
-                r.tool = None;
-                r.after_step = true;
-            }
+            let mut still_in_parent: Option<String> = None;
             if let Some(m) = state.get_msg_mut(msg_id) {
-                let step_existing = if !id.is_empty() {
-                    m.steps.iter_mut().find_map(|s| match s {
-                        TraceStep::Tool(t) if t.id == id => Some(t),
-                        _ => None,
-                    })
-                } else {
-                    m.steps.iter_mut().rev().find_map(|s| match s {
-                        TraceStep::Tool(t) if !t.done && (name.is_empty() || t.name == name) => {
-                            Some(t)
+                let mut child_done = false;
+                if let Some(pid) = parent_id.as_deref()
+                    && let Some(TraceStep::Tool(parent)) = m
+                        .steps
+                        .iter_mut()
+                        .find(|s| matches!(s, TraceStep::Tool(t) if t.id == pid))
+                {
+                    let existing = if !id.is_empty() {
+                        parent.children.iter_mut().find(|c| c.id == id)
+                    } else {
+                        parent
+                            .children
+                            .iter_mut()
+                            .rev()
+                            .find(|c| !c.done && (name.is_empty() || c.name == name))
+                    };
+                    if let Some(c) = existing {
+                        c.done = true;
+                        c.is_error = is_error;
+                        if !name.is_empty() && c.name.is_empty() {
+                            c.name = name.clone();
                         }
-                        _ => None,
-                    })
-                };
-                if let Some(t) = step_existing {
-                    t.done = true;
-                    t.is_error = is_error;
-                    if !name.is_empty() && t.name.is_empty() {
-                        t.name = name;
+                        if !summary.is_empty() {
+                            c.summary = summary.clone();
+                        }
+                        if output.is_some() {
+                            c.output = output.clone();
+                        }
+                        if duration_ms.is_some() {
+                            c.duration_ms = duration_ms;
+                        }
+                    } else {
+                        parent.children.push(ToolCall {
+                            id: id.clone(),
+                            name: if name.is_empty() {
+                                "tool".into()
+                            } else {
+                                name.clone()
+                            },
+                            summary: summary.clone(),
+                            input: None,
+                            output: output.clone(),
+                            done: true,
+                            is_error,
+                            duration_ms,
+                            children: Vec::new(),
+                        });
                     }
-                    if !summary.is_empty() {
-                        t.summary = summary;
+                    if !parent.done {
+                        still_in_parent = Some(parent.name.clone());
                     }
-                    if output.is_some() {
-                        t.output = output;
-                    }
-                    if duration_ms.is_some() {
-                        t.duration_ms = duration_ms;
-                    }
-                } else {
-                    m.steps.push(TraceStep::Tool(ToolCall {
-                        id,
-                        name: if name.is_empty() { "tool".into() } else { name },
-                        summary,
-                        input: None,
-                        output,
-                        done: true,
-                        is_error,
-                        duration_ms,
-                    }));
+                    child_done = true;
                 }
+                if !child_done {
+                    let step_existing = if !id.is_empty() {
+                        m.steps.iter_mut().find_map(|s| match s {
+                            TraceStep::Tool(t) => {
+                                if t.id == id {
+                                    Some(t)
+                                } else {
+                                    t.children.iter_mut().find(|c| c.id == id)
+                                }
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        m.steps.iter_mut().rev().find_map(|s| match s {
+                            TraceStep::Tool(t)
+                                if !t.done && (name.is_empty() || t.name == name) =>
+                            {
+                                Some(t)
+                            }
+                            _ => None,
+                        })
+                    };
+                    if let Some(t) = step_existing {
+                        t.done = true;
+                        t.is_error = is_error;
+                        if !name.is_empty() && t.name.is_empty() {
+                            t.name = name;
+                        }
+                        if !summary.is_empty() {
+                            t.summary = summary;
+                        }
+                        if output.is_some() {
+                            t.output = output;
+                        }
+                        if duration_ms.is_some() {
+                            t.duration_ms = duration_ms;
+                        }
+                        for c in &mut t.children {
+                            c.done = true;
+                        }
+                    } else {
+                        m.steps.push(TraceStep::Tool(ToolCall {
+                            id,
+                            name: if name.is_empty() { "tool".into() } else { name },
+                            summary,
+                            input: None,
+                            output,
+                            done: true,
+                            is_error,
+                            duration_ms,
+                            children: Vec::new(),
+                        }));
+                    }
+                }
+            }
+            if let Some(r) = running.get_mut(&member) {
+                r.tool = still_in_parent;
+                r.after_step = true;
             }
             out.save_now = true;
         }
@@ -409,6 +520,9 @@ pub(super) fn apply_runner_event(
                 for step in &mut m.steps {
                     if let TraceStep::Tool(t) = step {
                         t.done = true;
+                        for c in &mut t.children {
+                            c.done = true;
+                        }
                     }
                 }
                 m.steps.retain(|s| match s {
@@ -515,6 +629,7 @@ impl ChannelApp {
                 error,
             } = ev
             {
+                self.native_cmd_probing.remove(&member);
                 self.effort.discovered(&member, error);
                 continue;
             }

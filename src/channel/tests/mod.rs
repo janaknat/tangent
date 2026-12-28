@@ -53,6 +53,7 @@ fn tool(name: &str, done: bool, is_error: bool) -> ToolCall {
         done,
         is_error,
         duration_ms: None,
+        children: Vec::new(),
     }
 }
 

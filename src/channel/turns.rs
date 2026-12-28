@@ -143,7 +143,7 @@ pub(super) fn start_turn_in(
         provider.to_string()
     };
     let mut prompt = state.build_turn_prompt(&turn.member, turn.thread_root, turn.up_to_msg_id);
-    if !editor_ctx.is_empty() {
+    if !editor_ctx.is_empty() && !prompt.starts_with('/') {
         prompt = format!("{editor_ctx}{prompt}");
     }
     if prompt.trim().is_empty() {

@@ -93,6 +93,48 @@ impl ChannelApp {
         true
     }
 
+    /// Discovers a member's native CLI slash commands (and Claude models) in
+    /// the background on demand, once per session.
+    pub(super) fn discover_native_commands(&mut self, member: &str) -> bool {
+        let Some(m) = self.state.members.get(member) else {
+            return false;
+        };
+        let have_cmds = options::cached_native_commands(m.kind, &m.command).is_some();
+        let have_models = m.kind != crate::config::MemberKind::Claude
+            || options::cached_models(m.kind, &m.command).is_some();
+        if have_cmds && have_models {
+            return false;
+        }
+        if !self.native_cmd_probed.insert(member.to_string()) {
+            return false;
+        }
+        self.native_cmd_probing.insert(member.to_string());
+        let kind = m.kind;
+        let command = m.command.clone();
+        let tx = self.bg_tx.clone();
+        let channel = self.state.id.clone();
+        let cwd = self.state.effective_cwd();
+        let member = member.to_string();
+        std::thread::spawn(move || {
+            let error = match kind {
+                crate::config::MemberKind::Agy => options::probe_acp_session(&command, &cwd).err(),
+                crate::config::MemberKind::Claude => {
+                    options::probe_claude_commands(&command, &cwd).err()
+                }
+            }
+            .map(|e| format!("{e:#}"));
+            let _ = tx.send((
+                channel,
+                RunnerEvent::OptionsReady {
+                    member,
+                    listing: None,
+                    error,
+                },
+            ));
+        });
+        true
+    }
+
     pub(super) fn run_slash(&mut self, cmdline: &str) {
         let mut parts = cmdline.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
@@ -428,7 +470,7 @@ impl ChannelApp {
                 return;
             }
             other => Err(anyhow::anyhow!(
-                "unknown command `/{other}` — try /add, /remove, /writer, /default, /steer, /stop, /permissions, /model, /opt, /effort, /tools, /open, /thread, /help"
+                "unknown command `/{other}` — try /add, /remove, /writer, /default, /steer, /stop, /permissions, /model, /opt, /effort, /tools, /open, /thread, /help (or `//{other}` to send to the agent)"
             )),
         };
         match result {

@@ -39,6 +39,31 @@ pub struct OptionSpec {
     pub source: Source,
 }
 
+/// A native CLI slash command advertised by an agent (e.g. `/compact`,
+/// `/goal`, `/usage`), surfaced when typing `//` or `@agent //`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCommand {
+    /// Command name without leading `/`.
+    pub name: String,
+    pub description: String,
+    pub arg_hint: String,
+}
+
+/// A model entry advertised by an agent CLI (e.g. Claude Code's `initialize`
+/// `models` list), surfaced by `/model <member> `.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSpec {
+    /// Value passed to `--model` (alias like `"opus"` or version like `"claude-opus-4-6"`).
+    pub value: String,
+    /// Resolved concrete model ID when `value` is an alias (empty if same as `value`).
+    pub resolved: String,
+    /// Human display name (e.g. `"Opus 5.5"`).
+    pub display_name: String,
+    pub description: String,
+    /// True when this entry is the CLI's default model.
+    pub is_default: bool,
+}
+
 /// ACP config id that `agy acp` uses for the CLI's `--effort`.
 const AGY_SESSION_EFFORT: &str = "thought_level";
 
@@ -429,6 +454,241 @@ fn collect_acp_values(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Parses ACP `availableCommands` from a `session/update`
+/// (`sessionUpdate: "available_commands_update"`).
+pub fn parse_acp_available_commands(v: &Value) -> Vec<NativeCommand> {
+    let Some(items) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item["name"]
+                .as_str()
+                .map(|s| s.trim().trim_start_matches('/'))
+                .filter(|s| !s.is_empty() && !s.starts_with("__"))?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return None;
+            }
+            let description = item["description"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let arg_hint = item["input"]["hint"]
+                .as_str()
+                .or_else(|| item["argumentHint"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(NativeCommand {
+                name: name.to_string(),
+                description,
+                arg_hint,
+            })
+        })
+        .collect()
+}
+
+/// Parses Claude Code's `control_response` (`subtype: "initialize"`)
+/// `response.response.commands` array.
+pub fn parse_claude_init_commands(v: &Value) -> Vec<NativeCommand> {
+    let Some(items) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item["name"]
+                .as_str()
+                .map(|s| s.trim().trim_start_matches('/'))
+                .filter(|s| !s.is_empty() && !s.starts_with("__"))?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return None;
+            }
+            let description = item["description"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let arg_hint = item["argumentHint"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(NativeCommand {
+                name: name.to_string(),
+                description,
+                arg_hint,
+            })
+        })
+        .collect()
+}
+
+/// Parses Claude Code's `control_response` (`subtype: "initialize"`)
+/// `response.response.models` array into concrete selectable models.
+pub fn parse_claude_init_models(v: &Value) -> Vec<ModelSpec> {
+    let Some(items) = v.as_array() else {
+        return Vec::new();
+    };
+    let default_resolved = items
+        .iter()
+        .find(|item| item["value"].as_str() == Some("default"))
+        .and_then(|item| item["resolvedModel"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(value) = item["value"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        else {
+            continue;
+        };
+        if !seen.insert(value.to_ascii_lowercase()) {
+            continue;
+        }
+        let resolved_raw = item["resolvedModel"].as_str().unwrap_or("").trim();
+        let resolved = if !resolved_raw.is_empty() && resolved_raw != value {
+            resolved_raw.to_string()
+        } else {
+            String::new()
+        };
+        let display_name = item["displayName"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let description = item["description"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_default = default_resolved.is_some_and(|def| resolved_raw == def || value == def);
+        out.push(ModelSpec {
+            value: value.to_string(),
+            resolved,
+            display_name,
+            description,
+            is_default,
+        });
+    }
+    out
+}
+
+/// Parses Claude Code's `system/init` `slash_commands` array (names only),
+/// excluding internal `__`-prefixed and TUI-only `terminal_slash_commands`.
+pub fn parse_claude_system_slash_commands(v: &Value) -> Vec<NativeCommand> {
+    let Some(items) = v["slash_commands"].as_array() else {
+        return Vec::new();
+    };
+    let terminal_only: HashSet<&str> = v["terminal_slash_commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .collect();
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item
+                .as_str()
+                .map(|s| s.trim().trim_start_matches('/'))
+                .filter(|s| !s.is_empty() && !s.starts_with("__") && !terminal_only.contains(*s))?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return None;
+            }
+            Some(NativeCommand {
+                name: name.to_string(),
+                description: String::new(),
+                arg_hint: String::new(),
+            })
+        })
+        .collect()
+}
+
+type NativeCmdKey = (MemberKind, Vec<String>);
+
+fn native_commands_cache() -> &'static Mutex<HashMap<NativeCmdKey, Vec<NativeCommand>>> {
+    static CACHE: OnceLock<Mutex<HashMap<NativeCmdKey, Vec<NativeCommand>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cached_native_commands(kind: MemberKind, command: &[String]) -> Option<Vec<NativeCommand>> {
+    native_commands_cache()
+        .lock()
+        .ok()?
+        .get(&(kind, command.to_vec()))
+        .cloned()
+}
+
+/// Stores native slash commands advertised by `command`, preserving richer
+/// descriptions/hints if a bare-name list arrives after a detailed probe.
+pub fn store_native_commands(kind: MemberKind, command: &[String], mut cmds: Vec<NativeCommand>) {
+    if cmds.is_empty() {
+        return;
+    }
+    if let Ok(mut cache) = native_commands_cache().lock() {
+        let key = (kind, command.to_vec());
+        if let Some(prev) = cache.get(&key) {
+            let prev_map: HashMap<&str, &NativeCommand> =
+                prev.iter().map(|c| (c.name.as_str(), c)).collect();
+            for cmd in &mut cmds {
+                if let Some(old) = prev_map.get(cmd.name.as_str()) {
+                    if cmd.description.is_empty() && !old.description.is_empty() {
+                        cmd.description = old.description.clone();
+                    }
+                    if cmd.arg_hint.is_empty() && !old.arg_hint.is_empty() {
+                        cmd.arg_hint = old.arg_hint.clone();
+                    }
+                }
+            }
+        }
+        cache.insert(key, cmds);
+    }
+}
+
+#[cfg(test)]
+pub fn seed_native_commands(kind: MemberKind, command: &[String], cmds: Vec<NativeCommand>) {
+    if let Ok(mut cache) = native_commands_cache().lock() {
+        cache.insert((kind, command.to_vec()), cmds);
+    }
+}
+
+fn models_cache() -> &'static Mutex<HashMap<NativeCmdKey, Vec<ModelSpec>>> {
+    static CACHE: OnceLock<Mutex<HashMap<NativeCmdKey, Vec<ModelSpec>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cached_models(kind: MemberKind, command: &[String]) -> Option<Vec<ModelSpec>> {
+    models_cache()
+        .lock()
+        .ok()?
+        .get(&(kind, command.to_vec()))
+        .cloned()
+}
+
+pub fn store_models(kind: MemberKind, command: &[String], models: Vec<ModelSpec>) {
+    if models.is_empty() {
+        return;
+    }
+    if let Ok(mut cache) = models_cache().lock() {
+        cache.insert((kind, command.to_vec()), models);
+    }
+}
+
+#[cfg(test)]
+pub fn seed_models(kind: MemberKind, command: &[String], models: Vec<ModelSpec>) {
+    if let Ok(mut cache) = models_cache().lock() {
+        cache.insert((kind, command.to_vec()), models);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CacheKey {
     /// `argv --help`
@@ -559,6 +819,7 @@ pub fn probe_acp_session(command: &[String], cwd: &str) -> Result<Vec<OptionSpec
                 "params":{"protocolVersion":1,"clientCapabilities":{}}}),
         )?;
         let deadline = Instant::now() + Duration::from_secs(20);
+        let mut native_cmds: Vec<NativeCommand> = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let line = rx
@@ -567,6 +828,13 @@ pub fn probe_acp_session(command: &[String], cwd: &str) -> Result<Vec<OptionSpec
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                let u = &v["params"]["update"];
+                if u["sessionUpdate"].as_str() == Some("available_commands_update") {
+                    native_cmds = parse_acp_available_commands(&u["availableCommands"]);
+                }
+                continue;
+            }
             if let Some(err) = v.get("error") {
                 bail!("{}", err["message"].as_str().unwrap_or("agy acp error"));
             }
@@ -576,7 +844,34 @@ pub fn probe_acp_session(command: &[String], cwd: &str) -> Result<Vec<OptionSpec
                     serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/new",
                         "params":{"cwd":cwd,"mcpServers":[]}}),
                 )?,
-                Some(2) => return Ok(parse_acp_config_options(&v["result"]["configOptions"])),
+                Some(2) => {
+                    let specs = parse_acp_config_options(&v["result"]["configOptions"]);
+                    // `available_commands_update` usually arrives a few ms after
+                    // `session/new` returns; wait briefly to capture it too.
+                    if native_cmds.is_empty() {
+                        let cmd_deadline = Instant::now() + Duration::from_millis(350);
+                        while let Some(rem) = cmd_deadline.checked_duration_since(Instant::now()) {
+                            let Ok(line) = rx.recv_timeout(rem) else {
+                                break;
+                            };
+                            let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                                continue;
+                            };
+                            if ev.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                                let u = &ev["params"]["update"];
+                                if u["sessionUpdate"].as_str() == Some("available_commands_update")
+                                {
+                                    native_cmds =
+                                        parse_acp_available_commands(&u["availableCommands"]);
+                                    if !native_cmds.is_empty() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok((specs, native_cmds));
+                }
                 _ => {}
             }
         }
@@ -584,9 +879,90 @@ pub fn probe_acp_session(command: &[String], cwd: &str) -> Result<Vec<OptionSpec
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    let specs = result?;
+    let (specs, native_cmds) = result?;
     store_session(command, specs.clone());
+    store_native_commands(MemberKind::Agy, command, native_cmds);
     Ok(specs)
+}
+
+/// Starts `claude` in `--no-session-persistence` stream-json mode and sends a
+/// single `initialize` control request (no prompt, zero tokens) to read its
+/// advertised slash commands with descriptions and argument hints.
+pub fn probe_claude_commands(command: &[String], cwd: &str) -> Result<Vec<NativeCommand>> {
+    let (prog, rest) = command.split_first().context("empty agent command")?;
+    let mut cmd = Command::new(prog);
+    cmd.args(rest)
+        .args([
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if !cwd.trim().is_empty() {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting `{prog}` for command discovery"))?;
+    let mut stdin = child.stdin.take().context("claude stdin")?;
+    let stdout = child.stdout.take().context("claude stdout")?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let result = (|| -> Result<(Vec<NativeCommand>, Vec<ModelSpec>)> {
+        let req = serde_json::json!({
+            "type": "control_request",
+            "request_id": "1",
+            "request": { "subtype": "initialize" }
+        });
+        writeln!(stdin, "{req}")?;
+        stdin.flush()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx
+                .recv_timeout(left)
+                .context("timed out waiting for claude initialize")?;
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v["type"].as_str() == Some("control_response")
+                && v["response"]["request_id"].as_str() == Some("1")
+            {
+                if v["response"]["subtype"].as_str() != Some("success") {
+                    bail!(
+                        "{}",
+                        v["response"]["error"]
+                            .as_str()
+                            .unwrap_or("claude initialize failed")
+                    );
+                }
+                let body = &v["response"]["response"];
+                return Ok((
+                    parse_claude_init_commands(&body["commands"]),
+                    parse_claude_init_models(&body["models"]),
+                ));
+            }
+        }
+    })();
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let (cmds, models) = result?;
+    store_native_commands(MemberKind::Claude, command, cmds.clone());
+    store_models(MemberKind::Claude, command, models);
+    Ok(cmds)
 }
 
 /// How stored options apply to one launch.
@@ -1118,5 +1494,54 @@ Available subcommands:
             claude_effort_from_settings(&serde_json::json!({}), ""),
             None
         );
+    }
+
+    #[test]
+    fn native_command_parsers_skip_internal_and_preserve_descriptions() {
+        let acp = parse_acp_available_commands(&serde_json::json!([
+            {"name": "compact", "description": "Compact history"},
+            {"name": "__internal", "description": "Hidden"},
+            {"name": "/swarm", "description": "Spawn swarm", "input": {"hint": "<goal>"}}
+        ]));
+        assert_eq!(acp.len(), 2);
+        assert_eq!(acp[0].name, "compact");
+        assert_eq!(acp[1].name, "swarm");
+        assert_eq!(acp[1].arg_hint, "<goal>");
+
+        let init = parse_claude_init_commands(&serde_json::json!([
+            {"name": "compact", "description": "Free up context", "argumentHint": "[instructions]"},
+            {"name": "__remote-workflow", "description": "Internal"}
+        ]));
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].description, "Free up context");
+        assert_eq!(init[0].arg_hint, "[instructions]");
+
+        let sys = parse_claude_system_slash_commands(&serde_json::json!({
+            "slash_commands": ["compact", "doctor", "__internal", "usage"],
+            "terminal_slash_commands": ["doctor"]
+        }));
+        let names: Vec<&str> = sys.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["compact", "usage"]);
+
+        let cmd = vec!["fake-claude-merge-desc".to_string()];
+        store_native_commands(MemberKind::Claude, &cmd, init);
+        store_native_commands(MemberKind::Claude, &cmd, sys);
+        let merged = cached_native_commands(MemberKind::Claude, &cmd).unwrap();
+        let compact = merged.iter().find(|c| c.name == "compact").unwrap();
+        assert_eq!(compact.description, "Free up context");
+        assert_eq!(compact.arg_hint, "[instructions]");
+
+        let models = parse_claude_init_models(&serde_json::json!([
+            {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "Complex work"},
+            {"value": "claude-opus-4-6", "resolvedModel": "claude-opus-4-6", "displayName": "Opus 4.6", "description": "Earlier version"}
+        ]));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].value, "opus");
+        assert_eq!(models[0].resolved, "claude-opus-5-5");
+        assert!(models[0].is_default);
+        assert_eq!(models[1].value, "claude-opus-4-6");
+        assert_eq!(models[1].resolved, "");
+        assert!(!models[1].is_default);
     }
 }

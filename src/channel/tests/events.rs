@@ -39,6 +39,7 @@ fn drain_runner_records_chronological_steps_and_separates_chunks() {
         member: "claude".into(),
         msg_id,
         id: "tu-1".into(),
+        parent_id: None,
         name: "Read".into(),
         summary: "Cargo.toml".into(),
         input: Some("file_path: Cargo.toml".into()),
@@ -47,6 +48,7 @@ fn drain_runner_records_chronological_steps_and_separates_chunks() {
         member: "claude".into(),
         msg_id,
         id: "tu-1".into(),
+        parent_id: None,
         name: "Read".into(),
         summary: "Cargo.toml".into(),
         output: Some("[package]".into()),
@@ -206,6 +208,7 @@ fn interim_prose_folds_into_note_and_promotes_if_no_trailing_text() {
         member: "claude".into(),
         msg_id,
         id: "t1".into(),
+        parent_id: None,
         name: "Read".into(),
         summary: "lib.rs".into(),
         input: None,
@@ -232,4 +235,81 @@ fn interim_prose_folds_into_note_and_promotes_if_no_trailing_text() {
             .iter()
             .any(|s| matches!(s, TraceStep::Tool(t) if t.name == "Read"))
     );
+}
+
+#[test]
+fn subagent_child_tools_nest_under_parent_and_render_live_and_expanded() {
+    let mut app = app();
+    let msg_id = app.state.push_message("claude", "✎", "", None, false, true);
+    app.running.insert("claude".into(), idle_turn(msg_id));
+
+    let _ = app.tx.send(RunnerEvent::ToolStart {
+        member: "claude".into(),
+        msg_id,
+        id: "ag-1".into(),
+        parent_id: None,
+        name: "Agent".into(),
+        summary: "Explore: Audit auth".into(),
+        input: None,
+    });
+    let _ = app.tx.send(RunnerEvent::ToolStart {
+        member: "claude".into(),
+        msg_id,
+        id: "c-1".into(),
+        parent_id: Some("ag-1".into()),
+        name: "Read".into(),
+        summary: "src/auth.rs".into(),
+        input: None,
+    });
+    let _ = app.tx.send(RunnerEvent::ToolDone {
+        member: "claude".into(),
+        msg_id,
+        id: "c-1".into(),
+        parent_id: Some("ag-1".into()),
+        name: "Read".into(),
+        summary: "src/auth.rs".into(),
+        output: Some("ok".into()),
+        is_error: false,
+        duration_ms: None,
+    });
+    let _ = app.tx.send(RunnerEvent::ToolStart {
+        member: "claude".into(),
+        msg_id,
+        id: "c-2".into(),
+        parent_id: Some("ag-1".into()),
+        name: "Grep".into(),
+        summary: "verify_token".into(),
+        input: None,
+    });
+    app.drain_runner();
+
+    let msg = app.state.get_msg(msg_id).unwrap();
+    assert_eq!(msg.steps.len(), 1, "child steps must nest under Agent");
+    let TraceStep::Tool(parent) = &msg.steps[0] else {
+        panic!("expected Agent tool step");
+    };
+    assert_eq!(parent.children.len(), 2);
+    assert!(parent.children[0].done);
+    assert!(!parent.children[1].done);
+
+    // Live compact view shows step count + currently active nested child step.
+    let live: String = render_trace_lines(&msg.steps, false, true, "⠋", 90, "", Color::Cyan)
+        .iter()
+        .map(row_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        live.contains("Running agent Explore: Audit auth · 2 steps"),
+        "{live}"
+    );
+    assert!(live.contains("└─ ▸ Searching verify_token"), "{live}");
+
+    // Expanded view shows the full nested child tree.
+    let full: String = render_trace_lines(&msg.steps, true, true, "⠋", 90, "", Color::Cyan)
+        .iter()
+        .map(row_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(full.contains("├─ ✓ Read src/auth.rs"), "{full}");
+    assert!(full.contains("└─ ▸ Searching verify_token"), "{full}");
 }

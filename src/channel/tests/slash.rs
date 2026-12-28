@@ -356,3 +356,160 @@ fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
     app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
     assert_eq!(app.slash_popup().unwrap().items[0].label, "claude");
 }
+
+#[test]
+fn double_slash_forwards_native_cli_command_verbatim() {
+    let mut app = app();
+    // Keep both agents busy so sending queues cleanly without spawning real CLIs.
+    app.running.insert("claude".into(), idle_turn(0));
+    app.running.insert("gemini".into(), idle_turn(0));
+
+    // Typing `//` closes the Tangent slash popup so Enter sends the command.
+    app.main_input.text = "//compact".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    assert!(app.slash_popup().is_none());
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.queued_inputs.len(), 1);
+    assert_eq!(app.state.queued_inputs[0].text, "/compact");
+
+    // `@gemini //goal fix auth` unwraps the double slash and targets gemini only.
+    app.main_input.text = "@gemini //goal fix auth".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.queued_inputs.len(), 2);
+    assert_eq!(app.state.queued_inputs[1].text, "@gemini /goal fix auth");
+    assert_eq!(app.state.queued_inputs[1].targets, vec!["gemini"]);
+
+    // On a resumed session, build_turn_prompt sends `/compact` and `/goal fix auth`
+    // verbatim at column 0 without a `[you]: ` prefix.
+    app.state.members.get_mut("claude").unwrap().session_id = Some("c-1".into());
+    app.state.mark_briefed("claude", 0);
+    let m1 = app
+        .state
+        .push_message("you", "", "/compact", None, false, false);
+    assert_eq!(app.state.build_turn_prompt("claude", None, m1), "/compact");
+
+    app.state.members.get_mut("gemini").unwrap().session_id = Some("g-1".into());
+    app.state.mark_briefed("gemini", m1);
+    let m2 = app
+        .state
+        .push_message("you", "", "@gemini /goal fix auth", None, false, false);
+    assert_eq!(
+        app.state.build_turn_prompt("gemini", None, m2),
+        "/goal fix auth"
+    );
+}
+
+#[test]
+fn double_slash_autocomplete_shows_target_agent_native_commands() {
+    let mut app = app();
+    let claude_cmd = vec!["fake-claude-native-cmd".to_string()];
+    let agy_cmd = vec!["fake-agy-native-cmd".to_string()];
+    app.state.members.get_mut("claude").unwrap().command = claude_cmd.clone();
+    app.state.members.get_mut("gemini").unwrap().command = agy_cmd.clone();
+    app.running.insert("claude".into(), idle_turn(0));
+    app.running.insert("gemini".into(), idle_turn(0));
+
+    options::seed_native_commands(
+        MemberKind::Claude,
+        &claude_cmd,
+        vec![
+            options::NativeCommand {
+                name: "compact".into(),
+                description: "Free up context by summarizing".into(),
+                arg_hint: "[instructions]".into(),
+            },
+            options::NativeCommand {
+                name: "cost".into(),
+                description: "Show session cost".into(),
+                arg_hint: String::new(),
+            },
+        ],
+    );
+    options::seed_native_commands(
+        MemberKind::Agy,
+        &agy_cmd,
+        vec![
+            options::NativeCommand {
+                name: "compact".into(),
+                description: "Compact the conversation now".into(),
+                arg_hint: String::new(),
+            },
+            options::NativeCommand {
+                name: "swarm".into(),
+                description: "Launch a swarm of workers".into(),
+                arg_hint: String::new(),
+            },
+        ],
+    );
+
+    // Default target is claude, so `//` lists claude's commands.
+    app.main_input.text = "//".into();
+    app.main_input.cursor = 2;
+    let sp = app.slash_popup().expect("native slash popup for //");
+    assert!(sp.title.contains("@claude"), "{}", sp.title);
+    let labels: Vec<&str> = sp.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["//compact", "//cost"]);
+
+    // `@gemini //` switches the list to gemini's native commands.
+    app.main_input.text = "@gemini //".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    let sp = app
+        .slash_popup()
+        .expect("native slash popup for @gemini //");
+    assert!(sp.title.contains("@gemini"), "{}", sp.title);
+    let labels: Vec<&str> = sp.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["//compact", "//swarm"]);
+
+    // Filtering `@gemini //sw` narrows to `//swarm`; Tab inserts `@gemini //swarm `.
+    app.main_input.text = "@gemini //sw".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "@gemini //swarm ");
+    assert!(app.slash_popup().is_none(), "space closes command popup");
+
+    // Typing an exact native command (`//compact`) + Enter sends immediately.
+    app.main_input.text = "//compact".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.queued_inputs.len(), 1);
+    assert_eq!(app.state.queued_inputs[0].text, "/compact");
+
+    // `/model claude ` surfaces live discovered Claude models (aliases + versions).
+    options::seed_models(
+        MemberKind::Claude,
+        &claude_cmd,
+        options::parse_claude_init_models(&serde_json::json!([
+            {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "For complex work and everyday tasks"},
+            {"value": "claude-opus-4-6", "resolvedModel": "claude-opus-4-6", "displayName": "Opus 4.6", "description": "Earlier version"}
+        ])),
+    );
+    app.main_input.text = "/model claude ".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    app.slash_sel = 0;
+    app.slash_dismissed = None;
+    let sp = app.slash_popup().expect("claude model popup");
+    let labels: Vec<&str> = sp.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["default", "opus", "claude-opus-4-6"]);
+    assert!(
+        sp.items[0].desc.contains("claude-opus-5-5"),
+        "{}",
+        sp.items[0].desc
+    );
+    // Wide terminal expands the popup past 72 cols so the full description fits.
+    let buf = frame(&mut app, 130, 24);
+    let rendered = render_rows(&buf, 130, 24)
+        .into_iter()
+        .map(|r| r.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("claude-opus-5-5 · For complex work and everyday tasks (CLI default)"),
+        "{rendered}"
+    );
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.members["claude"].model, "claude-opus-4-6");
+}

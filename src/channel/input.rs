@@ -290,14 +290,44 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
         desc: "save all channels and quit tangent (Ctrl-Q)",
         takes_args: false,
     },
+    SlashOption {
+        name: "/",
+        desc: "send native CLI slash command to agent (//cmd or @agent //cmd)",
+        takes_args: false,
+    },
 ];
+
+/// Converts a `//cmd ...` or `@agent //cmd ...` passthrough input into the
+/// single-slash message (`/cmd ...` or `@agent /cmd ...`) sent to the agent.
+pub(super) fn unwrap_native_slash(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let mut rest = trimmed;
+    let mut prefix_len = 0usize;
+    while rest.starts_with('@') {
+        let after_at = &rest[1..];
+        let end = after_at
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(after_at.len());
+        if end == 0 {
+            break;
+        }
+        let next = after_at[end..].trim_start();
+        prefix_len = trimmed.len() - next.len();
+        rest = next;
+    }
+    let cmd = rest.strip_prefix("//")?;
+    if cmd.is_empty() || cmd.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(format!("{}/{cmd}", &trimmed[..prefix_len]))
+}
 
 /// Returns the partial command name when typing `/cmd` at the start of an input
 /// box (before any space), so typing `/` pops the command autocomplete list.
 pub(super) fn slash_query(input: &TextInput) -> Option<String> {
     let trimmed = input.text.trim_start();
     let rest = trimmed.strip_prefix('/')?;
-    if rest.contains(char::is_whitespace) {
+    if rest.starts_with('/') || rest.contains(char::is_whitespace) {
         return None;
     }
     let leading = input.text.len() - trimmed.len();
@@ -386,15 +416,173 @@ fn filter_items(items: Vec<SlashItem>, partial: &str) -> Vec<SlashItem> {
     let mut contains = Vec::new();
     for item in items {
         let lbl = item.label.to_ascii_lowercase();
+        let bare = lbl.trim_start_matches('/');
         let desc = item.desc.to_ascii_lowercase();
-        if lbl.starts_with(&q) {
+        if bare.starts_with(&q) || lbl.starts_with(&q) {
             starts.push(item);
-        } else if lbl.contains(&q) || desc.contains(&q) {
+        } else if bare.contains(&q) || desc.contains(&q) {
             contains.push(item);
         }
     }
     starts.extend(contains);
     starts
+}
+
+/// An in-progress `//cmd` or `@agent //cmd` native slash command query at the
+/// end of the input box (before any arguments after `//cmd`).
+struct NativeSlashQuery {
+    prefix: String,
+    query: String,
+}
+
+fn native_slash_query(input: &TextInput) -> Option<NativeSlashQuery> {
+    let cur_b = input.byte_index(input.cursor);
+    if !input.text[cur_b..].trim().is_empty() {
+        return None;
+    }
+    let before = input.text[..cur_b].trim_start();
+    let mut rest = before;
+    let mut prefix_len = 0usize;
+    while rest.starts_with('@') {
+        let after_at = &rest[1..];
+        let end = after_at
+            .find(|c: char| !is_handle_char(c))
+            .unwrap_or(after_at.len());
+        if end == 0 {
+            break;
+        }
+        let after_handle = &after_at[end..];
+        if !after_handle.starts_with(char::is_whitespace) {
+            break;
+        }
+        let next = after_handle.trim_start();
+        prefix_len = before.len() - next.len();
+        rest = next;
+    }
+    let after_slashes = rest.strip_prefix("//")?;
+    if after_slashes.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(NativeSlashQuery {
+        prefix: before[..prefix_len].to_string(),
+        query: after_slashes.to_ascii_lowercase(),
+    })
+}
+
+fn format_native_cmd_desc(cmd: &options::NativeCommand) -> String {
+    match (cmd.arg_hint.is_empty(), cmd.description.is_empty()) {
+        (false, false) => format!("{} — {}", cmd.arg_hint, cmd.description),
+        (false, true) => cmd.arg_hint.clone(),
+        (true, false) => cmd.description.clone(),
+        (true, true) => String::new(),
+    }
+}
+
+fn native_slash_popup(
+    state: &ChannelState,
+    probing: &HashSet<String>,
+    focus: Focus,
+    q: NativeSlashQuery,
+) -> Option<SlashPopup> {
+    let targets = state.resolve_user_targets(&q.prefix);
+    if targets.is_empty() {
+        return None;
+    }
+    let single = targets.len() == 1;
+    let target_label = targets
+        .iter()
+        .map(|t| format!("@{t}"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let mut entries: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut idx_by_name: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut any_probing = false;
+    for name in &targets {
+        let Some(m) = state.members.get(name) else {
+            continue;
+        };
+        if let Some(cmds) = options::cached_native_commands(m.kind, &m.command) {
+            for cmd in cmds {
+                let key = cmd.name.to_ascii_lowercase();
+                let desc = format_native_cmd_desc(&cmd);
+                if let Some(&pos) = idx_by_name.get(&key) {
+                    if entries[pos].1.is_empty() && !desc.is_empty() {
+                        entries[pos].1 = desc;
+                    }
+                    if !entries[pos].2.contains(name) {
+                        entries[pos].2.push(name.clone());
+                    }
+                } else {
+                    idx_by_name.insert(key, entries.len());
+                    entries.push((cmd.name, desc, vec![name.clone()]));
+                }
+            }
+        } else if probing.contains(name) {
+            any_probing = true;
+        }
+    }
+    if entries.is_empty() {
+        if any_probing {
+            return Some(SlashPopup {
+                focus,
+                title: format!(" // {target_label} commands "),
+                query: q.query,
+                items: vec![SlashItem {
+                    label: "loading…".into(),
+                    insert: String::new(),
+                    desc: format!("discovering {target_label} native commands…"),
+                    color: Color::DarkGray,
+                    execute: false,
+                    add_space: false,
+                    enter_runs_exact: false,
+                    probe_member: None,
+                }],
+            });
+        }
+        return None;
+    }
+    let raw: Vec<SlashItem> = entries
+        .into_iter()
+        .map(|(name, desc, owners)| {
+            let color = if owners.len() == 1 {
+                member_color(state, &owners[0])
+            } else {
+                Color::Yellow
+            };
+            let desc = if single || owners.len() == targets.len() {
+                desc
+            } else {
+                let tag = owners
+                    .iter()
+                    .map(|o| format!("@{o}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if desc.is_empty() {
+                    format!("[{tag}]")
+                } else {
+                    format!("[{tag}] {desc}")
+                }
+            };
+            SlashItem {
+                label: format!("//{name}"),
+                insert: format!("{}//{name}", q.prefix),
+                desc,
+                color,
+                execute: false,
+                add_space: true,
+                enter_runs_exact: true,
+                probe_member: None,
+            }
+        })
+        .collect();
+    let items = filter_items(raw, &q.query);
+    (!items.is_empty()).then_some(SlashPopup {
+        focus,
+        title: format!(" // {target_label} commands (↑↓ · Tab/Enter · Esc) "),
+        query: q.query,
+        items,
+    })
 }
 
 fn member_items(
@@ -660,6 +848,57 @@ fn slash_arg_popup(
                             probe_member: None,
                         });
                     }
+                }
+            } else if let Some(models) = options::cached_models(MemberKind::Claude, &m.command)
+                && !models.is_empty()
+            {
+                if let Some(def) = models.iter().find(|ms| ms.is_default) {
+                    let def_id = if def.resolved.is_empty() {
+                        def.value.as_str()
+                    } else {
+                        def.resolved.as_str()
+                    };
+                    items[0].desc = if m.model.is_empty() {
+                        format!("CLI default: {def_id} (current)")
+                    } else {
+                        format!("reset to CLI default ({def_id})")
+                    };
+                }
+                for ms in models {
+                    seen.push(ms.value.clone());
+                    let mut parts: Vec<String> = Vec::new();
+                    if !ms.resolved.is_empty() {
+                        parts.push(ms.resolved.clone());
+                    } else if !ms.display_name.is_empty() {
+                        parts.push(ms.display_name.clone());
+                    }
+                    if !ms.description.is_empty() {
+                        parts.push(ms.description.clone());
+                    }
+                    let mut desc = parts.join(" · ");
+                    if m.model == ms.value {
+                        if desc.is_empty() {
+                            desc.push_str("current");
+                        } else {
+                            desc.push_str(" (current)");
+                        }
+                    } else if ms.is_default {
+                        if desc.is_empty() {
+                            desc.push_str("CLI default");
+                        } else {
+                            desc.push_str(" (CLI default)");
+                        }
+                    }
+                    items.push(SlashItem {
+                        label: ms.value.clone(),
+                        insert: format!("{prefix} {who} {}", ms.value),
+                        desc,
+                        color: member_color(state, who),
+                        execute: true,
+                        add_space: false,
+                        enter_runs_exact: true,
+                        probe_member: None,
+                    });
                 }
             } else {
                 for (alias, about) in [
@@ -1001,15 +1240,22 @@ impl ChannelApp {
         if let Some(query) = slash_query(input) {
             let items: Vec<SlashItem> = slash_options(&query)
                 .into_iter()
-                .map(|o| SlashItem {
-                    label: format!("/{}", o.name),
-                    insert: format!("/{}", o.name),
-                    desc: o.desc.to_string(),
-                    color: Color::Cyan,
-                    execute: !o.takes_args,
-                    add_space: o.takes_args,
-                    enter_runs_exact: true,
-                    probe_member: None,
+                .map(|o| {
+                    let is_passthrough = o.name == "/";
+                    SlashItem {
+                        label: format!("/{}", o.name),
+                        insert: format!("/{}", o.name),
+                        desc: o.desc.to_string(),
+                        color: if is_passthrough {
+                            Color::Yellow
+                        } else {
+                            Color::Cyan
+                        },
+                        execute: !o.takes_args && !is_passthrough,
+                        add_space: o.takes_args,
+                        enter_runs_exact: !is_passthrough,
+                        probe_member: None,
+                    }
                 })
                 .collect();
             return (!items.is_empty()).then_some(SlashPopup {
@@ -1019,11 +1265,42 @@ impl ChannelApp {
                 items,
             });
         }
+        if let Some(nq) = native_slash_query(input) {
+            return native_slash_popup(&self.state, &self.native_cmd_probing, self.focus, nq);
+        }
         let arg_q = slash_arg_query(input)?;
         slash_arg_popup(&self.state, &self.running, self.focus, arg_q)
     }
 
+    pub(super) fn maybe_discover_native_commands(&mut self) {
+        let input = match self.focus {
+            Focus::Main => &self.main_input,
+            Focus::Thread => &self.thread_input,
+            Focus::Vim | Focus::Tangerine | Focus::Dispatch => return,
+        };
+        if let Some(nq) = native_slash_query(input) {
+            let targets = self.state.resolve_user_targets(&nq.prefix);
+            for member in targets {
+                self.discover_native_commands(&member);
+            }
+            return;
+        }
+        if let Some(arg_q) = slash_arg_query(input)
+            && arg_q.cmd == "model"
+            && let [who] = arg_q.done.as_slice()
+        {
+            let who = who.trim_start_matches('@').to_string();
+            if self.state.members.contains_key(&who) {
+                self.discover_options(&who, None);
+                self.discover_native_commands(&who);
+            }
+        }
+    }
+
     pub(super) fn accept_slash(&mut self, item: &SlashItem, allow_execute: bool) {
+        if item.insert.is_empty() {
+            return;
+        }
         if allow_execute && item.execute {
             let cmdline = item.insert.trim().trim_start_matches('/').to_string();
             self.active_input().clear();
@@ -1037,13 +1314,20 @@ impl ChannelApp {
         } else {
             item.insert.clone()
         };
+        let opens_native = next_text == "//";
         let input = self.active_input();
         input.text = next_text.clone();
         input.cursor = input.text.chars().count();
         self.slash_sel = 0;
-        self.slash_dismissed = (!item.add_space).then_some(next_text);
+        self.slash_dismissed = (!item.add_space && !opens_native).then_some(next_text);
         if let Some(ref member) = item.probe_member {
             self.discover_options(member, None);
+            if item.insert.starts_with("/model ") {
+                self.discover_native_commands(member);
+            }
+        }
+        if opens_native {
+            self.maybe_discover_native_commands();
         }
     }
 
@@ -1131,8 +1415,14 @@ impl ChannelApp {
             return;
         }
         match self.focus {
-            Focus::Main => self.main_input.insert_str(s),
-            Focus::Thread => self.thread_input.insert_str(s),
+            Focus::Main => {
+                self.main_input.insert_str(s);
+                self.maybe_discover_native_commands();
+            }
+            Focus::Thread => {
+                self.thread_input.insert_str(s);
+                self.maybe_discover_native_commands();
+            }
             Focus::Vim => {
                 if let Some(v) = &mut self.vim {
                     v.write_bytes(s.as_bytes());
@@ -1564,15 +1854,20 @@ impl ChannelApp {
                 }
                 KeyCode::Enter => {
                     let item = sp.items[sel].clone();
-                    if item.execute {
+                    if item.insert.is_empty() {
+                        if sp.query.is_empty() {
+                            return;
+                        }
+                    } else if item.execute {
                         return self.accept_slash(&item, true);
-                    }
-                    let exact = item
-                        .label
-                        .trim_start_matches('/')
-                        .eq_ignore_ascii_case(&sp.query);
-                    if !(exact && item.enter_runs_exact) {
-                        return self.accept_slash(&item, false);
+                    } else {
+                        let exact = item
+                            .label
+                            .trim_start_matches('/')
+                            .eq_ignore_ascii_case(&sp.query);
+                        if !(exact && item.enter_runs_exact) {
+                            return self.accept_slash(&item, false);
+                        }
                     }
                 }
                 KeyCode::Esc => {
@@ -1721,6 +2016,7 @@ impl ChannelApp {
             }
             _ => {}
         }
+        self.maybe_discover_native_commands();
     }
 
     pub(super) fn cycle_permissions(&mut self) {
@@ -1849,6 +2145,11 @@ impl ChannelApp {
                 if text.is_empty() {
                     return;
                 }
+                if !to_thread && let Some(native) = unwrap_native_slash(text) {
+                    self.main_scroll_up = 0;
+                    self.send_user_message(&native, None, false);
+                    return;
+                }
                 if !to_thread && let Some(rest) = text.strip_prefix('/') {
                     self.run_slash(rest);
                     return;
@@ -1893,6 +2194,13 @@ impl ChannelApp {
                 if text.is_empty() {
                     return;
                 }
+                if let Some(native) = unwrap_native_slash(text) {
+                    let also = force_also_main || self.thread_also_main;
+                    self.thread_also_main = false;
+                    self.thread_scroll_up = 0;
+                    self.send_user_message(&native, Some(root_id), also);
+                    return;
+                }
                 if let Some(rest) = text.strip_prefix('/') {
                     self.run_slash(rest);
                     return;
@@ -1923,6 +2231,11 @@ impl ChannelApp {
                 if text.is_empty() {
                     return;
                 }
+                if let Some(native) = unwrap_native_slash(text) {
+                    self.main_scroll_up = 0;
+                    self.steer_user_message(&native, None, false);
+                    return;
+                }
                 if let Some(rest) = text.strip_prefix('/') {
                     self.run_slash(rest);
                     return;
@@ -1938,6 +2251,13 @@ impl ChannelApp {
                 let raw = self.thread_input.take();
                 let text = raw.trim();
                 if text.is_empty() {
+                    return;
+                }
+                if let Some(native) = unwrap_native_slash(text) {
+                    let also = self.thread_also_main;
+                    self.thread_also_main = false;
+                    self.thread_scroll_up = 0;
+                    self.steer_user_message(&native, Some(root_id), also);
                     return;
                 }
                 if let Some(rest) = text.strip_prefix('/') {
@@ -1994,12 +2314,15 @@ impl ChannelApp {
         let mut steered_live = Vec::new();
         let mut steered_restart = Vec::new();
         for target in targets {
+            let wire_text = state::extract_native_slash(text)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("[you]: {text}"));
             let live_sent = self
                 .running
                 .get(&target)
                 .filter(|r| r.thread_root == thread_root)
                 .and_then(|r| r.steer.as_ref())
-                .is_some_and(|tx| tx.send(format!("[you]: {text}")).is_ok());
+                .is_some_and(|tx| tx.send(wire_text).is_ok());
             if live_sent {
                 if thread_root.is_none()
                     && let Some(m) = self.state.members.get_mut(&target)

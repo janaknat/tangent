@@ -127,6 +127,7 @@ pub enum RunnerEvent {
         member: String,
         msg_id: u64,
         id: String,
+        parent_id: Option<String>,
         name: String,
         summary: String,
         input: Option<String>,
@@ -135,6 +136,7 @@ pub enum RunnerEvent {
         member: String,
         msg_id: u64,
         id: String,
+        parent_id: Option<String>,
         name: String,
         summary: String,
         output: Option<String>,
@@ -183,12 +185,14 @@ pub enum ParsedLine {
     },
     ToolStart {
         id: String,
+        parent_id: Option<String>,
         name: String,
         summary: String,
         input: Option<String>,
     },
     ToolDone {
         id: String,
+        parent_id: Option<String>,
         name: String,
         summary: String,
         output: Option<String>,
@@ -298,6 +302,146 @@ pub fn build_ask_user_question_response(
             "response": body,
         }
     })
+}
+
+/// True when an ACP `session/request_permission` call represents an interactive
+/// user question (`ask_question` / `AskUserQuestion` or a `questions` payload).
+fn is_acp_question_request(tool_name: &str, tc_args: &serde_json::Value) -> bool {
+    matches!(tool_name, "ask_question" | "AskUserQuestion")
+        || tc_args
+            .get("questions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+}
+
+/// Extracts interactive questions from an ACP `session/request_permission` or
+/// standalone question request, falling back to synthesizing a single question
+/// from `toolCall.title` and non-reject `options` if `questions` is absent.
+fn parse_acp_questions(
+    tc: &serde_json::Value,
+    tc_args: &serde_json::Value,
+    options: &[serde_json::Value],
+) -> Vec<QuestionItem> {
+    let parsed = parse_ask_user_questions(tc_args);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+    let prompt = tc["title"]
+        .as_str()
+        .or_else(|| tc_args["question"].as_str())
+        .unwrap_or("")
+        .trim();
+    if prompt.is_empty() {
+        return Vec::new();
+    }
+    let opts: Vec<QuestionOption> = options
+        .iter()
+        .filter(|o| {
+            !o["kind"]
+                .as_str()
+                .is_some_and(|k| k.contains("reject") || k == "allow_once" || k == "allow_always")
+        })
+        .filter_map(|o| {
+            let label = o["name"]
+                .as_str()
+                .or_else(|| o["label"].as_str())
+                .or_else(|| o["optionId"].as_str())?
+                .trim();
+            if label.is_empty() {
+                None
+            } else {
+                Some(QuestionOption {
+                    label: label.to_string(),
+                    description: o["description"].as_str().unwrap_or("").trim().to_string(),
+                })
+            }
+        })
+        .collect();
+    vec![QuestionItem {
+        header: String::new(),
+        question: prompt.to_string(),
+        options: opts,
+        multi_select: false,
+    }]
+}
+
+/// Builds the ACP JSON-RPC response for a `session/request_permission`-wrapped
+/// interactive question (`ask_question` / `AskUserQuestion`).
+pub fn build_acp_question_response(
+    rpc_id: &serde_json::Value,
+    options: &[serde_json::Value],
+    reply: QuestionReply,
+) -> serde_json::Value {
+    let find_id = |pred: &dyn Fn(&serde_json::Value) -> bool| -> Option<String> {
+        options
+            .iter()
+            .find(|o| pred(o))
+            .and_then(|o| o["optionId"].as_str())
+            .map(str::to_string)
+    };
+    match reply {
+        QuestionReply::Dismiss => {
+            let deny_id = find_id(&|o| {
+                o["kind"].as_str().is_some_and(|k| k.contains("reject"))
+                    || o["optionId"].as_str() == Some("deny")
+            });
+            let outcome = match deny_id {
+                Some(id) => serde_json::json!({ "outcome": "selected", "optionId": id }),
+                None => serde_json::json!({ "outcome": "cancelled" }),
+            };
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": { "outcome": outcome }
+            })
+        }
+        QuestionReply::Answers(answers) => {
+            let first_ans = answers
+                .values()
+                .next()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let chosen = find_id(&|o| {
+                !first_ans.is_empty()
+                    && (o["name"]
+                        .as_str()
+                        .is_some_and(|n| n.trim().to_ascii_lowercase() == first_ans)
+                        || o["optionId"]
+                            .as_str()
+                            .is_some_and(|id| id.trim().to_ascii_lowercase() == first_ans))
+            })
+            .or_else(|| {
+                find_id(&|o| {
+                    o["kind"].as_str() == Some("allow_once")
+                        || o["optionId"].as_str() == Some("allow")
+                })
+            })
+            .or_else(|| {
+                find_id(&|o| {
+                    o["name"]
+                        .as_str()
+                        .or_else(|| o["optionId"].as_str())
+                        .is_some_and(|s| {
+                            let l = s.to_ascii_lowercase();
+                            l.contains("other") || l.contains("custom")
+                        })
+                })
+            })
+            .or_else(|| find_id(&|o| !o["kind"].as_str().is_some_and(|k| k.contains("reject"))))
+            .unwrap_or_else(|| "allow".into());
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": chosen,
+                    },
+                    "answers": answers,
+                }
+            })
+        }
+    }
 }
 
 /// Returns a denial message when a tool permission request must be rejected
@@ -778,6 +922,50 @@ pub fn build_command(spec: &TurnSpec) -> Vec<String> {
     argv
 }
 
+/// If a prompt is a native CLI slash command (e.g. `/compact` or `/goal …`),
+/// returns its command token (`/compact`).
+fn native_slash_command_name(prompt: &str) -> Option<&str> {
+    let trimmed = prompt.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let tok = trimmed.split_whitespace().next()?;
+    (tok.len() > 1).then_some(tok)
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Fallback message when a native CLI slash command succeeds with zero text
+/// output (e.g. `agy acp` `/compact`).
+fn format_silent_slash_result(cmd: &str, ctx: Option<(u64, u64)>) -> String {
+    match ctx {
+        Some((used, size)) if size > 0 => format!(
+            "[ran {cmd} · {} / {} ctx]",
+            format_compact_tokens(used),
+            format_compact_tokens(size)
+        ),
+        _ => format!("[ran {cmd}]"),
+    }
+}
+
+fn cache_claude_init_commands(command: &[String], line: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return;
+    };
+    if v["type"].as_str() == Some("system") && v["subtype"].as_str() == Some("init") {
+        let cmds = options::parse_claude_system_slash_commands(&v);
+        options::store_native_commands(MemberKind::Claude, command, cmds);
+    }
+}
+
 /// Parses one NDJSON line emitted by either Claude Code or Antigravity CLI.
 pub fn parse_stream_line(kind: MemberKind, line: &str) -> ParsedLine {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
@@ -942,6 +1130,37 @@ fn summarize_params(params: &serde_json::Value) -> String {
             Some(title) => format!("{done}/{total} · {}", crate::util::quote(title, 44)),
             None => format!("{done}/{total} done"),
         };
+    }
+    // Format subagent invocations cleanly (`Explore: Audit auth`, `Researcher (research)`).
+    if let Some(desc) = obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(kind) = obj
+            .get("subagent_type")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return crate::util::quote(&format!("{kind}: {desc}"), 52);
+    }
+    if let Some(role) = obj
+        .get("Role")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let label = match obj
+            .get("TypeName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(role))
+        {
+            Some(ty) => format!("{role} ({ty})"),
+            None => role.to_string(),
+        };
+        return crate::util::quote(&label, 52);
     }
     for key in [
         "file_path",
@@ -1148,8 +1367,15 @@ fn summarize_claude_tool_result(
 }
 
 fn parse_claude(v: &serde_json::Value) -> ParsedLine {
+    let parent_id = v["parent_tool_use_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     match v["type"].as_str().unwrap_or("") {
         "system" => {
+            if parent_id.is_some() {
+                return ParsedLine::Ignore;
+            }
             if v["subtype"] == "thinking_tokens" {
                 return ParsedLine::Thinking {
                     text: None,
@@ -1164,13 +1390,14 @@ fn parse_claude(v: &serde_json::Value) -> ParsedLine {
         }
         "stream_event" => {
             let delta = &v["event"]["delta"];
-            if delta["type"] == "text_delta"
+            if parent_id.is_none()
+                && delta["type"] == "text_delta"
                 && let Some(t) = delta["text"].as_str()
                 && !t.is_empty()
             {
                 return ParsedLine::Delta(t.to_string());
             }
-            if delta["type"] == "thinking_delta" {
+            if parent_id.is_none() && delta["type"] == "thinking_delta" {
                 let text = delta["thinking"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -1187,6 +1414,9 @@ fn parse_claude(v: &serde_json::Value) -> ParsedLine {
                     .unwrap_or(name)
                     .to_string();
                 if is_plan_tool_name(name) {
+                    if parent_id.is_some() {
+                        return ParsedLine::Ignore;
+                    }
                     return ParsedLine::Plan {
                         tool_id: Some(id),
                         replace: false,
@@ -1195,6 +1425,7 @@ fn parse_claude(v: &serde_json::Value) -> ParsedLine {
                 }
                 return ParsedLine::ToolStart {
                     id,
+                    parent_id,
                     name: name.to_string(),
                     summary: String::new(),
                     input: None,
@@ -1209,6 +1440,9 @@ fn parse_claude(v: &serde_json::Value) -> ParsedLine {
                 {
                     let id = tool["id"].as_str().unwrap_or(name).to_string();
                     if is_plan_tool_name(name) {
+                        if parent_id.is_some() {
+                            return ParsedLine::Ignore;
+                        }
                         if let Some((replace, entries)) =
                             extract_plan_from_tool(name, &tool["input"])
                         {
@@ -1228,10 +1462,14 @@ fn parse_claude(v: &serde_json::Value) -> ParsedLine {
                     let input = format_tool_input(&tool["input"]);
                     return ParsedLine::ToolStart {
                         id,
+                        parent_id,
                         name: name.to_string(),
                         summary,
                         input,
                     };
+                }
+                if parent_id.is_some() {
+                    return ParsedLine::Ignore;
                 }
                 let text: String = blocks
                     .iter()
@@ -1264,6 +1502,7 @@ fn parse_claude(v: &serde_json::Value) -> ParsedLine {
             {
                 return ParsedLine::ToolDone {
                     id: id.to_string(),
+                    parent_id,
                     name: String::new(),
                     summary: String::new(),
                     output: summarize_claude_tool_result(res, &v["tool_use_result"]),
@@ -1413,6 +1652,7 @@ fn parse_agy(v: &serde_json::Value) -> ParsedLine {
                         .map(|s| (s * 1000.0).round() as u64);
                     return ParsedLine::ToolDone {
                         id,
+                        parent_id: None,
                         name,
                         summary,
                         output,
@@ -1422,6 +1662,7 @@ fn parse_agy(v: &serde_json::Value) -> ParsedLine {
                 }
                 return ParsedLine::ToolStart {
                     id,
+                    parent_id: None,
                     name,
                     summary,
                     input,
@@ -1610,6 +1851,7 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
         let claude_cwd = spec_cwd(&spec);
         let mut session_id = spec.session_id.clone();
         let mut saw_delta = false;
+        let mut saw_text = false;
         let mut final_text: Option<String> = None;
         let mut final_stats: Option<TurnStats> = None;
         let mut result_error: Option<String> = None;
@@ -1626,284 +1868,305 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
                 line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => match parse_stream_line(spec.kind, &line) {
-                        ParsedLine::Session(sid) => {
-                            session_id = Some(sid.clone());
-                            let _ = tx.send(RunnerEvent::Session {
-                                member: spec.member.clone(),
-                                thread_root: spec.thread_root,
-                                session_id: sid,
-                            });
+                    Ok(_) => {
+                        if spec.kind == MemberKind::Claude {
+                            cache_claude_init_commands(&spec.command, &line);
                         }
-                        ParsedLine::Delta(text) => {
-                            saw_delta = true;
-                            let _ = tx.send(RunnerEvent::Chunk {
-                                msg_id: spec.msg_id,
-                                text,
-                            });
-                        }
-                        ParsedLine::FullBlock(text) => {
-                            if !saw_delta {
+                        match parse_stream_line(spec.kind, &line) {
+                            ParsedLine::Session(sid) => {
+                                session_id = Some(sid.clone());
+                                let _ = tx.send(RunnerEvent::Session {
+                                    member: spec.member.clone(),
+                                    thread_root: spec.thread_root,
+                                    session_id: sid,
+                                });
+                            }
+                            ParsedLine::Delta(text) => {
+                                saw_delta = true;
+                                if !text.trim().is_empty() {
+                                    saw_text = true;
+                                }
                                 let _ = tx.send(RunnerEvent::Chunk {
                                     msg_id: spec.msg_id,
                                     text,
                                 });
                             }
-                        }
-                        ParsedLine::Thinking { text, tokens } => {
-                            let _ = tx.send(RunnerEvent::Thinking {
-                                member: spec.member.clone(),
-                                msg_id: spec.msg_id,
-                                text,
-                                tokens,
-                            });
-                        }
-                        ParsedLine::ToolStart {
-                            id,
-                            name,
-                            summary,
-                            input,
-                        } => {
-                            let _ = tx.send(RunnerEvent::ToolStart {
-                                member: spec.member.clone(),
-                                msg_id: spec.msg_id,
+                            ParsedLine::FullBlock(text) => {
+                                if !saw_delta {
+                                    if !text.trim().is_empty() {
+                                        saw_text = true;
+                                    }
+                                    let _ = tx.send(RunnerEvent::Chunk {
+                                        msg_id: spec.msg_id,
+                                        text,
+                                    });
+                                }
+                            }
+                            ParsedLine::Thinking { text, tokens } => {
+                                let _ = tx.send(RunnerEvent::Thinking {
+                                    member: spec.member.clone(),
+                                    msg_id: spec.msg_id,
+                                    text,
+                                    tokens,
+                                });
+                            }
+                            ParsedLine::ToolStart {
                                 id,
+                                parent_id,
                                 name,
                                 summary,
                                 input,
-                            });
-                        }
-                        ParsedLine::ToolDone {
-                            id,
-                            name,
-                            summary,
-                            output,
-                            is_error,
-                            duration_ms,
-                        } => {
-                            if let Some(pos) = pending_creates.iter().position(|(t, _)| *t == id) {
-                                let (_, mut entries) = pending_creates.remove(pos);
-                                let task_id = output.as_deref().and_then(created_task_id);
-                                for e in &mut entries {
-                                    e.id.clone_from(&task_id);
-                                }
-                                let _ = tx.send(RunnerEvent::Plan {
-                                    member: spec.member.clone(),
-                                    msg_id: spec.msg_id,
-                                    replace: false,
-                                    entries,
-                                });
-                            } else if !plan_tool_ids.contains(&id) && !is_plan_tool_name(&name) {
-                                let _ = tx.send(RunnerEvent::ToolDone {
+                            } => {
+                                let _ = tx.send(RunnerEvent::ToolStart {
                                     member: spec.member.clone(),
                                     msg_id: spec.msg_id,
                                     id,
+                                    parent_id,
                                     name,
                                     summary,
-                                    output,
-                                    is_error,
-                                    duration_ms,
+                                    input,
                                 });
                             }
-                        }
-                        ParsedLine::Plan {
-                            tool_id,
-                            replace,
-                            entries,
-                        } => {
-                            let tool_id = tool_id.filter(|t| !t.is_empty());
-                            if let Some(tid) = &tool_id {
-                                plan_tool_ids.insert(tid.clone());
+                            ParsedLine::ToolDone {
+                                id,
+                                parent_id,
+                                name,
+                                summary,
+                                output,
+                                is_error,
+                                duration_ms,
+                            } => {
+                                if let Some(pos) =
+                                    pending_creates.iter().position(|(t, _)| *t == id)
+                                {
+                                    let (_, mut entries) = pending_creates.remove(pos);
+                                    let task_id = output.as_deref().and_then(created_task_id);
+                                    for e in &mut entries {
+                                        e.id.clone_from(&task_id);
+                                    }
+                                    let _ = tx.send(RunnerEvent::Plan {
+                                        member: spec.member.clone(),
+                                        msg_id: spec.msg_id,
+                                        replace: false,
+                                        entries,
+                                    });
+                                } else if !plan_tool_ids.contains(&id) && !is_plan_tool_name(&name)
+                                {
+                                    let _ = tx.send(RunnerEvent::ToolDone {
+                                        member: spec.member.clone(),
+                                        msg_id: spec.msg_id,
+                                        id,
+                                        parent_id,
+                                        name,
+                                        summary,
+                                        output,
+                                        is_error,
+                                        duration_ms,
+                                    });
+                                }
                             }
-                            if !entries.is_empty() {
-                                match tool_id.filter(|_| awaits_task_id(replace, &entries)) {
-                                    Some(tid) => pending_creates.push((tid, entries)),
-                                    None => {
-                                        let _ = tx.send(RunnerEvent::Plan {
-                                            member: spec.member.clone(),
-                                            msg_id: spec.msg_id,
-                                            replace,
-                                            entries,
-                                        });
+                            ParsedLine::Plan {
+                                tool_id,
+                                replace,
+                                entries,
+                            } => {
+                                let tool_id = tool_id.filter(|t| !t.is_empty());
+                                if let Some(tid) = &tool_id {
+                                    plan_tool_ids.insert(tid.clone());
+                                }
+                                if !entries.is_empty() {
+                                    match tool_id.filter(|_| awaits_task_id(replace, &entries)) {
+                                        Some(tid) => pending_creates.push((tid, entries)),
+                                        None => {
+                                            let _ = tx.send(RunnerEvent::Plan {
+                                                member: spec.member.clone(),
+                                                msg_id: spec.msg_id,
+                                                replace,
+                                                entries,
+                                            });
+                                        }
                                     }
                                 }
                             }
-                        }
-                        ParsedLine::ControlPermission {
-                            request_id,
-                            tool_name,
-                            summary,
-                            reason,
-                            input,
-                            suggestions,
-                        } => {
-                            if tool_name == "AskUserQuestion" {
-                                let questions = parse_ask_user_questions(&input);
-                                let resp = if questions.is_empty() {
-                                    serde_json::json!({
-                                        "type": "control_response",
-                                        "response": {
-                                            "subtype": "success",
-                                            "request_id": request_id,
-                                            "response": {
-                                                "behavior": "deny",
-                                                "message": "AskUserQuestion had no valid questions; ask in plain text.",
-                                            },
-                                        }
-                                    })
-                                } else {
-                                    let (q_tx, q_rx) = mpsc::channel();
-                                    let _ =
-                                        tx.send(RunnerEvent::QuestionRequest(QuestionRequest {
-                                            member: spec.member.clone(),
-                                            thread_root: spec.thread_root,
-                                            questions,
-                                            reply: q_tx,
-                                            handoff: None,
-                                        }));
-                                    let reply = q_rx.recv().unwrap_or(QuestionReply::Dismiss);
-                                    build_ask_user_question_response(&request_id, &input, reply)
-                                };
-                                if let Ok(mut guard) = shared_stdin.lock()
-                                    && let Some(sin) = guard.as_mut()
-                                {
-                                    let _ = write_json_line(sin, &resp);
-                                }
-                                continue;
-                            }
-                            if let Some(msg) = auto_deny_reason(
-                                spec.can_write,
-                                spec.thread_root.is_some(),
-                                &tool_name,
-                            ) {
-                                denied_tool = Some(format!("{tool_name} ({msg})"));
-                                if let Ok(mut guard) = shared_stdin.lock()
-                                    && let Some(sin) = guard.as_mut()
-                                {
-                                    let resp = serde_json::json!({
-                                        "type": "control_response",
-                                        "response": {
-                                            "subtype": "success",
-                                            "request_id": request_id,
-                                            "response": {
-                                                "behavior": "deny",
-                                                "message": msg,
-                                            },
-                                        }
-                                    });
-                                    let _ = write_json_line(sin, &resp);
-                                }
-                                continue;
-                            }
-                            // `mode: auto` safe tools/commands (and read-only
-                            // inspection for plan-mode seats) skip the prompt.
-                            // `[a] Always` stays with Claude's own permission
-                            // rules, so the channel's tool-name set isn't used.
-                            if should_auto_allow_tool(
-                                spec.can_write,
-                                spec.permission_policy,
-                                &tool_name,
-                                &input,
-                                &claude_cwd,
-                                &HashSet::new(),
-                            ) {
-                                if let Ok(mut guard) = shared_stdin.lock()
-                                    && let Some(sin) = guard.as_mut()
-                                {
-                                    let resp = serde_json::json!({
-                                        "type": "control_response",
-                                        "response": {
-                                            "subtype": "success",
-                                            "request_id": request_id,
-                                            "response": {
-                                                "behavior": "allow",
-                                                "updatedInput": input,
-                                            },
-                                        }
-                                    });
-                                    let _ = write_json_line(sin, &resp);
-                                }
-                                continue;
-                            }
-                            let (dec_tx, dec_rx) = mpsc::channel();
-                            let can_always = suggestions.is_some();
-                            let _ = tx.send(RunnerEvent::PermissionRequest(PermissionRequest {
-                                member: spec.member.clone(),
-                                thread_root: spec.thread_root,
-                                tool_name: tool_name.clone(),
+                            ParsedLine::ControlPermission {
+                                request_id,
+                                tool_name,
                                 summary,
                                 reason,
-                                can_always,
-                                reply: dec_tx,
-                            }));
-                            let decision = dec_rx.recv().unwrap_or(PermissionDecision::Deny);
-                            if decision == PermissionDecision::Deny {
-                                denied_tool = Some(tool_name);
-                            }
-                            if let Ok(mut guard) = shared_stdin.lock()
-                                && let Some(sin) = guard.as_mut()
-                            {
-                                let body = match decision {
-                                    PermissionDecision::Allow => serde_json::json!({
-                                        "behavior": "allow",
-                                        "updatedInput": input,
-                                    }),
-                                    PermissionDecision::Always => {
-                                        if let Some(sug) = suggestions {
-                                            serde_json::json!({
-                                                "behavior": "allow",
-                                                "updatedInput": input,
-                                                "updatedPermissions": sug,
-                                            })
-                                        } else {
-                                            serde_json::json!({
-                                                "behavior": "allow",
-                                                "updatedInput": input,
-                                            })
+                                input,
+                                suggestions,
+                            } => {
+                                if matches!(tool_name.as_str(), "AskUserQuestion" | "ask_question")
+                                {
+                                    let questions = parse_ask_user_questions(&input);
+                                    let resp = if questions.is_empty() {
+                                        serde_json::json!({
+                                            "type": "control_response",
+                                            "response": {
+                                                "subtype": "success",
+                                                "request_id": request_id,
+                                                "response": {
+                                                    "behavior": "deny",
+                                                    "message": "AskUserQuestion had no valid questions; ask in plain text.",
+                                                },
+                                            }
+                                        })
+                                    } else {
+                                        let (q_tx, q_rx) = mpsc::channel();
+                                        let _ = tx.send(RunnerEvent::QuestionRequest(
+                                            QuestionRequest {
+                                                member: spec.member.clone(),
+                                                thread_root: spec.thread_root,
+                                                questions,
+                                                reply: q_tx,
+                                                handoff: None,
+                                            },
+                                        ));
+                                        let reply = q_rx.recv().unwrap_or(QuestionReply::Dismiss);
+                                        build_ask_user_question_response(&request_id, &input, reply)
+                                    };
+                                    if let Ok(mut guard) = shared_stdin.lock()
+                                        && let Some(sin) = guard.as_mut()
+                                    {
+                                        let _ = write_json_line(sin, &resp);
+                                    }
+                                    continue;
+                                }
+                                if let Some(msg) = auto_deny_reason(
+                                    spec.can_write,
+                                    spec.thread_root.is_some(),
+                                    &tool_name,
+                                ) {
+                                    denied_tool = Some(format!("{tool_name} ({msg})"));
+                                    if let Ok(mut guard) = shared_stdin.lock()
+                                        && let Some(sin) = guard.as_mut()
+                                    {
+                                        let resp = serde_json::json!({
+                                            "type": "control_response",
+                                            "response": {
+                                                "subtype": "success",
+                                                "request_id": request_id,
+                                                "response": {
+                                                    "behavior": "deny",
+                                                    "message": msg,
+                                                },
+                                            }
+                                        });
+                                        let _ = write_json_line(sin, &resp);
+                                    }
+                                    continue;
+                                }
+                                // `mode: auto` safe tools/commands (and read-only
+                                // inspection for plan-mode seats) skip the prompt.
+                                // `[a] Always` stays with Claude's own permission
+                                // rules, so the channel's tool-name set isn't used.
+                                if should_auto_allow_tool(
+                                    spec.can_write,
+                                    spec.permission_policy,
+                                    &tool_name,
+                                    &input,
+                                    &claude_cwd,
+                                    &HashSet::new(),
+                                ) {
+                                    if let Ok(mut guard) = shared_stdin.lock()
+                                        && let Some(sin) = guard.as_mut()
+                                    {
+                                        let resp = serde_json::json!({
+                                            "type": "control_response",
+                                            "response": {
+                                                "subtype": "success",
+                                                "request_id": request_id,
+                                                "response": {
+                                                    "behavior": "allow",
+                                                    "updatedInput": input,
+                                                },
+                                            }
+                                        });
+                                        let _ = write_json_line(sin, &resp);
+                                    }
+                                    continue;
+                                }
+                                let (dec_tx, dec_rx) = mpsc::channel();
+                                let can_always = suggestions.is_some();
+                                let _ =
+                                    tx.send(RunnerEvent::PermissionRequest(PermissionRequest {
+                                        member: spec.member.clone(),
+                                        thread_root: spec.thread_root,
+                                        tool_name: tool_name.clone(),
+                                        summary,
+                                        reason,
+                                        can_always,
+                                        reply: dec_tx,
+                                    }));
+                                let decision = dec_rx.recv().unwrap_or(PermissionDecision::Deny);
+                                if decision == PermissionDecision::Deny {
+                                    denied_tool = Some(tool_name);
+                                }
+                                if let Ok(mut guard) = shared_stdin.lock()
+                                    && let Some(sin) = guard.as_mut()
+                                {
+                                    let body = match decision {
+                                        PermissionDecision::Allow => serde_json::json!({
+                                            "behavior": "allow",
+                                            "updatedInput": input,
+                                        }),
+                                        PermissionDecision::Always => {
+                                            if let Some(sug) = suggestions {
+                                                serde_json::json!({
+                                                    "behavior": "allow",
+                                                    "updatedInput": input,
+                                                    "updatedPermissions": sug,
+                                                })
+                                            } else {
+                                                serde_json::json!({
+                                                    "behavior": "allow",
+                                                    "updatedInput": input,
+                                                })
+                                            }
                                         }
-                                    }
-                                    PermissionDecision::Deny => serde_json::json!({
-                                        "behavior": "deny",
-                                        "message": "Denied by user in tangent",
-                                    }),
-                                };
-                                let resp = serde_json::json!({
-                                    "type": "control_response",
-                                    "response": {
-                                        "subtype": "success",
-                                        "request_id": request_id,
-                                        "response": body,
-                                    }
-                                });
-                                let _ = write_json_line(sin, &resp);
+                                        PermissionDecision::Deny => serde_json::json!({
+                                            "behavior": "deny",
+                                            "message": "Denied by user in tangent",
+                                        }),
+                                    };
+                                    let resp = serde_json::json!({
+                                        "type": "control_response",
+                                        "response": {
+                                            "subtype": "success",
+                                            "request_id": request_id,
+                                            "response": body,
+                                        }
+                                    });
+                                    let _ = write_json_line(sin, &resp);
+                                }
                             }
+                            ParsedLine::Result {
+                                session_id: sid,
+                                text,
+                                stats,
+                                is_error,
+                            } => {
+                                if let Some(s) = sid {
+                                    session_id = Some(s);
+                                }
+                                if stats.is_some() {
+                                    final_stats = stats;
+                                }
+                                let clean_text = text.filter(|s| !s.trim().is_empty());
+                                if is_error {
+                                    result_error = clean_text
+                                        .or_else(|| Some("agent reported an error".into()));
+                                } else if let Some(t) = clean_text {
+                                    final_text = Some(t);
+                                }
+                                // Close stdin so bidirectional stream-json CLIs exit cleanly.
+                                if let Ok(mut guard) = shared_stdin.lock() {
+                                    guard.take();
+                                }
+                            }
+                            ParsedLine::Ignore => {}
                         }
-                        ParsedLine::Result {
-                            session_id: sid,
-                            text,
-                            stats,
-                            is_error,
-                        } => {
-                            if let Some(s) = sid {
-                                session_id = Some(s);
-                            }
-                            if stats.is_some() {
-                                final_stats = stats;
-                            }
-                            let clean_text = text.filter(|s| !s.trim().is_empty());
-                            if is_error {
-                                result_error =
-                                    clean_text.or_else(|| Some("agent reported an error".into()));
-                            } else if let Some(t) = clean_text {
-                                final_text = Some(t);
-                            }
-                            // Close stdin so bidirectional stream-json CLIs exit cleanly.
-                            if let Ok(mut guard) = shared_stdin.lock() {
-                                guard.take();
-                            }
-                        }
-                        ParsedLine::Ignore => {}
-                    },
+                    }
                 }
             }
         }
@@ -1942,9 +2205,16 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
         let final_text = if error.is_some() {
             final_text
         } else {
-            final_text.or_else(|| {
-                denied_tool.map(|tool| format!("[stopped: permission denied for {tool}]"))
-            })
+            final_text
+                .or_else(|| {
+                    denied_tool.map(|tool| format!("[stopped: permission denied for {tool}]"))
+                })
+                .or_else(|| {
+                    (!saw_text)
+                        .then(|| native_slash_command_name(&spec.prompt))
+                        .flatten()
+                        .map(|cmd| format_silent_slash_result(cmd, None))
+                })
         };
         let _ = tx.send(RunnerEvent::Finished {
             member: spec.member,
@@ -2028,6 +2298,8 @@ fn run_agy_acp_loop(
     let mut plan_tool_ids: HashSet<String> = HashSet::new();
     let mut denied_tool: Option<String> = None;
     let mut stop_reason: Option<String> = None;
+    let mut emitted_text = false;
+    let mut last_context_usage: Option<(u64, u64)> = None;
 
     if let Some(out) = stdout {
         let mut reader = BufReader::new(out);
@@ -2040,7 +2312,45 @@ fn run_agy_acp_loop(
                     let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                         continue;
                     };
-                    // 1. Incoming server-to-client request: permission prompt!
+                    // 1. Incoming server-to-client request: permission prompt or interactive question!
+                    if matches!(
+                        v.get("method").and_then(|m| m.as_str()),
+                        Some("ask_question" | "session/ask_question" | "elicitation/create")
+                    ) && v.get("id").is_some()
+                    {
+                        let rpc_id = v.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                        let questions = parse_ask_user_questions(&v["params"]);
+                        let resp = if questions.is_empty() {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": { "cancelled": true }
+                            })
+                        } else {
+                            let (q_tx, q_rx) = mpsc::channel();
+                            let _ = tx.send(RunnerEvent::QuestionRequest(QuestionRequest {
+                                member: spec.member.clone(),
+                                thread_root: spec.thread_root,
+                                questions,
+                                reply: q_tx,
+                                handoff: None,
+                            }));
+                            match q_rx.recv().unwrap_or(QuestionReply::Dismiss) {
+                                QuestionReply::Answers(answers) => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": { "answers": answers }
+                                }),
+                                QuestionReply::Dismiss => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": { "cancelled": true }
+                                }),
+                            }
+                        };
+                        let _ = write_json_line(sin, &resp);
+                        continue;
+                    }
                     if v.get("method").and_then(|m| m.as_str())
                         == Some("session/request_permission")
                     {
@@ -2049,6 +2359,24 @@ fn run_agy_acp_loop(
                         let tc = &params["toolCall"];
                         let tool_name = tc["name"].as_str().unwrap_or("tool").to_string();
                         let tc_args = acp_tool_args(tc);
+                        let options = params["options"].as_array().cloned().unwrap_or_default();
+                        if is_acp_question_request(&tool_name, tc_args) {
+                            let questions = parse_acp_questions(tc, tc_args, &options);
+                            if !questions.is_empty() {
+                                let (q_tx, q_rx) = mpsc::channel();
+                                let _ = tx.send(RunnerEvent::QuestionRequest(QuestionRequest {
+                                    member: spec.member.clone(),
+                                    thread_root: spec.thread_root,
+                                    questions,
+                                    reply: q_tx,
+                                    handoff: None,
+                                }));
+                                let reply = q_rx.recv().unwrap_or(QuestionReply::Dismiss);
+                                let resp = build_acp_question_response(&rpc_id, &options, reply);
+                                let _ = write_json_line(sin, &resp);
+                                continue;
+                            }
+                        }
                         let summary = permission_detail(tc_args);
                         let summary = if summary.is_empty() {
                             tc["title"].as_str().unwrap_or("").to_string()
@@ -2060,7 +2388,6 @@ fn run_agy_acp_loop(
                             .or_else(|| tc["title"].as_str())
                             .unwrap_or("")
                             .to_string();
-                        let options = params["options"].as_array().cloned().unwrap_or_default();
                         let allow_id = options
                             .iter()
                             .find(|o| {
@@ -2147,11 +2474,19 @@ fn run_agy_acp_loop(
                                 if let Some(t) = u["content"]["text"].as_str()
                                     && !t.is_empty()
                                 {
+                                    if !t.trim().is_empty() {
+                                        emitted_text = true;
+                                    }
                                     let _ = tx.send(RunnerEvent::Chunk {
                                         msg_id: spec.msg_id,
                                         text: t.to_string(),
                                     });
                                 }
+                            }
+                            "available_commands_update" => {
+                                let cmds =
+                                    options::parse_acp_available_commands(&u["availableCommands"]);
+                                options::store_native_commands(spec.kind, &spec.command, cmds);
                             }
                             "agent_thought_chunk" => {
                                 let text = u["content"]["text"]
@@ -2181,9 +2516,19 @@ fn run_agy_acp_loop(
                             }
                             "tool_call" | "tool_call_update" => {
                                 let id = u["toolCallId"].as_str().unwrap_or("").to_string();
+                                let parent_id = u["parentToolCallId"]
+                                    .as_str()
+                                    .or_else(|| {
+                                        u["_meta"]["antigravity"]["parentToolCallId"].as_str()
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
                                 let name = u["name"].as_str().unwrap_or("tool").to_string();
                                 let raw_args = acp_tool_args(u);
                                 if is_plan_tool_name(&name) || plan_tool_ids.contains(&id) {
+                                    if parent_id.is_some() {
+                                        continue;
+                                    }
                                     if !id.is_empty() {
                                         plan_tool_ids.insert(id);
                                     }
@@ -2220,6 +2565,7 @@ fn run_agy_acp_loop(
                                         member: spec.member.clone(),
                                         msg_id: spec.msg_id,
                                         id,
+                                        parent_id,
                                         name,
                                         summary,
                                         output: raw_out,
@@ -2231,6 +2577,7 @@ fn run_agy_acp_loop(
                                         member: spec.member.clone(),
                                         msg_id: spec.msg_id,
                                         id,
+                                        parent_id,
                                         name,
                                         summary,
                                         input,
@@ -2238,6 +2585,12 @@ fn run_agy_acp_loop(
                                 }
                             }
                             "usage_update" => {
+                                if let (Some(used), Some(size)) =
+                                    (u["used"].as_u64(), u["size"].as_u64())
+                                    && size > 0
+                                {
+                                    last_context_usage = Some((used, size));
+                                }
                                 let tu = &u["_meta"]["antigravity"]["turnUsage"];
                                 if tu.is_object() {
                                     final_stats = Some(TurnStats {
@@ -2447,6 +2800,8 @@ fn run_agy_acp_loop(
         )
     {
         Some(format!("[stopped: {reason}]"))
+    } else if !emitted_text && let Some(cmd) = native_slash_command_name(&spec.prompt) {
+        Some(format_silent_slash_result(cmd, last_context_usage))
     } else {
         None
     };
@@ -3397,6 +3752,7 @@ for line in sys.stdin:
             ),
             ParsedLine::ToolStart {
                 id: "step-2".into(),
+                parent_id: None,
                 name: "read_file".into(),
                 summary: "…/b/Cargo.toml".into(),
                 input: Some("Path: /a/b/Cargo.toml".into()),
@@ -3409,6 +3765,7 @@ for line in sys.stdin:
             ),
             ParsedLine::ToolDone {
                 id: "step-2".into(),
+                parent_id: None,
                 name: "read_file".into(),
                 summary: "…/b/Cargo.toml".into(),
                 output: Some("19 lines, 357 bytes".into()),
@@ -3490,6 +3847,7 @@ for line in sys.stdin:
             ),
             ParsedLine::ToolStart {
                 id: "tu-2".into(),
+                parent_id: None,
                 name: "Read".into(),
                 summary: "src/main.rs".into(),
                 input: Some("file_path: src/main.rs\nlimit: 50".into()),
@@ -3502,6 +3860,7 @@ for line in sys.stdin:
             ),
             ParsedLine::ToolDone {
                 id: "tu-1".into(),
+                parent_id: None,
                 name: String::new(),
                 summary: String::new(),
                 output: Some("20 lines".into()),
@@ -3698,5 +4057,228 @@ for line in sys.stdin:
             finished_text.as_deref(),
             Some("[stopped: permission denied for run_command]")
         );
+    }
+
+    #[test]
+    fn claude_subagent_events_attach_parent_id_and_suppress_nested_prose() {
+        let agent_call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"ag-1","name":"Agent","input":{"subagent_type":"Explore","description":"Audit auth flow"}}]}}"#;
+        assert!(matches!(
+            parse_stream_line(MemberKind::Claude, agent_call),
+            ParsedLine::ToolStart { ref id, parent_id: None, ref name, ref summary, .. }
+                if id == "ag-1" && name == "Agent" && summary == "Explore: Audit auth flow"
+        ));
+
+        let child_start = r#"{"type":"assistant","parent_tool_use_id":"ag-1","message":{"content":[{"type":"tool_use","id":"c-1","name":"Read","input":{"file_path":"src/auth.rs"}}]}}"#;
+        assert!(matches!(
+            parse_stream_line(MemberKind::Claude, child_start),
+            ParsedLine::ToolStart { ref id, ref parent_id, ref name, ref summary, .. }
+                if id == "c-1" && parent_id.as_deref() == Some("ag-1") && name == "Read" && summary == "src/auth.rs"
+        ));
+
+        let child_done = r#"{"type":"user","parent_tool_use_id":"ag-1","message":{"content":[{"type":"tool_result","tool_use_id":"c-1","content":"ok"}]}}"#;
+        assert!(matches!(
+            parse_stream_line(MemberKind::Claude, child_done),
+            ParsedLine::ToolDone { ref id, ref parent_id, is_error: false, .. }
+                if id == "c-1" && parent_id.as_deref() == Some("ag-1")
+        ));
+
+        // Nested subagent text delta must not leak into parent reply text.
+        let child_text = r#"{"type":"stream_event","parent_tool_use_id":"ag-1","event":{"delta":{"type":"text_delta","text":"subagent draft"}}}"#;
+        assert_eq!(
+            parse_stream_line(MemberKind::Claude, child_text),
+            ParsedLine::Ignore
+        );
+    }
+
+    #[test]
+    fn acp_ask_question_surfaces_question_card_and_returns_selected_option() {
+        let dir = std::env::temp_dir().join(format!("tangent-acp-askq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("resp.jsonl");
+        let script = dir.join("fake_agy_askq.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, sys
+if "--help" in sys.argv:
+    sys.exit(0)
+log = open({log:?}, "a")
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid = req.get("method"), req.get("id")
+    def reply(res):
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": res}}), flush=True)
+    if method == "initialize":
+        reply({{"protocolVersion": 1}})
+    elif method == "session/new":
+        reply({{"sessionId": "s-q", "configOptions": []}})
+    elif method == "session/prompt":
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "session/request_permission",
+            "params": {{
+                "toolCall": {{
+                    "name": "ask_question",
+                    "rawInput": {{
+                        "questions": [{{
+                            "question": "Pick database?",
+                            "is_multi_select": False,
+                            "options": ["SQLite", "Postgres"]
+                        }}]
+                    }}
+                }},
+                "options": [
+                    {{"optionId": "opt-0", "name": "SQLite"}},
+                    {{"optionId": "opt-1", "name": "Postgres"}},
+                    {{"optionId": "deny", "kind": "reject_once", "name": "Cancel"}}
+                ]
+            }}
+        }}), flush=True)
+        ans = sys.stdin.readline()
+        log.write(ans)
+        log.flush()
+        reply({{"stopReason": "end_turn"}})
+        break
+    else:
+        reply({{}})
+"#
+            ),
+        )
+        .unwrap();
+        let command = vec![
+            "python3".to_string(),
+            "-I".into(),
+            script.display().to_string(),
+        ];
+        let mut spec = spec_for(MemberKind::Agy, command);
+        spec.member = "gemini".into();
+        spec.can_write = false;
+        let (tx, rx) = mpsc::channel();
+        spawn_turn(spec, tx).unwrap();
+
+        let mut saw_question = None;
+        let mut finished_err = Some("missing".to_string());
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            match ev {
+                RunnerEvent::QuestionRequest(qreq) => {
+                    saw_question = Some(qreq.questions.clone());
+                    let mut map = BTreeMap::new();
+                    map.insert("Pick database?".into(), "Postgres".into());
+                    let _ = qreq.reply.send(QuestionReply::Answers(map));
+                }
+                RunnerEvent::Finished { error, .. } => {
+                    finished_err = error;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let resp: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&log).unwrap().trim()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let qs = saw_question.expect("ACP ask_question emitted QuestionRequest");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].question, "Pick database?");
+        assert_eq!(qs[0].options.len(), 2);
+        assert_eq!(resp["id"], 77);
+        assert_eq!(resp["result"]["outcome"]["optionId"], "opt-1");
+        assert_eq!(resp["result"]["answers"]["Pick database?"], "Postgres");
+        assert_eq!(finished_err, None);
+    }
+
+    #[test]
+    fn acp_silent_native_slash_command_reports_confirmation_and_caches_commands() {
+        let dir = std::env::temp_dir().join(format!(
+            "tangent-acp-slash-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_agy_slash.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+if "--help" in sys.argv:
+    sys.exit(0)
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid = req.get("method"), req.get("id")
+    def reply(res):
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+    if method == "initialize":
+        reply({"protocolVersion": 1})
+    elif method == "session/new":
+        reply({"sessionId": "s-c", "configOptions": []})
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-c",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "compact", "description": "Compact history"},
+                        {"name": "swarm", "description": "Spawn swarm"}
+                    ]
+                }
+            }
+        }), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-c",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 12900,
+                    "size": 1000000
+                }
+            }
+        }), flush=True)
+        reply({"stopReason": "end_turn"})
+        break
+    else:
+        reply({})
+"#,
+        )
+        .unwrap();
+        let command = vec![
+            "python3".to_string(),
+            "-I".into(),
+            script.display().to_string(),
+        ];
+        let mut spec = spec_for(MemberKind::Agy, command.clone());
+        spec.member = "gemini".into();
+        spec.prompt = "/compact".into();
+        let (tx, rx) = mpsc::channel();
+        spawn_turn(spec, tx).unwrap();
+
+        let mut got_final = None;
+        let mut got_err = Some("missing".to_string());
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            if let RunnerEvent::Finished {
+                final_text, error, ..
+            } = ev
+            {
+                got_final = final_text;
+                got_err = error;
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got_err, None);
+        assert_eq!(
+            got_final.as_deref(),
+            Some("[ran /compact · 12.9k / 1.0M ctx]")
+        );
+        let cached = options::cached_native_commands(MemberKind::Agy, &command)
+            .expect("available_commands_update cached");
+        let names: Vec<&str> = cached.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["compact", "swarm"]);
     }
 }

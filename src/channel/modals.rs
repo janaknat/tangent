@@ -219,8 +219,7 @@ impl ChannelApp {
             Focus::Main | Focus::Vim | Focus::Tangerine | Focus::Dispatch => self.areas.main_input,
             Focus::Thread => self.areas.thread_input.unwrap_or(self.areas.main_input),
         };
-        let w = 72.min(anchor.width.max(36)).min(area.width);
-        let max_vis = 10usize.min(anchor.y.saturating_sub(area.y + 2) as usize);
+        let max_vis = 14usize.min(anchor.y.saturating_sub(area.y + 2) as usize);
         if max_vis == 0 {
             return;
         }
@@ -229,17 +228,38 @@ impl ChannelApp {
         if anchor.y < area.y + h {
             return;
         }
-        let scroll = sel.saturating_sub(vis.saturating_sub(1));
-        let rect = Rect::new(anchor.x, anchor.y - h, w, h);
-        let inner_w = w.saturating_sub(2) as usize;
+        let title = if n > vis {
+            format!("{} ({}/{}) ", sp.title.trim_end(), sel + 1, n)
+        } else {
+            sp.title.clone()
+        };
+        let max_w = area
+            .width
+            .saturating_sub(2)
+            .max(anchor.width)
+            .min(area.width) as usize;
         let label_w = sp
             .items
             .iter()
             .map(|i| UnicodeWidthStr::width(i.label.as_str()))
             .max()
             .unwrap_or(10)
-            .clamp(10, 26)
-            .min(inner_w.saturating_sub(6).max(6));
+            .clamp(10, 32)
+            .min(max_w.saturating_sub(8).max(6));
+        let max_desc_w = sp
+            .items
+            .iter()
+            .map(|i| UnicodeWidthStr::width(i.desc.as_str()))
+            .max()
+            .unwrap_or(0);
+        let title_w = UnicodeWidthStr::width(title.as_str()) + 2;
+        let desired_w = (label_w + 3 + max_desc_w + 3).max(title_w).max(56);
+        let w = desired_w.min(max_w).max(36.min(area.width as usize)) as u16;
+        let rx = anchor.x.min(area.right().saturating_sub(w));
+        let scroll = sel.saturating_sub(vis.saturating_sub(1));
+        let rect = Rect::new(rx, anchor.y - h, w, h);
+        let inner_w = w.saturating_sub(2) as usize;
+        let label_w = label_w.min(inner_w.saturating_sub(6).max(6));
         let desc_w = inner_w.saturating_sub(label_w + 3);
         let mut lines = Vec::new();
         for (row_idx, (opt_idx, item)) in sp
@@ -279,7 +299,7 @@ impl ChannelApp {
         }
         f.render_widget(Clear, rect);
         f.render_widget(
-            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(sp.title)),
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)),
             rect,
         );
     }
