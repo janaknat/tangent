@@ -556,7 +556,15 @@ SOCK="${SOCK_BASE}-${RUN_N}"
 env PATH="$WORK/bin:$PATH" XDG_CONFIG_HOME="$WORK/cfg" XDG_STATE_HOME="$WORK/state" \
     tmux -L "$SOCK" new-session -d -s s -x 150 -y 36 -c "$PWD" "'$BIN'; sleep 60"
 expect "worker ✎" "second terminal attaches and takes over session"
-if tmux -L "$FIRST_SOCK" capture-pane -p -t s | grep -qF "attached from another terminal"; then
+TOOK_OVER=0
+for _ in $(seq 1 20); do
+    if tmux -L "$FIRST_SOCK" capture-pane -p -t s | grep -qF "attached from another terminal"; then
+        TOOK_OVER=1
+        break
+    fi
+    sleep 0.15
+done
+if [ "$TOOK_OVER" -eq 1 ]; then
     echo "ok   first terminal receives clean takeover detach notice"
 else
     echo "FAIL first terminal takeover detach notice"
