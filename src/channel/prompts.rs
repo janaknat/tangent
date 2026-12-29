@@ -453,6 +453,46 @@ pub(super) fn handle_question_key(
 }
 
 impl ChannelApp {
+    /// Updates the channel's permission policy immediately: notifies all
+    /// already-running turns via `live_policy`, auto-approves any queued
+    /// permission cards that now pass `evaluate_permission`, and persists.
+    pub(super) fn apply_permission_policy(&mut self, policy: PermissionPolicy) -> usize {
+        self.state.permission_policy = policy;
+        self.live_policy.set(policy);
+        let cwd = self.state.effective_cwd();
+        let empty = HashSet::new();
+        let mut kept = VecDeque::new();
+        let mut auto_approved = 0usize;
+        while let Some(req) = self.perm_queue.pop_front() {
+            let member_always = self.always_allowed_tools.get(&req.member).unwrap_or(&empty);
+            if matches!(
+                runner::evaluate_permission(
+                    req.can_write,
+                    req.thread_root.is_some(),
+                    policy,
+                    &req.tool_name,
+                    &req.input,
+                    &cwd,
+                    member_always,
+                ),
+                runner::PermissionOutcome::Allow
+            ) {
+                let _ = req.reply.send(PermissionDecision::Allow);
+                auto_approved += 1;
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.perm_queue = kept;
+        if auto_approved > 0 {
+            self.perm_sel = 0;
+            self.perm_scroll = 0;
+            self.perm_expanded = false;
+        }
+        self.save();
+        auto_approved
+    }
+
     pub(super) fn resolve_permission(&mut self, decision: PermissionDecision) {
         self.perm_sel = 0;
         self.perm_scroll = 0;
@@ -538,12 +578,22 @@ impl ChannelApp {
         } else {
             format!("  (@{})", req.member)
         };
+        let ro_tag = if !req.can_write {
+            if req.thread_root.is_some() {
+                "  [read-only thread]"
+            } else {
+                "  [read-only agent]"
+            }
+        } else {
+            ""
+        };
         let pending_tag = if queued > 1 {
             format!("  +{} pending", queued - 1)
         } else {
             String::new()
         };
         let suffix_w = UnicodeWidthStr::width(member_tag.as_str())
+            + UnicodeWidthStr::width(ro_tag)
             + UnicodeWidthStr::width(pending_tag.as_str());
         let call_str = if req.summary.is_empty() {
             req.tool_name.clone()
@@ -566,6 +616,9 @@ impl ChannelApp {
             ),
             Span::styled(member_tag, Style::default().fg(color)),
         ];
+        if !ro_tag.is_empty() {
+            head_spans.push(Span::styled(ro_tag, Style::default().fg(Color::Yellow)));
+        }
         if !pending_tag.is_empty() {
             head_spans.push(Span::styled(
                 pending_tag,

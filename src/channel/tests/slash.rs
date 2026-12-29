@@ -602,4 +602,17 @@ fn slash_hops_sets_persists_resets_and_autocompletes_without_hijacking_custom_nu
     // Invalid input leaves the limit unchanged.
     app.run_slash("hops nope");
     assert_eq!(app.state.max_auto_hops, app.channel_cfg.max_auto_hops);
+
+    // Typing `/permissions auto` in full hides the popup even though other
+    // modes mention "auto-approved" in their descriptions, so Enter sends.
+    app.main_input.text = "/permissions auto".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    app.slash_dismissed = None;
+    assert!(
+        app.slash_popup().is_none(),
+        "description-only matches must not keep popup open for exact `/permissions auto`"
+    );
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.permission_policy, PermissionPolicy::Auto);
+    assert_eq!(app.live_policy.get(), PermissionPolicy::Auto);
 }

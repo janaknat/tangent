@@ -20,6 +20,8 @@ fn tangerine_hud_dispatch_does_not_steal_focus_and_resolves_with_home_row_y() {
             summary: "cargo test".into(),
             reason: "run auth tests".into(),
             can_always: true,
+            can_write: true,
+            input: serde_json::json!({"command": "cargo test"}),
             reply: reply_tx,
         }),
     ));

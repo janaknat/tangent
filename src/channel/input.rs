@@ -256,16 +256,6 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
         takes_args: true,
     },
     SlashOption {
-        name: "sh",
-        desc: "open wide interactive shell (vi auto-hooked)",
-        takes_args: false,
-    },
-    SlashOption {
-        name: "tangerine",
-        desc: "open inline Tangerine panel in shell/Vim",
-        takes_args: false,
-    },
-    SlashOption {
         name: "writer",
         desc: "hand single-writer edit baton to one agent",
         takes_args: true,
@@ -752,7 +742,7 @@ fn slash_arg_popup(
                     ),
                     mk(
                         "yolo",
-                        "all tool permissions auto-approved",
+                        "all writer tool permissions auto-approved",
                         state::PermissionPolicy::Yolo,
                         Color::Red,
                     ),
@@ -1233,10 +1223,6 @@ pub(super) struct MentionPopup {
     pub(super) options: Vec<MentionOption>,
 }
 
-pub(super) fn compact_single_paragraph(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Wraps an editable input box across visual rows of display width `width`,
 /// returning `(rows, cursor_row, cursor_col)` where row 0 starts after
 /// `prompt_w` columns and continuation rows are indented by 2 columns.
@@ -1286,7 +1272,7 @@ impl ChannelApp {
             || self.thread_switcher.open
             || !self.perm_queue.is_empty()
             || !self.question_queue.is_empty()
-            || matches!(self.focus, Focus::Vim | Focus::Tangerine | Focus::Dispatch)
+            || matches!(self.focus, Focus::Dispatch)
             || (self.focus == Focus::Thread && self.open_thread.is_none())
         {
             return None;
@@ -1294,7 +1280,7 @@ impl ChannelApp {
         let input = match self.focus {
             Focus::Main => &self.main_input,
             Focus::Thread => &self.thread_input,
-            Focus::Vim | Focus::Tangerine | Focus::Dispatch => return None,
+            Focus::Dispatch => return None,
         };
         if self.slash_dismissed.as_deref() == Some(input.text.as_str()) {
             return None;
@@ -1330,16 +1316,26 @@ impl ChannelApp {
             let arg_q = slash_arg_query(input)?;
             slash_arg_popup(&self.state, &self.running, self.focus, arg_q)
         };
-        // Once the user has already typed the sole matching command/argument in
-        // full, hide the popup so Enter visibly sends rather than looking like
-        // a popup selection.
+        // Once the user has already typed a matching command/argument in full
+        // and no other option's label shares that prefix (extra entries are
+        // only description substring hits, e.g. `auto-approved` for `auto`),
+        // hide the popup so Enter visibly sends rather than looking like a
+        // popup selection.
         popup.filter(|p| {
-            !(p.items.len() == 1
-                && !p.items[0].insert.is_empty()
-                && input
-                    .text
-                    .trim_end()
-                    .eq_ignore_ascii_case(&p.items[0].insert))
+            let typed = input.text.trim_end();
+            let exact_match = p.items.first().is_some_and(|first| {
+                !first.insert.is_empty() && typed.eq_ignore_ascii_case(&first.insert)
+            });
+            let other_label_prefix = !p.query.is_empty()
+                && p.items.iter().skip(1).any(|other| {
+                    let bare = other
+                        .label
+                        .trim_start_matches('/')
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase();
+                    bare.starts_with(&p.query)
+                });
+            !(exact_match && !other_label_prefix)
         })
     }
 
@@ -1347,7 +1343,7 @@ impl ChannelApp {
         let input = match self.focus {
             Focus::Main => &self.main_input,
             Focus::Thread => &self.thread_input,
-            Focus::Vim | Focus::Tangerine | Focus::Dispatch => return,
+            Focus::Dispatch => return,
         };
         if let Some(nq) = native_slash_query(input) {
             let targets = self.state.resolve_user_targets(&nq.prefix);
@@ -1395,16 +1391,13 @@ impl ChannelApp {
     }
 
     pub(super) fn mention_popup(&self) -> Option<MentionPopup> {
-        if self.help
-            || matches!(self.focus, Focus::Vim | Focus::Tangerine)
-            || (self.focus == Focus::Thread && self.open_thread.is_none())
-        {
+        if self.help || (self.focus == Focus::Thread && self.open_thread.is_none()) {
             return None;
         }
         let input = match self.focus {
             Focus::Main => &self.main_input,
             Focus::Thread => &self.thread_input,
-            Focus::Vim | Focus::Tangerine | Focus::Dispatch => return None,
+            Focus::Dispatch => return None,
         };
         let (at, query) = mention_query(input)?;
         if self.mention_dismissed == Some((self.focus, at)) {
@@ -1486,12 +1479,6 @@ impl ChannelApp {
                 self.thread_input.insert_str(s);
                 self.maybe_discover_native_commands();
             }
-            Focus::Vim => {
-                if let Some(v) = &mut self.vim {
-                    v.write_bytes(s.as_bytes());
-                }
-            }
-            Focus::Tangerine => self.tangerine.input.insert_str(s),
             Focus::Dispatch => {}
         }
     }
@@ -1538,6 +1525,10 @@ impl ChannelApp {
             }
             if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
                 self.cancel_running();
+                return;
+            }
+            if key_matches(self.keys.cycle_mode, k) {
+                self.cycle_permissions();
                 return;
             }
             let can_always = self.perm_queue.front().is_some_and(|r| r.can_always);
@@ -1602,6 +1593,10 @@ impl ChannelApp {
                 self.cancel_running();
                 return;
             }
+            if key_matches(self.keys.cycle_mode, k) {
+                self.cycle_permissions();
+                return;
+            }
             let action = if let Some(req) = self.question_queue.front() {
                 handle_question_key(req, &mut self.question_ui, k, false)
             } else {
@@ -1622,18 +1617,14 @@ impl ChannelApp {
                     return;
                 }
                 KeyCode::Char('l') => {
-                    if !self.threads_blocked_by_vim() {
-                        self.thread_switcher.open_fresh();
-                    }
+                    self.thread_switcher.open_fresh();
                     return;
                 }
                 KeyCode::Char('p') => {
-                    if self.tangerine.open {
-                        self.promote_tangerine_to_main(None);
-                    } else if let Some(root) = self.open_thread {
+                    if let Some(root) = self.open_thread {
                         self.post_thread_outcome(root);
                     } else {
-                        self.say("Open a thread or Tangerine note first to post to main");
+                        self.say("Open a thread first to post its latest answer");
                     }
                     return;
                 }
@@ -1646,17 +1637,11 @@ impl ChannelApp {
                     return;
                 }
                 KeyCode::Tab => {
-                    if self.vim.is_some() {
-                        self.tangerine.open = false;
-                        self.focus = match self.focus {
-                            Focus::Vim | Focus::Tangerine => Focus::Main,
-                            Focus::Main | Focus::Thread | Focus::Dispatch => Focus::Vim,
-                        };
-                    } else if self.open_thread.is_some() {
+                    if self.open_thread.is_some() {
                         self.focus = match self.focus {
                             Focus::Main => Focus::Thread,
                             Focus::Thread => Focus::Main,
-                            Focus::Vim | Focus::Tangerine | Focus::Dispatch => Focus::Main,
+                            Focus::Dispatch => Focus::Main,
                         };
                     }
                     return;
@@ -1668,13 +1653,6 @@ impl ChannelApp {
                 KeyCode::Char('j') => {
                     if self.open_order.len() > 1 {
                         self.jump_next_attention();
-                    } else if self.vim.is_some() {
-                        if self.tangerine.open {
-                            self.tangerine.open = false;
-                            self.focus = Focus::Vim;
-                        } else {
-                            self.open_tangerine();
-                        }
                     } else {
                         self.say("Only 1 channel open — use /new <name> to add another");
                     }
@@ -1704,34 +1682,9 @@ impl ChannelApp {
                     self.toggle_dnd();
                     return;
                 }
-                KeyCode::Char('t') => {
-                    if self.tangerine.open {
-                        self.tangerine.open = false;
-                        self.focus = if self.vim.is_some() {
-                            Focus::Vim
-                        } else {
-                            Focus::Main
-                        };
-                    } else {
-                        self.open_tangerine();
-                    }
-                    return;
-                }
-                KeyCode::Char('\\') | KeyCode::Char('4') => {
-                    if self.focus == Focus::Vim
-                        && let Some(v) = &mut self.vim
-                    {
-                        v.write_bytes(&[0x1c]);
-                    }
-                    return;
-                }
                 KeyCode::Char('x') | KeyCode::Char('h') => {
-                    if matches!(self.focus, Focus::Vim | Focus::Tangerine) && self.vim.is_some() {
-                        self.close_vim();
-                    } else {
-                        self.open_thread = None;
-                        self.focus = Focus::Main;
-                    }
+                    self.open_thread = None;
+                    self.focus = Focus::Main;
                     return;
                 }
                 _ => return,
@@ -1741,138 +1694,15 @@ impl ChannelApp {
             self.prefix_armed = true;
             return;
         }
-        // Tangerine key (Ctrl-T by default; C-\ a / C-\ t always work):
-        // - If the Tangerine HUD dispatch modal is focused, toggles it closed.
-        // - If inline Tangerine (in Vim/shell) is open, toggles it closed.
-        // - If any background channel has a pending HUD dispatch, opens the modal
-        //   (works from main chat, side threads, or Vim).
-        // - Otherwise, if Vim/shell is open, toggles inline Tangerine.
+        // Tangerine HUD key (Ctrl-T by default; C-\ a also works):
+        // opens/closes the multi-channel HUD dispatch modal.
         if self.keys.is_tangerine(k) {
             if self.focus == Focus::Dispatch {
                 self.close_dispatch_modal();
-            } else if self.tangerine.open {
-                self.tangerine.open = false;
-                self.focus = if self.vim.is_some() {
-                    Focus::Vim
-                } else {
-                    Focus::Main
-                };
             } else if !self.dispatches.is_empty() {
                 self.open_dispatch_modal();
-            } else if self.vim.is_some() {
-                self.open_tangerine();
             } else {
                 self.say("No pending Tangerine dispatches");
-            }
-            return;
-        }
-        if self.focus == Focus::Vim {
-            if let Some(v) = &mut self.vim {
-                // In Vim Normal mode, Tab symmetrically jumps back to #tangent
-                // (in Insert/Visual/Command mode Tab still goes straight to Vim).
-                if k.code == KeyCode::Tab && k.modifiers.is_empty() {
-                    v.refresh_context();
-                    if v.in_normal_mode() {
-                        self.focus = Focus::Main;
-                        return;
-                    }
-                }
-                v.write_key(k);
-            } else {
-                self.focus = Focus::Main;
-            }
-            return;
-        }
-        if self.focus == Focus::Tangerine {
-            match k.code {
-                KeyCode::Esc => {
-                    if self.tangerine.streaming {
-                        self.cancel_tangerine();
-                    } else {
-                        self.tangerine.open = false;
-                        self.focus = if self.vim.is_some() {
-                            Focus::Vim
-                        } else {
-                            Focus::Main
-                        };
-                    }
-                }
-                KeyCode::Enter => self.submit_tangerine(),
-                KeyCode::PageUp => {
-                    self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_add(2)
-                }
-                KeyCode::PageDown => {
-                    self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_sub(2);
-                }
-                KeyCode::Backspace
-                    if k.modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.tangerine.input.delete_word();
-                }
-                KeyCode::Backspace => self.tangerine.input.backspace(),
-                KeyCode::Delete
-                    if k.modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.tangerine.input.delete_word_forward();
-                }
-                KeyCode::Delete => self.tangerine.input.delete(),
-                KeyCode::Left
-                    if k.modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.tangerine.input.word_left();
-                }
-                KeyCode::Right
-                    if k.modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.tangerine.input.word_right();
-                }
-                KeyCode::Left => self.tangerine.input.left(),
-                KeyCode::Right => self.tangerine.input.right(),
-                KeyCode::Home => self.tangerine.input.home(),
-                KeyCode::End => self.tangerine.input.end(),
-                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.tangerine.input.clear();
-                }
-                KeyCode::Char('w' | 'h') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.tangerine.input.delete_word();
-                }
-                KeyCode::Char('d')
-                    if k.modifiers.contains(KeyModifiers::ALT)
-                        && !k.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    self.tangerine.input.delete_word_forward();
-                }
-                KeyCode::Char('b')
-                    if k.modifiers.contains(KeyModifiers::ALT)
-                        && !k.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    self.tangerine.input.word_left();
-                }
-                KeyCode::Char('f')
-                    if k.modifiers.contains(KeyModifiers::ALT)
-                        && !k.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    self.tangerine.input.word_right();
-                }
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if self.tangerine.streaming {
-                        self.cancel_tangerine();
-                    } else {
-                        self.tangerine.input.clear();
-                    }
-                }
-                KeyCode::Char(c)
-                    if !k
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    self.tangerine.input.insert(c);
-                }
-                _ => {}
             }
             return;
         }
@@ -1887,8 +1717,7 @@ impl ChannelApp {
                 match self.focus {
                     Focus::Main => self.main_input.clear(),
                     Focus::Thread => self.thread_input.clear(),
-                    Focus::Tangerine => self.tangerine.input.clear(),
-                    Focus::Vim | Focus::Dispatch => {}
+                    Focus::Dispatch => {}
                 }
             }
             return;
@@ -1920,7 +1749,7 @@ impl ChannelApp {
         if key_matches(self.keys.threads, k) {
             if self.thread_switcher.open {
                 self.thread_switcher.close();
-            } else if !self.threads_blocked_by_vim() {
+            } else {
                 self.thread_switcher.open_fresh();
             }
             return;
@@ -2033,31 +1862,22 @@ impl ChannelApp {
                     self.focus = Focus::Main;
                 }
             }
-            KeyCode::Tab if self.vim.is_some() => {
-                self.focus = Focus::Vim;
-            }
             KeyCode::Tab if self.open_thread.is_some() => {
                 self.focus = match self.focus {
                     Focus::Main => Focus::Thread,
                     Focus::Thread => Focus::Main,
-                    Focus::Vim | Focus::Tangerine | Focus::Dispatch => Focus::Main,
+                    Focus::Dispatch => Focus::Main,
                 };
             }
             KeyCode::PageUp => match self.focus {
                 Focus::Main => self.main_scroll_up = self.main_scroll_up.saturating_add(8),
                 Focus::Thread => self.thread_scroll_up = self.thread_scroll_up.saturating_add(8),
-                Focus::Tangerine => {
-                    self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_add(4)
-                }
-                Focus::Vim | Focus::Dispatch => {}
+                Focus::Dispatch => {}
             },
             KeyCode::PageDown => match self.focus {
                 Focus::Main => self.main_scroll_up = self.main_scroll_up.saturating_sub(8),
                 Focus::Thread => self.thread_scroll_up = self.thread_scroll_up.saturating_sub(8),
-                Focus::Tangerine => {
-                    self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_sub(4)
-                }
-                Focus::Vim | Focus::Dispatch => {}
+                Focus::Dispatch => {}
             },
             KeyCode::Up if matches!(self.focus, Focus::Main | Focus::Thread) => {
                 self.on_up_arrow();
@@ -2119,7 +1939,7 @@ impl ChannelApp {
                 match self.focus {
                     Focus::Main => self.main_to_thread = false,
                     Focus::Thread => self.thread_also_main = false,
-                    Focus::Vim | Focus::Tangerine | Focus::Dispatch => {}
+                    Focus::Dispatch => {}
                 }
             }
             KeyCode::Char('w' | 'h') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2150,7 +1970,6 @@ impl ChannelApp {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && self.focus == Focus::Main
-                    && self.vim.is_none()
                     && self.main_input.text == ">>"
                     && self.main_input.cursor == 2 =>
             {
@@ -2182,8 +2001,20 @@ impl ChannelApp {
     }
 
     pub(super) fn cycle_permissions(&mut self) {
-        self.state.permission_policy = self.state.permission_policy.next();
-        self.save();
+        let next = self.state.permission_policy.next();
+        let approved = self.apply_permission_policy(next);
+        if approved > 0 {
+            let plural = if approved == 1 { "" } else { "s" };
+            let scope = if next == PermissionPolicy::Yolo {
+                " (writer only)"
+            } else {
+                ""
+            };
+            self.say(format!(
+                "Mode → {}{scope} · auto-approved {approved} pending prompt{plural}",
+                next.as_str()
+            ));
+        }
     }
 
     pub(super) fn on_up_arrow(&mut self) {
@@ -2258,9 +2089,8 @@ impl ChannelApp {
 
     pub(super) fn active_input(&mut self) -> &mut TextInput {
         match self.focus {
-            Focus::Main | Focus::Vim | Focus::Dispatch => &mut self.main_input,
+            Focus::Main | Focus::Dispatch => &mut self.main_input,
             Focus::Thread => &mut self.thread_input,
-            Focus::Tangerine => &mut self.tangerine.input,
         }
     }
 
@@ -2270,11 +2100,8 @@ impl ChannelApp {
                 self.thread_also_main = true;
                 self.submit_current(true);
             }
-            Focus::Vim | Focus::Tangerine | Focus::Dispatch => {}
+            Focus::Dispatch => {}
             Focus::Main => {
-                if self.threads_blocked_by_vim() {
-                    return;
-                }
                 // Start a thread on the latest main message with the typed text.
                 let text = self.main_input.take();
                 let text = text.trim().to_string();
@@ -2324,9 +2151,6 @@ impl ChannelApp {
                     text.strip_prefix(">> ").map(str::trim)
                 };
                 if let Some(body) = diverted {
-                    if self.threads_blocked_by_vim() {
-                        return;
-                    }
                     if body.is_empty() {
                         return;
                     }
@@ -2345,7 +2169,7 @@ impl ChannelApp {
                 self.main_scroll_up = 0;
                 self.send_user_message(&text, None, false);
             }
-            Focus::Vim | Focus::Tangerine | Focus::Dispatch => {}
+            Focus::Dispatch => {}
             Focus::Thread => {
                 let Some(root_id) = self.open_thread else {
                     self.focus = Focus::Main;
@@ -2431,7 +2255,7 @@ impl ChannelApp {
                 self.thread_scroll_up = 0;
                 self.steer_user_message(text, Some(root_id), also);
             }
-            Focus::Vim | Focus::Tangerine | Focus::Dispatch => {}
+            Focus::Dispatch => {}
         }
     }
 

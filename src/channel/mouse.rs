@@ -32,10 +32,6 @@ impl ChannelApp {
                 {
                     self.question_ui.scroll = self.question_ui.scroll.saturating_sub(3);
                     self.question_ui.manual_scroll = true;
-                } else if self.tangerine.open
-                    && self.tangerine.rect.is_some_and(|r| r.contains(pos))
-                {
-                    self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_add(3);
                 } else if self.areas.thread_msgs.is_some_and(|r| r.contains(pos)) {
                     self.thread_scroll_up = self.thread_scroll_up.saturating_add(3);
                 } else {
@@ -70,10 +66,6 @@ impl ChannelApp {
                 {
                     self.question_ui.scroll = self.question_ui.scroll.saturating_add(3);
                     self.question_ui.manual_scroll = true;
-                } else if self.tangerine.open
-                    && self.tangerine.rect.is_some_and(|r| r.contains(pos))
-                {
-                    self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_sub(3);
                 } else if self.areas.thread_msgs.is_some_and(|r| r.contains(pos)) {
                     self.thread_scroll_up = self.thread_scroll_up.saturating_sub(3);
                 } else {
@@ -246,9 +238,6 @@ impl ChannelApp {
                     .iter()
                     .find(|(r, _)| r.contains(pos))
                 {
-                    if self.vim.is_some() {
-                        self.close_vim();
-                    }
                     self.open_thread = Some(root_id);
                     self.focus = Focus::Thread;
                     self.thread_scroll_up = 0;
@@ -353,9 +342,6 @@ impl ChannelApp {
                     self.live_strip_hits.iter().find(|(r, _)| r.contains(pos))
                 {
                     if let Some(root_id) = maybe_root {
-                        if self.vim.is_some() {
-                            self.close_vim();
-                        }
                         self.open_thread = Some(root_id);
                         self.focus = Focus::Thread;
                         self.thread_scroll_up = 0;
@@ -370,30 +356,6 @@ impl ChannelApp {
                         self.post_thread_outcome(root);
                     }
                     return;
-                }
-                if self.vim_close_hit.is_some_and(|r| r.contains(pos)) {
-                    self.close_vim();
-                    return;
-                }
-                if self.vim_tangerine_hit.is_some_and(|r| r.contains(pos)) {
-                    if self.tangerine.open {
-                        self.tangerine.open = false;
-                        self.focus = Focus::Vim;
-                    } else {
-                        self.open_tangerine();
-                    }
-                    return;
-                }
-                if self.tangerine.open {
-                    if self.tangerine.promote_hit.is_some_and(|r| r.contains(pos)) {
-                        self.promote_tangerine_to_main(None);
-                        return;
-                    }
-                    if self.tangerine.rect.is_some_and(|r| r.contains(pos)) {
-                        self.focus = Focus::Tangerine;
-                        return;
-                    }
-                    self.tangerine.open = false;
                 }
                 if self.thread_close_hit.is_some_and(|r| r.contains(pos)) {
                     self.open_thread = None;
@@ -441,13 +403,7 @@ impl ChannelApp {
                     self.thread_scroll_up = 0;
                     return;
                 }
-                if self.areas.vim_body.is_some_and(|r| r.contains(pos))
-                    || self.areas.vim_header.is_some_and(|r| r.contains(pos))
-                {
-                    if self.vim.is_some() {
-                        self.focus = Focus::Vim;
-                    }
-                } else if self.areas.thread_input.is_some_and(|r| r.contains(pos))
+                if self.areas.thread_input.is_some_and(|r| r.contains(pos))
                     || self.areas.thread_msgs.is_some_and(|r| r.contains(pos))
                 {
                     if self.open_thread.is_some() {

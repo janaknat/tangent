@@ -83,7 +83,7 @@ fn shift_tab_cycles_permission_mode_and_custom_channel_keys_work() {
 
     app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
     assert_eq!(app.state.permission_policy, PermissionPolicy::Yolo);
-    assert!(status_row(&mut app).contains("mode: yolo (S-Tab)"));
+    assert!(status_row(&mut app).contains("mode: yolo (writer only) (S-Tab)"));
 
     app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     assert_eq!(app.state.permission_policy, PermissionPolicy::AcceptEdits);

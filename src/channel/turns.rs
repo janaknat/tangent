@@ -138,8 +138,8 @@ pub(super) fn start_turn_in(
     state: &mut ChannelState,
     running: &mut BTreeMap<String, RunningTurn>,
     turn: PendingTurn,
-    editor_ctx: &str,
     always_allowed_tools: &HashMap<String, HashSet<String>>,
+    live_policy: &LivePolicy,
     tx: Sender<(String, RunnerEvent)>,
 ) -> std::result::Result<(), String> {
     let Some(member) = state.members.get(&turn.member).cloned() else {
@@ -163,10 +163,7 @@ pub(super) fn start_turn_in(
     } else {
         provider.to_string()
     };
-    let mut prompt = state.build_turn_prompt(&turn.member, turn.thread_root, turn.up_to_msg_id);
-    if !editor_ctx.is_empty() && !prompt.starts_with('/') {
-        prompt = format!("{editor_ctx}{prompt}");
-    }
+    let prompt = state.build_turn_prompt(&turn.member, turn.thread_root, turn.up_to_msg_id);
     if prompt.trim().is_empty() {
         return Ok(());
     }
@@ -188,11 +185,7 @@ pub(super) fn start_turn_in(
         && session_id.is_some()
         && !prompt.starts_with('/')
     {
-        let mut fp =
-            state.build_turn_prompt_fresh(&turn.member, turn.thread_root, turn.up_to_msg_id);
-        if !editor_ctx.is_empty() && !fp.starts_with('/') {
-            fp = format!("{editor_ctx}{fp}");
-        }
+        let fp = state.build_turn_prompt_fresh(&turn.member, turn.thread_root, turn.up_to_msg_id);
         (!fp.trim().is_empty()).then_some(fp)
     } else {
         None
@@ -226,6 +219,7 @@ pub(super) fn start_turn_in(
         fork_session,
         can_write,
         permission_policy: state.permission_policy,
+        live_policy: Some(live_policy.clone()),
         always_allowed_tools: member_always,
         prompt,
         fresh_prompt,
@@ -440,8 +434,8 @@ impl ChannelApp {
                     &mut slot.state,
                     &mut slot.running,
                     turn,
-                    "",
                     &slot.always_allowed_tools,
+                    &slot.live_policy,
                     tx,
                 ) {
                     err_note = Some(e);
@@ -458,14 +452,13 @@ impl ChannelApp {
     }
 
     pub(super) fn start_turn(&mut self, turn: PendingTurn) {
-        let editor_ctx = self.editor_context_prefix();
         let tx = self.bg_tx.clone();
         if let Err(e) = start_turn_in(
             &mut self.state,
             &mut self.running,
             turn,
-            &editor_ctx,
             &self.always_allowed_tools,
+            &self.live_policy,
             tx,
         ) {
             self.say(e);

@@ -237,7 +237,7 @@ impl ChannelApp {
         }
 
         // Reserve room for the Threads section at the bottom when height allows.
-        let threads = self.state.threaded_roots();
+        let threads = self.cached_threaded_roots().to_vec();
         let reserve_threads: u16 = if area.height >= 12 {
             let wanted = if threads.is_empty() {
                 4

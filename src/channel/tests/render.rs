@@ -487,6 +487,10 @@ fn header_omits_threads_and_hud_footer_keeps_default_and_mode_aligned_and_dnd_ti
 
     app.state.permission_policy = PermissionPolicy::Yolo;
     let (_, footer_yolo) = draw_rows(&mut app, &mut term);
+    assert!(
+        footer_yolo.contains("default: @gemini | mode: yolo (writer only) (S-Tab)"),
+        "footer: {footer_yolo}"
+    );
     assert_eq!(
         col_of(&footer_yolo, "default: @gemini"),
         Some(def_col_accept)

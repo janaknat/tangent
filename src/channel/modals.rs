@@ -216,7 +216,7 @@ impl ChannelApp {
         let sel = self.slash_sel.min(n.saturating_sub(1));
         self.slash_sel = sel;
         let anchor = match sp.focus {
-            Focus::Main | Focus::Vim | Focus::Tangerine | Focus::Dispatch => self.areas.main_input,
+            Focus::Main | Focus::Dispatch => self.areas.main_input,
             Focus::Thread => self.areas.thread_input.unwrap_or(self.areas.main_input),
         };
         let max_vis = 14usize.min(anchor.y.saturating_sub(area.y + 2) as usize);
@@ -311,7 +311,7 @@ impl ChannelApp {
         let sel = self.mention_sel.min(p.options.len().saturating_sub(1));
         self.mention_sel = sel;
         let anchor = match p.focus {
-            Focus::Main | Focus::Vim | Focus::Tangerine | Focus::Dispatch => self.areas.main_input,
+            Focus::Main | Focus::Dispatch => self.areas.main_input,
             Focus::Thread => self.areas.thread_input.unwrap_or(self.areas.main_input),
         };
         let w = 50.min(anchor.width.max(26)).min(area.width);

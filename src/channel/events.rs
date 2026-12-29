@@ -234,6 +234,7 @@ pub(super) fn apply_runner_event(
                         tokens: tokens.unwrap_or(0),
                     });
                 }
+                state.bump_trace_rev();
             }
             out.stream_dirty = true;
         }
@@ -318,6 +319,7 @@ pub(super) fn apply_runner_event(
                         }));
                     }
                 }
+                state.bump_trace_rev();
             }
             if let Some(r) = running.get_mut(&member) {
                 r.tool = Some(active_label);
@@ -446,6 +448,7 @@ pub(super) fn apply_runner_event(
                         }));
                     }
                 }
+                state.bump_trace_rev();
             }
             if let Some(r) = running.get_mut(&member) {
                 r.tool = still_in_parent;
@@ -476,6 +479,7 @@ pub(super) fn apply_runner_event(
                 if !dup {
                     m.steps.push(TraceStep::Plan { replace, entries });
                 }
+                state.bump_trace_rev();
             }
             out.save_now = true;
         }
@@ -568,6 +572,9 @@ pub(super) fn apply_runner_event(
                 }
                 m.text = m.text.trim().to_string();
                 reply_text = m.text.clone();
+                if !m.steps.is_empty() {
+                    state.bump_trace_rev();
+                }
             }
             // Note: intentionally do NOT advance `m.last_seen_id = max(msg_id)` here!
             // `mark_briefed` already advances `last_seen_id` to `up_to_msg_id` when
@@ -621,7 +628,7 @@ pub(super) fn apply_runner_event(
 }
 
 impl ChannelApp {
-    pub(super) fn drain_runner(&mut self) {
+    pub(super) fn drain_runner(&mut self) -> bool {
         let mut events: Vec<(String, RunnerEvent)> = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             events.push((self.state.id.clone(), ev));
@@ -630,7 +637,7 @@ impl ChannelApp {
             events.push(pair);
         }
         if events.is_empty() {
-            return;
+            return false;
         }
         let mut need_pump = false;
         let stream_checkpoint_due = self.last_stream_save.elapsed() >= STREAM_SAVE_EVERY;
@@ -715,5 +722,6 @@ impl ChannelApp {
         if need_pump {
             self.pump_all_queues();
         }
+        true
     }
 }

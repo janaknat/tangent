@@ -71,6 +71,10 @@ impl DispatchItem {
         matches!(self.kind, DispatchKind::Permission(_))
     }
 
+    pub fn is_read_only_permission(&self) -> bool {
+        matches!(&self.kind, DispatchKind::Permission(r) if !r.can_write)
+    }
+
     pub fn is_question(&self) -> bool {
         matches!(self.kind, DispatchKind::Question(_))
     }

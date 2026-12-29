@@ -264,7 +264,7 @@ kind = "claude"
 command = ["$WORK/bin/fake-claude"]
 
 [channel.members.agy]
-kind = "agy"
+kind = "gemini"
 command = ["$WORK/bin/fake-agy"]
 EOF
 
@@ -307,8 +307,8 @@ key C-u
 key '/'
 expect "/ commands" "typing / opens slash-command autocomplete popup"
 expect "/new" "slash popup lists /new"
-key 'sh'
-expect "/sh" "slash popup filters to /sh while typing"
+key 'hop'
+expect "/hops" "slash popup filters to /hops while typing"
 key Escape
 key C-u
 
@@ -412,58 +412,14 @@ key '<< send back to channel' Enter
 expect "thread #" "<< prefix in channel thread sends to main channel too"
 key Escape
 
-# Vim only runs inside /sh now (the standalone /vim command was removed).
-key '/sh' Enter
-expect "sh · " "/sh opens the shell pane for Vim"
-key 'vim Cargo.toml' Enter
-expect "vim · Cargo.toml:" "vim inside /sh shows live file:line header"
-expect "✦ Tangerine" "Vim pane shows Tangerine hover trigger"
-key 'g' 'g'
-expect "vim · Cargo.toml:1" "Vim cursor resets to line 1 cleanly"
-T send-keys -t s C-\\
-sleep 0.2
-key 't'
-expect "✦ Tangerine · Cargo.toml:1" "C-\\ t opens inline Tangerine panel pushing lower Vim lines down"
-key 'explain this crate' Enter
-expect "vim_ctx=True" "Tangerine warm Haiku worker receives full-file & cursor context"
-expect "→ main (>>)" "Tangerine shows explicit [→ main (>>)] promote pill"
-key '>>' Enter
-expect "Moved Tangerine note into #tangent" ">> inside Tangerine moves note into #tangent"
-key '@agy connect the dots' Enter
-expect "tang_ctx=True" "all models in #tangent receive the Tangerine Q&A history context"
-key Tab
-key 'j'
-expect "vim · Cargo.toml:2" "Tab from #tangent focuses Vim and tracks live cursor line"
-key Tab
-key '/threads' Enter
-expect "Side threads are disabled while the shell pane is open" "side threads cannot be opened from main while Vim is open"
-key Tab
-key ':q!' Enter
-expect "sh · " "exiting Vim returns to the shell pane"
-key 'exit' Enter
-expect "Shell session closed" "exiting the shell closes the pane cleanly"
-
-key '/sh' Enter
-expect "sh · " "/sh opens wide interactive shell pane with live cwd header"
-key 'ls /nonexistent-tangent-smoke-path' Enter
-expect "✗ exit" "non-zero shell command lights up subtle failure badge"
-key C-t
-expect "Enter: explain exit" "Ctrl-T opens Tangerine with one-Enter diagnosis of failed command"
-key Enter
-expect "vim_ctx=True" "Tangerine receives live shell context & command blocks"
-key Escape
-key 'vi Cargo.toml' Enter
-expect "vim · Cargo.toml:" "running vi inside /sh transparently attaches the Vim context hook"
-key ':q!' Enter
-expect "sh · " "exiting vi inside /sh returns cleanly to the shell pane"
-key 'exit' Enter
-expect "Shell session closed" "exiting bash closes the shell pane cleanly"
+key '/hops 5' Enter
+expect "Auto-handoff limit → 5 hops" "/hops updates auto-handoff limit live"
 key 'C-q'
 sleep 0.6
 
 start "-c"
-expect "from Tangerine (Cargo.toml:" "tangent -c resumes previous channel history"
 expect "worker ✎" "tangent -c restores added member and writer"
+expect "Auto-handoff limit → 5 hops" "tangent -c resumes previous channel history"
 key 'C-q'
 sleep 0.5
 exit $fail

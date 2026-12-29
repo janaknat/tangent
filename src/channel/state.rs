@@ -30,6 +30,22 @@ impl PermissionPolicy {
         }
     }
 
+    pub fn as_u8(self) -> u8 {
+        match self {
+            PermissionPolicy::AcceptEdits => 0,
+            PermissionPolicy::Auto => 1,
+            PermissionPolicy::Yolo => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> PermissionPolicy {
+        match v {
+            1 => PermissionPolicy::Auto,
+            2 => PermissionPolicy::Yolo,
+            _ => PermissionPolicy::AcceptEdits,
+        }
+    }
+
     pub fn next(self) -> PermissionPolicy {
         match self {
             PermissionPolicy::AcceptEdits => PermissionPolicy::Auto,
@@ -47,6 +63,28 @@ impl PermissionPolicy {
             "yolo" | "bypass" | "skip" | "allow-all" => Some(PermissionPolicy::Yolo),
             _ => None,
         }
+    }
+}
+
+/// Thread-safe handle to a channel's current [`PermissionPolicy`] shared with
+/// already-running agent turns so mode changes apply immediately mid-turn.
+#[derive(Debug, Clone)]
+pub struct LivePolicy(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl LivePolicy {
+    pub fn new(policy: PermissionPolicy) -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            policy.as_u8(),
+        )))
+    }
+
+    pub fn get(&self) -> PermissionPolicy {
+        PermissionPolicy::from_u8(self.0.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub fn set(&self, policy: PermissionPolicy) {
+        self.0
+            .store(policy.as_u8(), std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -114,6 +152,30 @@ impl MemberState {
         let pct =
             (self.context_used.saturating_mul(100) + self.context_limit / 2) / self.context_limit;
         Some(pct.min(100) as u8)
+    }
+}
+
+thread_local! {
+    /// Set during `ChannelStore::save` so `<id>.json` omits bulky tool traces
+    /// (which are persisted separately in `<id>.traces.json` only when changed)
+    /// without cloning `ChannelState`.
+    static SKIP_STEPS_SER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn skip_steps_ser(steps: &[TraceStep]) -> bool {
+    steps.is_empty() || SKIP_STEPS_SER.with(std::cell::Cell::get)
+}
+
+struct SkipStepsGuard;
+impl SkipStepsGuard {
+    fn enter() -> Self {
+        SKIP_STEPS_SER.with(|c| c.set(true));
+        SkipStepsGuard
+    }
+}
+impl Drop for SkipStepsGuard {
+    fn drop(&mut self) {
+        SKIP_STEPS_SER.with(|c| c.set(false));
     }
 }
 
@@ -271,7 +333,7 @@ pub struct Message {
     #[serde(default)]
     pub streaming: bool,
     /// Chronological intermediate steps (thinking + tools) for full trace display.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "skip_steps_ser")]
     pub steps: Vec<TraceStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<TurnStats>,
@@ -369,6 +431,14 @@ pub struct ChannelState {
     /// True if a turn was cut off mid-stream by a crash or reboot.
     #[serde(default)]
     pub interrupted: bool,
+    /// Bumped whenever any message's `steps` change so `ChannelStore::save`
+    /// only rewrites `<id>.traces.json` when tool traces actually changed.
+    #[serde(skip)]
+    pub trace_rev: u64,
+    /// Bumped whenever messages are added or mutated so UI render caches
+    /// (`reply_counts`, `threaded_roots`) skip full scans on unchanged frames.
+    #[serde(skip)]
+    pub msg_rev: u64,
 }
 
 /// Globally diverse pool of mathematicians, scientists, and computer
@@ -475,6 +545,8 @@ impl ChannelState {
             queued_inputs: Vec::new(),
             last_read_msg_id: 0,
             interrupted: false,
+            trace_rev: 0,
+            msg_rev: 0,
         }
     }
 
@@ -878,6 +950,7 @@ impl ChannelState {
             posted_from: None,
             rev: 0,
         });
+        self.msg_rev = self.msg_rev.wrapping_add(1);
         id
     }
 
@@ -947,7 +1020,7 @@ impl ChannelState {
             PermissionPolicy::AcceptEdits => "edits auto-approved, commands prompt in #tangent",
             PermissionPolicy::Auto => "safe commands auto-approved by CLI auto mode",
             PermissionPolicy::Yolo => {
-                "all tool permissions auto-approved (--dangerously-skip-permissions)"
+                "all writer tool permissions auto-approved; read-only seats still prompt"
             }
         };
         Ok(format!("Writer permissions: {} ({desc})", policy.as_str()))
@@ -1071,7 +1144,12 @@ impl ChannelState {
         let i = self.msg_index(id)?;
         let m = &mut self.messages[i];
         m.rev = m.rev.wrapping_add(1);
+        self.msg_rev = self.msg_rev.wrapping_add(1);
         Some(m)
+    }
+
+    pub fn bump_trace_rev(&mut self) {
+        self.trace_rev = self.trace_rev.wrapping_add(1);
     }
 
     pub fn main_messages(&self) -> Vec<&Message> {
@@ -1723,10 +1801,13 @@ fn strip_inline_code(line: &str) -> String {
     out
 }
 
-/// Persists channels under `$XDG_STATE_HOME/tangent/channels/<id>.json`.
+/// Persists channels under `$XDG_STATE_HOME/tangent/channels/<id>.json`
+/// with bulky tool traces split into `<id>.traces.json` so streaming saves
+/// rewrite only the lightweight message/metadata file unless traces changed.
 #[derive(Debug, Clone)]
 pub struct ChannelStore {
     dir: PathBuf,
+    saved_trace_revs: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
 }
 
 /// Lightweight metadata for an archived channel in the switcher modal,
@@ -1835,7 +1916,12 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 
 impl ChannelStore {
     pub fn at(dir: PathBuf) -> ChannelStore {
-        ChannelStore { dir }
+        ChannelStore {
+            dir,
+            saved_trace_revs: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+        }
     }
 
     pub fn locate() -> Result<ChannelStore> {
@@ -1850,17 +1936,62 @@ impl ChannelStore {
         Ok(self.dir.join(format!("{id}.json")))
     }
 
+    fn traces_path(&self, id: &str) -> Result<PathBuf> {
+        if !valid_key(id) {
+            bail!("invalid channel ID {id:?}");
+        }
+        Ok(self.dir.join(format!("{id}.traces.json")))
+    }
+
     pub fn save(&self, state: &ChannelState) -> Result<()> {
         let path = self.path(&state.id)?;
         create_private_dir_all(&self.dir)?;
+        let bytes = {
+            let _guard = SkipStepsGuard::enter();
+            serde_json::to_vec(state)?
+        };
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        write_private_file(&tmp, &serde_json::to_vec_pretty(state)?)?;
+        write_private_file(&tmp, &bytes)?;
         std::fs::rename(&tmp, &path)?;
+
+        let has_traces = state.messages.iter().any(|m| !m.steps.is_empty());
+        let last_saved = self
+            .saved_trace_revs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&state.id).copied());
+        let traces_path = self.traces_path(&state.id)?;
+        let need_trace_write =
+            last_saved != Some(state.trace_rev) || (has_traces && !traces_path.exists());
+        if need_trace_write {
+            if has_traces {
+                let traces: BTreeMap<u64, &[TraceStep]> = state
+                    .messages
+                    .iter()
+                    .filter(|m| !m.steps.is_empty())
+                    .map(|m| (m.id, m.steps.as_slice()))
+                    .collect();
+                let ttmp = traces_path.with_extension(format!("tmp-{}", std::process::id()));
+                write_private_file(&ttmp, &serde_json::to_vec(&traces)?)?;
+                std::fs::rename(&ttmp, &traces_path)?;
+            } else if traces_path.exists() {
+                let _ = std::fs::remove_file(&traces_path);
+            }
+            if let Ok(mut m) = self.saved_trace_revs.lock() {
+                m.insert(state.id.clone(), state.trace_rev);
+            }
+        }
         Ok(())
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
         let path = self.path(id)?;
+        if let Ok(tp) = self.traces_path(id) {
+            let _ = std::fs::remove_file(tp);
+        }
+        if let Ok(mut m) = self.saved_trace_revs.lock() {
+            m.remove(id);
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1868,8 +1999,8 @@ impl ChannelStore {
         }
     }
 
-    /// Channel `.json` paths in `self.dir` (excluding `workspace.json` and any
-    /// filename stem listed in `skip_ids`).
+    /// Channel `.json` paths in `self.dir` (excluding `workspace.json`,
+    /// `*.traces.json`, and any filename stem listed in `skip_ids`).
     fn channel_files(&self, skip_ids: &[String]) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -1878,8 +2009,10 @@ impl ChannelStore {
             .flatten()
             .map(|e| e.path())
             .filter(|path| {
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if path.extension().and_then(|e| e.to_str()) != Some("json")
-                    || path.file_name().and_then(|s| s.to_str()) == Some("workspace.json")
+                    || fname == "workspace.json"
+                    || fname.ends_with(".traces.json")
                 {
                     return false;
                 }
@@ -1947,6 +2080,24 @@ impl ChannelStore {
         let b = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         let mut st: ChannelState =
             serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?;
+        let mut loaded_split_traces = false;
+        if let Ok(tpath) = self.traces_path(id)
+            && tpath.exists()
+            && let Ok(tb) = std::fs::read(&tpath)
+            && let Ok(mut traces) = serde_json::from_slice::<BTreeMap<u64, Vec<TraceStep>>>(&tb)
+        {
+            loaded_split_traces = true;
+            for m in &mut st.messages {
+                if m.steps.is_empty()
+                    && let Some(steps) = traces.remove(&m.id)
+                {
+                    m.steps = steps;
+                }
+            }
+        }
+        if loaded_split_traces && let Ok(mut m) = self.saved_trace_revs.lock() {
+            m.insert(st.id.clone(), st.trace_rev);
+        }
         for m in &mut st.messages {
             if m.streaming {
                 m.streaming = false;
@@ -2532,5 +2683,48 @@ mod tests {
         assert!(prompt.contains("[tangent channel briefing]"), "{prompt}");
         assert!(prompt.contains("[you]: @claude hi"), "{prompt}");
         assert!(!prompt.contains("/usage"), "{prompt}");
+    }
+
+    #[test]
+    fn split_trace_storage_round_trips_and_skips_unchanged_trace_writes() {
+        let dir = std::env::temp_dir().join(format!("tangent-split-traces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChannelStore::at(dir.clone());
+        let mut st = ChannelState::from_config(&ChannelConfig::default());
+        let id = st.push_message("claude", "✎", "Done.", None, false, false);
+        st.get_msg_mut(id).unwrap().steps.push(TraceStep::Thinking {
+            text: "deep analysis".into(),
+            tokens: 42,
+        });
+        st.bump_trace_rev();
+        store.save(&st).unwrap();
+
+        let main_json = std::fs::read_to_string(dir.join(format!("{}.json", st.id))).unwrap();
+        let traces_path = dir.join(format!("{}.traces.json", st.id));
+        assert!(
+            !main_json.contains("deep analysis"),
+            "main channel JSON must not embed bulky traces"
+        );
+        assert!(traces_path.exists());
+
+        // Subsequent save with unchanged trace_rev skips rewriting traces file.
+        let before_mtime = std::fs::metadata(&traces_path).unwrap().modified().unwrap();
+        st.draft = "typing".into();
+        store.save(&st).unwrap();
+        assert_eq!(
+            std::fs::metadata(&traces_path).unwrap().modified().unwrap(),
+            before_mtime
+        );
+
+        // Reload re-attaches traces cleanly and archived summaries ignore .traces.json.
+        let loaded = store.load(&st.id).unwrap();
+        assert_eq!(loaded.get_msg(id).unwrap().steps.len(), 1);
+        let summaries = store.list_archived_summaries(&[]).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, st.id);
+
+        store.delete(&st.id).unwrap();
+        assert!(!traces_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -487,6 +487,7 @@ impl ChannelApp {
                 &mut self.always_allowed_tools,
                 next.always_allowed_tools,
             ),
+            live_policy: std::mem::replace(&mut self.live_policy, next.live_policy),
             expanded_traces: std::mem::replace(&mut self.expanded_traces, next.expanded_traces),
             last_done: None,
         };
@@ -571,6 +572,7 @@ impl ChannelApp {
                 self.perm_queue = next.perm_queue;
                 self.question_queue = next.question_queue;
                 self.always_allowed_tools = next.always_allowed_tools;
+                self.live_policy = next.live_policy;
                 self.expanded_traces = next.expanded_traces;
                 self.perm_scroll = 0;
                 self.question_ui.reset_all();
@@ -589,6 +591,7 @@ impl ChannelApp {
             self.perm_queue.clear();
             self.question_queue.clear();
             self.always_allowed_tools.clear();
+            self.live_policy = LivePolicy::new(self.state.permission_policy);
             self.expanded_traces.clear();
             self.question_ui.reset_all();
         }

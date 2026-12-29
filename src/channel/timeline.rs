@@ -301,6 +301,7 @@ impl ChannelApp {
         if area.height == 0 || area.width < 6 {
             return;
         }
+        let reply_counts = self.cached_reply_counts().clone();
         let msgs = self.state.main_messages();
         let now_s = crate::util::now();
         let content_w = area.width.saturating_sub(3).max(1) as usize;
@@ -318,7 +319,6 @@ impl ChannelApp {
             self.main_bodies.ensure(m, expanded, accent, &style);
         }
         self.main_bodies.end();
-        let reply_counts = self.state.reply_counts();
         let mut rendered: Vec<RenderedMsg> = Vec::with_capacity(msgs.len());
 
         for m in &msgs {
@@ -388,7 +388,7 @@ impl ChannelApp {
             } else {
                 Cow::Borrowed(body.text.as_slice())
             };
-            let clickable = self.vim.is_none() && m.author != "system" && !m.streaming;
+            let clickable = m.author != "system" && !m.streaming;
             rendered.push(RenderedMsg {
                 target: m.thread_root.unwrap_or(m.id),
                 msg_id: Some(m.id),
@@ -824,10 +824,17 @@ impl ChannelApp {
         }
         // Every row is wrapped here with an optional per-author color rail, so
         // the row count is exact and the newest reply is always reachable.
+        // Reference cached trace/body lines by `(msg_id, idx)` instead of
+        // cloning every off-screen line before viewport clipping.
+        enum ThreadRowLine {
+            Owned(Line<'static>),
+            Trace { msg_id: u64, idx: usize },
+            Text { msg_id: u64, idx: usize },
+        }
         let full_w = area.width as usize;
         let content_w = area.width.saturating_sub(2).max(1) as usize;
         // (line, rail colour, row flags)
-        let mut rows: Vec<(Line<'static>, Option<Color>, ThreadRow)> = Vec::new();
+        let mut rows: Vec<(ThreadRowLine, Option<Color>, ThreadRow)> = Vec::new();
         // Expanded traces, for the sticky collapse pill:
         // (msg id, author, colour, trace start row, trace end row, summary).
         let mut blocks: Vec<(u64, String, Color, usize, usize, String)> = Vec::new();
@@ -842,21 +849,29 @@ impl ChannelApp {
                 content_w,
                 "",
             ) {
-                rows.push((line, Some(rcolor), ThreadRow::default()));
+                rows.push((
+                    ThreadRowLine::Owned(line),
+                    Some(rcolor),
+                    ThreadRow::default(),
+                ));
             }
             let quote_style = Style::default()
                 .fg(Color::Gray)
                 .add_modifier(Modifier::ITALIC);
             for raw in root.text.lines() {
                 for line in wrap_styled_spans(vec![(raw.to_string(), quote_style)], content_w, "") {
-                    rows.push((line, Some(rcolor), ThreadRow::default()));
+                    rows.push((
+                        ThreadRowLine::Owned(line),
+                        Some(rcolor),
+                        ThreadRow::default(),
+                    ));
                 }
             }
             rows.push((
-                Line::from(Span::styled(
+                ThreadRowLine::Owned(Line::from(Span::styled(
                     "─".repeat(full_w),
                     Style::default().fg(Color::DarkGray),
-                )),
+                ))),
                 None,
                 ThreadRow::default(),
             ));
@@ -871,7 +886,7 @@ impl ChannelApp {
                 full_w,
                 "",
             ) {
-                rows.push((line, None, ThreadRow::default()));
+                rows.push((ThreadRowLine::Owned(line), None, ThreadRow::default()));
             }
         }
         let spin = SPINNER[self.spinner_tick % SPINNER.len()];
@@ -939,7 +954,7 @@ impl ChannelApp {
                 .map(|s| (s.content.into_owned(), s.style))
                 .collect();
             for line in wrap_styled_spans(head, content_w, "") {
-                rows.push((line, Some(color), flags));
+                rows.push((ThreadRowLine::Owned(line), Some(color), flags));
             }
             let trace_expanded = self.tools_expanded ^ self.expanded_traces.contains(&m.id);
             if !body.trace.is_empty() {
@@ -949,13 +964,17 @@ impl ChannelApp {
                     ..flags
                 };
                 // Expanded: only the leading `▾ … · hide` row collapses it.
-                for (i, line) in body.trace.iter().enumerate() {
-                    let row_flags = if !trace_expanded || i == 0 {
+                for idx in 0..body.trace.len() {
+                    let row_flags = if !trace_expanded || idx == 0 {
                         toggle
                     } else {
                         flags
                     };
-                    rows.push((line.clone(), Some(color), row_flags));
+                    rows.push((
+                        ThreadRowLine::Trace { msg_id: m.id, idx },
+                        Some(color),
+                        row_flags,
+                    ));
                 }
                 if trace_expanded {
                     blocks.push((
@@ -968,8 +987,12 @@ impl ChannelApp {
                     ));
                 }
             }
-            for line in &body.text {
-                rows.push((line.clone(), Some(color), flags));
+            for idx in 0..body.text.len() {
+                rows.push((
+                    ThreadRowLine::Text { msg_id: m.id, idx },
+                    Some(color),
+                    flags,
+                ));
             }
         }
         let thread_queued: Vec<&QueuedMessage> = self
@@ -980,20 +1003,23 @@ impl ChannelApp {
             .collect();
         for (qi, q) in thread_queued.iter().enumerate() {
             rows.push((
-                Line::from(Span::styled(
+                ThreadRowLine::Owned(Line::from(Span::styled(
                     if qi + 1 == thread_queued.len() {
                         "you · queued · ↑ to edit"
                     } else {
                         "you · queued"
                     },
                     Style::default().fg(TANGERINE_COLOR),
-                )),
+                ))),
                 Some(Color::DarkGray),
                 ThreadRow::default(),
             ));
             for wrapped in wrap_text(&q.text, content_w) {
                 rows.push((
-                    Line::from(Span::styled(wrapped, Style::default().fg(Color::DarkGray))),
+                    ThreadRowLine::Owned(Line::from(Span::styled(
+                        wrapped,
+                        Style::default().fg(Color::DarkGray),
+                    ))),
                     Some(Color::DarkGray),
                     ThreadRow::default(),
                 ));
@@ -1011,7 +1037,7 @@ impl ChannelApp {
         let top = max_scroll.saturating_sub(scroll_up);
 
         let buf = f.buffer_mut();
-        for (i, (line, rail_color, flags)) in rows
+        for (i, (row_line, rail_color, flags)) in rows
             .into_iter()
             .skip(top)
             .take(area.height as usize)
@@ -1025,14 +1051,31 @@ impl ChannelApp {
             if let Some(id) = flags.toggle {
                 self.trace_hits.push((row_rect, id, None));
             }
-            if let Some(color) = rail_color {
+            let target_area = if let Some(color) = rail_color {
                 buf[(area.x, y)]
                     .set_symbol(if flags.user { "▌" } else { "▎" })
                     .set_style(Style::default().fg(color));
-                let line_area = Rect::new(area.x + 2, y, area.width.saturating_sub(2), 1);
-                Paragraph::new(line).render_into(line_area, buf);
+                Rect::new(area.x + 2, y, area.width.saturating_sub(2), 1)
             } else {
-                Paragraph::new(line).render_into(row_rect, buf);
+                row_rect
+            };
+            match row_line {
+                ThreadRowLine::Owned(line) => Paragraph::new(line).render_into(target_area, buf),
+                ThreadRowLine::Trace { msg_id, idx } => {
+                    if let Some(line) = self
+                        .thread_bodies
+                        .get(msg_id)
+                        .and_then(|b| b.trace.get(idx))
+                    {
+                        Paragraph::new(line.clone()).render_into(target_area, buf);
+                    }
+                }
+                ThreadRowLine::Text { msg_id, idx } => {
+                    if let Some(line) = self.thread_bodies.get(msg_id).and_then(|b| b.text.get(idx))
+                    {
+                        Paragraph::new(line.clone()).render_into(target_area, buf);
+                    }
+                }
             }
         }
         if let Some((id, author, color, _, _, label)) = blocks

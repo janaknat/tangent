@@ -13,111 +13,8 @@ pub(super) struct LayoutAreas {
     pub(super) thread_msgs: Option<Rect>,
     pub(super) thread_input: Option<Rect>,
     pub(super) thread_footer: Option<Rect>,
-    pub(super) vim_header: Option<Rect>,
-    pub(super) vim_body: Option<Rect>,
     pub(super) divider: Option<Rect>,
     pub(super) status: Rect,
-}
-
-/// Layout when an embedded wide Vim session is open alongside `#tangent`:
-/// ~64% left (or top on narrow terminals) for Vim, ~36% right (or bottom) for chat.
-pub(super) fn compute_vim_layout(area: Rect, main_text_rows: u16) -> LayoutAreas {
-    let header = Rect::new(area.x, area.y, area.width, 1.min(area.height));
-    let status = Rect::new(
-        area.x,
-        area.bottom().saturating_sub(1),
-        area.width,
-        1.min(area.height),
-    );
-    let body_y = area.y + header.height;
-    let body_h = area.height.saturating_sub(header.height + status.height);
-    let body = Rect::new(area.x, body_y, area.width, body_h);
-    let mrows = main_text_rows.clamp(1, 5);
-
-    if body.width >= 100 {
-        let vim_w = (body.width * 64 / 100)
-            .max(52)
-            .min(body.width.saturating_sub(36));
-        let chat_w = body.width.saturating_sub(vim_w + 1);
-        let vim_col = Rect::new(body.x, body.y, vim_w, body.height);
-        let divider = Rect::new(body.x + vim_w, body.y, 1, body.height);
-        let chat_col = Rect::new(body.x + vim_w + 1, body.y, chat_w, body.height);
-
-        let vh = 1.min(vim_col.height);
-        let vim_header = Rect::new(vim_col.x, vim_col.y, vim_col.width, vh);
-        let vim_body = Rect::new(
-            vim_col.x,
-            vim_header.bottom(),
-            vim_col.width,
-            vim_col.height.saturating_sub(vh),
-        );
-
-        let max_in = chat_col
-            .height
-            .saturating_sub(2)
-            .max(2)
-            .min(chat_col.height);
-        let main_in_h = (mrows + 1).min(max_in);
-        let main_msgs = Rect::new(
-            chat_col.x,
-            chat_col.y,
-            chat_col.width,
-            chat_col.height.saturating_sub(main_in_h),
-        );
-        let main_input = Rect::new(chat_col.x, main_msgs.bottom(), chat_col.width, main_in_h);
-
-        LayoutAreas {
-            header,
-            main_msgs,
-            main_input,
-            vim_header: Some(vim_header),
-            vim_body: Some(vim_body),
-            divider: Some(divider),
-            status,
-            ..Default::default()
-        }
-    } else {
-        let vim_h = (body.height * 62 / 100)
-            .max(8)
-            .min(body.height.saturating_sub(6));
-        let chat_h = body.height.saturating_sub(vim_h);
-        let vim_row = Rect::new(body.x, body.y, body.width, vim_h);
-        let chat_row = Rect::new(body.x, body.y + vim_h, body.width, chat_h);
-
-        let vh = 1.min(vim_row.height);
-        let vim_header = Rect::new(vim_row.x, vim_row.y, vim_row.width, vh);
-        let vim_body = Rect::new(
-            vim_row.x,
-            vim_header.bottom(),
-            vim_row.width,
-            vim_row.height.saturating_sub(vh),
-        );
-
-        let max_in = chat_row
-            .height
-            .saturating_sub(2)
-            .max(2)
-            .min(chat_row.height);
-        let main_in_h = (mrows + 1).min(max_in);
-        let main_msgs = Rect::new(
-            chat_row.x,
-            chat_row.y,
-            chat_row.width,
-            chat_row.height.saturating_sub(main_in_h),
-        );
-        let main_input = Rect::new(chat_row.x, main_msgs.bottom(), chat_row.width, main_in_h);
-
-        LayoutAreas {
-            header,
-            main_msgs,
-            main_input,
-            vim_header: Some(vim_header),
-            vim_body: Some(vim_body),
-            divider: None,
-            status,
-            ..Default::default()
-        }
-    }
 }
 
 /// Focus-weighted Main ↔ Thread split: ~65% to the focused pane and ~35% to
@@ -361,14 +258,13 @@ impl ChannelApp {
 
     pub(super) fn draw(&mut self, f: &mut ratatui::Frame) {
         let area = f.area();
-        let has_vim = self.vim.is_some();
-        let has_thread = !has_vim && self.open_thread.is_some();
+        let has_thread = self.open_thread.is_some();
         let show_sidebar = self.sidebar_visible(area.width);
         let thread_focused = has_thread
             && (self.focus == Focus::Thread
                 || (self.focus == Focus::Dispatch && self.dispatch_prev_focus == Focus::Thread));
 
-        // Keep the vertical sidebar open alongside Main, Thread, and Vim so
+        // Keep the vertical sidebar open alongside Main and Thread so
         // multi-channel status stays glanceable at all times.
         let inner_area = if show_sidebar {
             let rx = SIDEBAR_WIDTH + 1;
@@ -382,12 +278,7 @@ impl ChannelApp {
             area
         };
 
-        let (main_w, thread_w) = if has_vim && inner_area.width >= 100 {
-            let vw = (inner_area.width * 64 / 100)
-                .max(52)
-                .min(inner_area.width.saturating_sub(36));
-            (inner_area.width.saturating_sub(vw + 1), 0)
-        } else if has_thread && inner_area.width >= 96 {
+        let (main_w, thread_w) = if has_thread && inner_area.width >= 96 {
             split_main_thread_widths(inner_area.width, thread_focused)
         } else {
             (inner_area.width, inner_area.width)
@@ -399,23 +290,19 @@ impl ChannelApp {
             self.main_input.cursor,
             main_w as usize,
         );
-        self.areas = if has_vim {
-            compute_vim_layout(inner_area, mwrapped.len() as u16)
-        } else {
-            let (twrapped, _, _) = wrap_input_lines(
-                3,
-                &self.thread_input.text,
-                self.thread_input.cursor,
-                thread_w as usize,
-            );
-            compute_layout(
-                inner_area,
-                has_thread,
-                thread_focused,
-                mwrapped.len() as u16,
-                twrapped.len() as u16,
-            )
-        };
+        let (twrapped, _, _) = wrap_input_lines(
+            3,
+            &self.thread_input.text,
+            self.thread_input.cursor,
+            thread_w as usize,
+        );
+        self.areas = compute_layout(
+            inner_area,
+            has_thread,
+            thread_focused,
+            mwrapped.len() as u16,
+            twrapped.len() as u16,
+        );
         self.areas.header = Rect::new(area.x, area.y, area.width, 1.min(area.height));
         self.areas.status = Rect::new(
             area.x,
@@ -446,10 +333,6 @@ impl ChannelApp {
         self.thread_switcher.hits.clear();
         self.thread_post_hit = None;
         self.thread_close_hit = None;
-        self.vim_close_hit = None;
-        self.vim_tangerine_hit = None;
-        self.tangerine.rect = None;
-        self.tangerine.promote_hit = None;
         self.checkbox_hit = None;
         self.mention_hits.clear();
         self.slash_hits.clear();
@@ -462,7 +345,7 @@ impl ChannelApp {
             let input = match focus {
                 Focus::Main => Some(&self.main_input),
                 Focus::Thread => Some(&self.thread_input),
-                Focus::Vim | Focus::Tangerine | Focus::Dispatch => None,
+                Focus::Dispatch => None,
             };
             if focus != self.focus || input.and_then(mention_query).map(|(a, _)| a) != Some(at) {
                 self.mention_dismissed = None;
@@ -530,21 +413,6 @@ impl ChannelApp {
                     .set_style(Style::default().fg(divider_fg));
             }
         }
-        if has_vim {
-            if let Some(vh) = self.areas.vim_header {
-                self.draw_vim_header(f, vh);
-            }
-            if let Some(vb) = self.areas.vim_body {
-                if let Some(v) = &mut self.vim {
-                    v.resize(vb.height, vb.width);
-                }
-                if self.tangerine.open {
-                    self.draw_vim_with_inline_tangerine(f, vb);
-                } else if let Some(v) = &self.vim {
-                    screen::draw_screen(v.screen(), vb, f.buffer_mut());
-                }
-            }
-        }
         let (main_msgs_area, live_strip_area) =
             if main_perm_area.is_none() && self.running.len() >= 2 && main_msgs_area.height >= 4 {
                 let rows =
@@ -589,7 +457,7 @@ impl ChannelApp {
                     .set_style(Style::default().fg(divider_fg));
             }
         }
-        if !has_vim && let Some(root_id) = self.open_thread {
+        if let Some(root_id) = self.open_thread {
             if let Some(h) = self.areas.thread_header {
                 self.draw_thread_header(f, h);
             }
@@ -699,9 +567,16 @@ impl ChannelApp {
             };
             (hint.into(), Style::default().fg(TANGERINE_COLOR))
         } else if let Some(req) = self.perm_queue.front() {
+            let ro_tag = if !req.can_write { " (read-only)" } else { "" };
+            let always_hint = if req.can_always { " · a: always" } else { "" };
+            let mode_hint = if !self.keys.cycle_mode_label.is_empty() {
+                format!(" · {}: mode", self.keys.cycle_mode_label)
+            } else {
+                String::new()
+            };
             (
                 format!(
-                    " @{} asks permission for {} · y: yes · a: always · n: no · ↑↓ · Enter · Esc",
+                    " @{}{ro_tag} asks permission for {} · y: yes{always_hint} · n: no{mode_hint} · ↑↓ · Enter · Esc",
                     req.member, req.tool_name
                 )
                 .into(),
@@ -812,28 +687,6 @@ impl ChannelApp {
                 .into(),
                 Style::default().fg(TANGERINE_COLOR),
             )
-        } else if self.focus == Focus::Vim {
-            let pfx = if self.keys.prefix_label.is_empty() {
-                "C-\\"
-            } else {
-                &self.keys.prefix_label
-            };
-            let tang = if self.keys.tangerine_label.is_empty() {
-                format!("{pfx} t")
-            } else {
-                format!("{pfx} t / {}", self.keys.tangerine_label)
-            };
-            let msg = if self.vim.as_ref().is_some_and(VimSession::vim_active) {
-                format!(" VIM · {tang}: Tangerine · Tab (Normal): chat · :q back to shell")
-            } else {
-                format!(" SHELL · {tang}: Tangerine · {pfx} Tab: chat · exit closes")
-            };
-            (msg.into(), Style::default().fg(Color::DarkGray))
-        } else if self.focus == Focus::Tangerine {
-            (
-                " TANGERINE · Enter: ask · >>: move to #tangent · Esc: back".into(),
-                Style::default().fg(TANGERINE_COLOR),
-            )
         } else {
             let mut hints: Vec<String> = Vec::new();
             if !self.keys.channels_label.is_empty() {
@@ -863,19 +716,23 @@ impl ChannelApp {
                     .add_modifier(Modifier::BOLD),
             ),
             PermissionPolicy::Yolo => (
-                "yolo",
+                "yolo (writer only)",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
         };
-        // Reserve width for the longest mode name ("accept-edits") so cycling
-        // modes never shifts the footer text around it.
-        let mode_slot_w = UnicodeWidthStr::width("mode: accept-edits")
+        // Reserve width for the longest mode label ("yolo (writer only)") on
+        // full-width footers so cycling modes never shifts the text around it.
+        // On very narrow terminals (compact branch), skip trailing padding so
+        // the left status text keeps more room.
+        let mode_raw = format!("mode: {mode_name}{mode_key_suffix}");
+        let mode_slot_w = UnicodeWidthStr::width("mode: yolo (writer only)")
             + UnicodeWidthStr::width(mode_key_suffix.as_str())
             + 1;
-        let mode_raw = format!("mode: {mode_name}{mode_key_suffix}");
         let mode_pad = mode_slot_w.saturating_sub(UnicodeWidthStr::width(mode_raw.as_str()));
         let mode_label = format!("{mode_raw}{}", " ".repeat(mode_pad));
         let mode_w = mode_slot_w as u16;
+        let compact_mode_label = format!("{mode_raw} ");
+        let compact_mode_w = UnicodeWidthStr::width(compact_mode_label.as_str()) as u16;
 
         let (def_text, def_member) = self.state.default_mention_target();
         let def_color = def_member
@@ -895,7 +752,7 @@ impl ChannelApp {
         let dnd_badge_w = UnicodeWidthStr::width(dnd_lbl) as u16;
         let dnd_w: u16 = if self.dnd { 1 + dnd_badge_w } else { 0 };
         let full_right_w = dnd_w + def_w + mode_w;
-        let compact_right_w = dnd_w + 1 + mode_w;
+        let compact_right_w = dnd_w + 1 + compact_mode_w;
 
         let build_dnd_span = |drect: Rect| {
             let d_hovered = self.hover.is_some_and(|p| drect.contains(p));
@@ -945,7 +802,7 @@ impl ChannelApp {
                 self.dnd_hit = Some(drect);
             }
             right_spans.push(Span::raw(" "));
-            right_spans.push(Span::styled(mode_label, mode_style));
+            right_spans.push(Span::styled(compact_mode_label, mode_style));
             f.render_widget(Paragraph::new(text).style(style), left_area);
             f.render_widget(Paragraph::new(Line::from(right_spans)), right_area);
         } else {
@@ -973,7 +830,6 @@ impl ChannelApp {
         let ch_sw = key_pair(&self.keys.channels_label, &format!("{pfx} k"));
         let th_sw = key_pair(&self.keys.threads_label, &format!("{pfx} l"));
         let hud_key = key_pair(&self.keys.tangerine_label, &format!("{pfx} a"));
-        let tang_key = key_pair(&self.keys.tangerine_label, &format!("{pfx} t"));
         let mode_key = key_pair(&self.keys.cycle_mode_label, "");
         let trace_key = key_pair(&self.keys.trace_label, "");
         let steer_key = key_pair(&self.keys.send_immediately_label, "/steer");
@@ -995,10 +851,6 @@ impl ChannelApp {
             Line::from(" /effort [member] [level]    pick or set reasoning effort for agents"),
             Line::from(format!(
                 " /trace [on|off]             toggle full thinking & tool trace ({trace_key})"
-            )),
-            Line::from(" /sh (or /term)              open wide interactive shell (vi auto-hooked)"),
-            Line::from(format!(
-                " {tang_key:<27} open inline Tangerine panel in shell or Vim"
             )),
             Line::from(" /open <member>              pop into native claude/gemini/chatgpt TUI"),
             Line::from(" @claude @gemini @chatgpt @all  route a single message explicitly"),
@@ -1116,25 +968,6 @@ impl ChannelApp {
                         let col = (cur_col as u16).min(area.width.saturating_sub(1));
                         f.set_cursor_position(Position::new(area.x + col, area.y + 1 + vis_row));
                     }
-                }
-            }
-            Focus::Vim => {
-                if let Some(vb) = self.areas.vim_body
-                    && let Some(v) = &self.vim
-                {
-                    let (row, col) = v.cursor_position();
-                    if row < vb.height && col < vb.width {
-                        f.set_cursor_position(Position::new(vb.x + col, vb.y + row));
-                    }
-                }
-            }
-            Focus::Tangerine => {
-                if let Some(rect) = self.tangerine.rect {
-                    let to_main = self.tangerine.input.text.trim_start().starts_with(">>");
-                    let lead: u16 = if to_main { 11 } else { 6 }; // "▎ → main > " vs "▎ ✦ > "
-                    let col = (lead + self.tangerine.input.cursor as u16)
-                        .min(rect.width.saturating_sub(1));
-                    f.set_cursor_position(Position::new(rect.x + col, self.tangerine.input_y));
                 }
             }
             Focus::Dispatch => {}

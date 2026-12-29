@@ -18,19 +18,14 @@ pub mod options;
 mod prompts;
 mod render;
 pub mod runner;
-mod screen;
-mod shell;
 mod slash;
 pub mod state;
-mod tangerine;
 mod timeline;
 mod trace;
 mod turns;
-pub mod vim;
 
 use self::{
-    events::*, input::*, keys::*, markdown::*, prompts::*, render::*, slash::*, tangerine::*,
-    trace::*, turns::*,
+    events::*, input::*, keys::*, markdown::*, prompts::*, render::*, slash::*, trace::*, turns::*,
 };
 use effort::EffortPicker;
 use timeline::BodyCache;
@@ -63,11 +58,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use runner::{
     PausedHandoff, PermissionDecision, PermissionRequest, QuestionItem, QuestionOption,
-    QuestionReply, QuestionRequest, RunnerEvent, TangerineEvent, TangerineWorker, TurnSpec,
+    QuestionReply, QuestionRequest, RunnerEvent, TurnSpec,
 };
 use state::{
-    ChannelState, ChannelStore, MemberState, Message, PermissionPolicy, PlanEntry, PlanStatus,
-    QueuedMessage, ToolCall, TraceStep, WorkspaceManifest,
+    ChannelState, ChannelStore, LivePolicy, MemberState, Message, PermissionPolicy, PlanEntry,
+    PlanStatus, QueuedMessage, ToolCall, TraceStep, WorkspaceManifest,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
@@ -76,10 +71,10 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use vim::VimSession;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const QUESTION_KEYS: &[char] = &['a', 's', 'd', 'f', 'g', 'h'];
+const TANGERINE_COLOR: Color = Color::Indexed(208);
 const NOTICE_FOR: Duration = Duration::from_secs(8);
 const HEADER_FLASH_FOR: Duration = Duration::from_millis(220);
 const STREAM_SAVE_EVERY: Duration = Duration::from_secs(2);
@@ -96,8 +91,6 @@ pub struct Options {
 enum Focus {
     Main,
     Thread,
-    Vim,
-    Tangerine,
     Dispatch,
 }
 
@@ -139,6 +132,7 @@ struct ChannelSlot {
     perm_queue: VecDeque<PermissionRequest>,
     question_queue: VecDeque<QuestionRequest>,
     always_allowed_tools: HashMap<String, HashSet<String>>,
+    live_policy: LivePolicy,
     expanded_traces: HashSet<u64>,
     /// Set when a background turn completes cleanly so the sidebar can briefly
     /// highlight `✓ done` before settling to `• unread`.
@@ -151,6 +145,7 @@ impl ChannelSlot {
         if !state.draft.is_empty() {
             main_input.insert_str(&state.draft);
         }
+        let live_policy = LivePolicy::new(state.permission_policy);
         ChannelSlot {
             state,
             main_input,
@@ -165,6 +160,7 @@ impl ChannelSlot {
             perm_queue: VecDeque::new(),
             question_queue: VecDeque::new(),
             always_allowed_tools: HashMap::new(),
+            live_policy,
             expanded_traces: HashSet::new(),
             last_done: None,
         }
@@ -424,12 +420,16 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
     app.save_workspace();
 
     let mut last_tick = Instant::now();
+    let mut last_idle_refresh = Instant::now();
+    // Event-driven rendering: only redraw when state, input, or timers changed.
+    let mut dirty = true;
     // A non-burst event read while draining a burst; handled after the next
     // draw so clicks and keys always see the layout they were aimed at.
     let mut carried: Option<TermEvent> = None;
     loop {
-        app.drain_runner();
-        app.drain_vim();
+        if app.drain_runner() {
+            dirty = true;
+        }
         if let Some(member_name) = app.pending_open.take()
             && let Some(member) = app.state.members.get(&member_name).cloned()
         {
@@ -439,20 +439,23 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
                 Err(e) => app.say(format!("{e:#}")),
             }
             terminal.clear()?;
+            dirty = true;
         }
         if app.quit {
             break;
         }
-        terminal.draw(|f| app.draw(f))?;
+        if dirty {
+            terminal.draw(|f| app.draw(f))?;
+            dirty = false;
+            last_idle_refresh = Instant::now();
+        }
 
         let any_running =
             !app.running.is_empty() || app.bg_channels.values().any(|s| !s.running.is_empty());
-        let timeout = if app.vim.is_some() {
-            Duration::from_millis(16)
-        } else if any_running || app.tangerine.streaming || app.header_flash.is_some() {
+        let timeout = if any_running || app.header_flash.is_some() {
             Duration::from_millis(60)
         } else {
-            Duration::from_millis(120)
+            Duration::from_millis(250)
         };
         let mut next = carried.take();
         if next.is_none() && event::poll(timeout)? {
@@ -464,6 +467,7 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
         while let Some(ev) = next.take() {
             let burst = is_burst_event(&ev);
             app.on_event(ev);
+            dirty = true;
             handled += 1;
             if !burst || handled >= MAX_EVENTS_PER_FRAME || !event::poll(Duration::ZERO)? {
                 break;
@@ -476,8 +480,13 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
             }
         }
         if last_tick.elapsed() >= Duration::from_millis(100) {
-            app.tick();
+            if app.tick() {
+                dirty = true;
+            }
             last_tick = Instant::now();
+        }
+        if !dirty && last_idle_refresh.elapsed() >= Duration::from_secs(30) {
+            dirty = true;
         }
     }
     app.shutdown();
@@ -501,6 +510,8 @@ fn is_burst_event(ev: &TermEvent) -> bool {
         )
     )
 }
+
+type ThreadedRootEntry = (u64, usize, u64, String);
 
 struct ChannelApp {
     state: ChannelState,
@@ -559,6 +570,11 @@ struct ChannelApp {
     /// Laid-out message bodies reused across frames, per pane.
     main_bodies: BodyCache,
     thread_bodies: BodyCache,
+    /// Cached `reply_counts` keyed by `(channel_id, msg_rev)` to avoid
+    /// scanning all messages on every drawn frame.
+    reply_counts_cache: (String, u64, HashMap<u64, usize>),
+    /// Cached `threaded_roots` keyed by `(channel_id, msg_rev)`.
+    threaded_roots_cache: (String, u64, Vec<ThreadedRootEntry>),
     /// After collapsing from the sticky pill, scroll so this message's header
     /// is back at the top: `(in_thread_pane, msg id)`.
     scroll_anchor: Option<(bool, u64)>,
@@ -589,6 +605,8 @@ struct ChannelApp {
     /// Tools the user chose `[a] Always` for in this channel, scoped per agent
     /// so approving a tool for the writer never leaks to read-only seats.
     always_allowed_tools: HashMap<String, HashSet<String>>,
+    /// Live atomic mirror of `state.permission_policy` shared with running turns.
+    live_policy: LivePolicy,
     /// Active persistence error banner shown until a subsequent save succeeds.
     save_error: Option<(String, Instant)>,
     question_queue: VecDeque<QuestionRequest>,
@@ -598,12 +616,6 @@ struct ChannelApp {
     dispatch_question_id: Option<u64>,
     dispatch_scroll: usize,
     dispatch_perm_expanded: bool,
-    vim: Option<VimSession>,
-    vim_close_hit: Option<Rect>,
-    vim_tangerine_hit: Option<Rect>,
-    tangerine: TangerineState,
-    tangerine_tx: Sender<RunnerEvent>,
-    tangerine_rx: Receiver<RunnerEvent>,
     tools_expanded: bool,
     pending_open: Option<String>,
     spinner_tick: usize,
@@ -617,13 +629,13 @@ impl ChannelApp {
         #[cfg_attr(not(test), allow(dead_code))] tx: Sender<RunnerEvent>,
         rx: Receiver<RunnerEvent>,
     ) -> ChannelApp {
-        let (tangerine_tx, tangerine_rx) = mpsc::channel();
         let (bg_tx, bg_rx) = mpsc::channel();
         let mut main_input = TextInput::default();
         if !state.draft.is_empty() {
             main_input.insert_str(&state.draft);
         }
         let open_order = vec![state.id.clone()];
+        let live_policy = LivePolicy::new(state.permission_policy);
         ChannelApp {
             state,
             channel_cfg: ChannelConfig::default(),
@@ -676,6 +688,8 @@ impl ChannelApp {
             expanded_traces: HashSet::new(),
             main_bodies: BodyCache::default(),
             thread_bodies: BodyCache::default(),
+            reply_counts_cache: (String::new(), u64::MAX, HashMap::new()),
+            threaded_roots_cache: (String::new(), u64::MAX, Vec::new()),
             scroll_anchor: None,
             header_hits: Vec::new(),
             header_flash: None,
@@ -699,6 +713,7 @@ impl ChannelApp {
             perm_hits: Vec::new(),
             inline_prompt_rect: None,
             always_allowed_tools: HashMap::new(),
+            live_policy,
             save_error: None,
             question_queue: VecDeque::new(),
             question_ui: QuestionUiState::default(),
@@ -707,12 +722,6 @@ impl ChannelApp {
             dispatch_question_id: None,
             dispatch_scroll: 0,
             dispatch_perm_expanded: false,
-            vim: None,
-            vim_close_hit: None,
-            vim_tangerine_hit: None,
-            tangerine: TangerineState::default(),
-            tangerine_tx,
-            tangerine_rx,
             tools_expanded: false,
             pending_open: None,
             spinner_tick: 0,
@@ -762,8 +771,41 @@ impl ChannelApp {
         }
     }
 
-    fn tick(&mut self) {
-        self.spinner_tick = self.spinner_tick.wrapping_add(1);
+    fn cached_reply_counts(&mut self) -> &HashMap<u64, usize> {
+        if self.reply_counts_cache.0 != self.state.id
+            || self.reply_counts_cache.1 != self.state.msg_rev
+        {
+            self.reply_counts_cache = (
+                self.state.id.clone(),
+                self.state.msg_rev,
+                self.state.reply_counts(),
+            );
+        }
+        &self.reply_counts_cache.2
+    }
+
+    fn cached_threaded_roots(&mut self) -> &[ThreadedRootEntry] {
+        if self.threaded_roots_cache.0 != self.state.id
+            || self.threaded_roots_cache.1 != self.state.msg_rev
+        {
+            self.threaded_roots_cache = (
+                self.state.id.clone(),
+                self.state.msg_rev,
+                self.state.threaded_roots(),
+            );
+        }
+        &self.threaded_roots_cache.2
+    }
+
+    /// Advances periodic timers and returns `true` when the frame needs a redraw.
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        let any_running =
+            !self.running.is_empty() || self.bg_channels.values().any(|s| !s.running.is_empty());
+        if any_running {
+            self.spinner_tick = self.spinner_tick.wrapping_add(1);
+            changed = true;
+        }
         if self
             .save_error
             .as_ref()
@@ -773,6 +815,7 @@ impl ChannelApp {
             if self.save_error.is_none() {
                 self.save_workspace();
             }
+            changed = true;
         }
         if self
             .notice
@@ -780,6 +823,7 @@ impl ChannelApp {
             .is_some_and(|(_, t)| t.elapsed() > NOTICE_FOR)
         {
             self.notice = None;
+            changed = true;
         }
         if self
             .header_flash
@@ -787,12 +831,37 @@ impl ChannelApp {
             .is_some_and(|(_, t)| t.elapsed() > HEADER_FLASH_FOR)
         {
             self.header_flash = None;
+            changed = true;
         }
+        for slot in self.bg_channels.values_mut() {
+            if slot
+                .last_done
+                .is_some_and(|t| t.elapsed() > RECENT_DONE_FOR)
+            {
+                slot.last_done = None;
+                changed = true;
+            }
+        }
+        let before_running = self.running.len()
+            + self
+                .bg_channels
+                .values()
+                .map(|s| s.running.len())
+                .sum::<usize>();
         self.pump_all_queues();
+        let after_running = self.running.len()
+            + self
+                .bg_channels
+                .values()
+                .map(|s| s.running.len())
+                .sum::<usize>();
+        if after_running != before_running {
+            changed = true;
+        }
+        changed
     }
 
     fn shutdown(&mut self) {
-        self.close_vim();
         self.deny_all_permissions();
         while let Some(d) = self.dispatches.pop_front() {
             if let DispatchKind::Permission(req) = d.kind {

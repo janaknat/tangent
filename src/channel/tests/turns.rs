@@ -298,6 +298,8 @@ fn always_allow_is_scoped_per_agent_and_save_errors_surface_in_footer() {
         summary: "cargo test".into(),
         reason: String::new(),
         can_always: true,
+        can_write: true,
+        input: serde_json::json!({"command": "cargo test"}),
         reply: tx,
     });
     app.resolve_permission(PermissionDecision::Always);

@@ -138,7 +138,6 @@ impl ChannelApp {
         if self.focus == Focus::Dispatch {
             self.focus = match self.dispatch_prev_focus {
                 Focus::Dispatch => Focus::Main,
-                Focus::Vim if self.vim.is_none() => Focus::Main,
                 Focus::Thread if self.open_thread.is_none() => Focus::Main,
                 other => other,
             };
@@ -292,8 +291,13 @@ impl ChannelApp {
         let total = self.dispatches.iter().filter(|x| !x.snoozed).count();
         let did = d.id;
         let is_perm = d.is_permission();
+        let ro_tag = if d.is_read_only_permission() {
+            " (read-only)"
+        } else {
+            ""
+        };
         let title = format!(
-            " ✦ #{} · @{} {} ({}/{}) ",
+            " ✦ #{} · @{}{ro_tag} {} ({}/{}) ",
             d.channel_name,
             d.member(),
             d.label(),
@@ -402,8 +406,13 @@ impl ChannelApp {
         let is_question = d.is_question();
         let can_always = d.can_always();
         let total = self.dispatches.len();
+        let ro_tag = if d.is_read_only_permission() {
+            " (read-only)"
+        } else {
+            ""
+        };
         let title = format!(
-            " ✦ Tangerine HUD · #{} · @{} {} ({}/{}) ",
+            " ✦ Tangerine HUD · #{} · @{}{ro_tag} {} ({}/{}) ",
             d.channel_name,
             d.member(),
             d.label(),

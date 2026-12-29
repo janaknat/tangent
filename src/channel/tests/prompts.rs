@@ -11,6 +11,8 @@ fn inline_permission_renders_home_row_alpha_labels() {
         summary: "cargo test".into(),
         reason: String::new(),
         can_always: true,
+        can_write: true,
+        input: serde_json::json!({"command": "cargo test"}),
         reply: tx,
     });
     let (w, h) = (70u16, 8u16);
@@ -147,6 +149,8 @@ fn inline_permission_wraps_and_scrolls_long_multiline_command() {
         summary: cmd,
         reason: "Run multi-line build and commit sequence".into(),
         can_always: true,
+        can_write: true,
+        input: serde_json::json!({"command": "echo"}),
         reply: tx,
     });
 
@@ -354,6 +358,8 @@ fn dispatch_modal_wraps_and_scrolls_long_question_and_permission() {
             summary: long_cmd,
             reason: "BG_REASON_TAIL".into(),
             can_always: true,
+            can_write: true,
+            input: serde_json::json!({"command": "step_01"}),
             reply: p_tx,
         }),
     );
@@ -382,4 +388,102 @@ fn dispatch_modal_wraps_and_scrolls_long_question_and_permission() {
     let p_bottom = render(&mut app, &mut term);
     assert!(p_bottom.contains("BG_REASON_TAIL"), "{p_bottom}");
     assert!(p_bottom.contains("[y] Yes"), "{p_bottom}");
+}
+
+#[test]
+fn mode_switch_applies_live_to_queued_prompts_and_labels_read_only_cards() {
+    let mut app = app();
+    assert_eq!(app.state.permission_policy, PermissionPolicy::AcceptEdits);
+    assert_eq!(app.live_policy.get(), PermissionPolicy::AcceptEdits);
+
+    // Queue a writer prompt (unsafe command) AND a read-only agent prompt (unsafe command).
+    let (w_tx, w_rx) = mpsc::channel();
+    app.perm_queue.push_back(PermissionRequest {
+        member: "claude".into(),
+        thread_root: None,
+        tool_name: "Bash".into(),
+        summary: "rm -f scratch.tmp".into(),
+        reason: String::new(),
+        can_always: true,
+        can_write: true,
+        input: serde_json::json!({"command": "rm -f scratch.tmp"}),
+        reply: w_tx,
+    });
+    let (ro_tx, ro_rx) = mpsc::channel();
+    app.perm_queue.push_back(PermissionRequest {
+        member: "gemini".into(),
+        thread_root: None,
+        tool_name: "run_command".into(),
+        summary: "python3 -c 'print(1)'".into(),
+        reason: String::new(),
+        can_always: false,
+        can_write: false,
+        input: serde_json::json!({"CommandLine": "python3 -c 'print(1)'"}),
+        reply: ro_tx,
+    });
+
+    // Shift-Tab while a permission card is open cycles AcceptEdits -> Auto (neither
+    // unsafe command auto-approves yet), then Auto -> Yolo (writer card auto-approves
+    // immediately while the read-only card stays queued!).
+    app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(app.state.permission_policy, PermissionPolicy::Auto);
+    assert_eq!(app.live_policy.get(), PermissionPolicy::Auto);
+    assert_eq!(app.perm_queue.len(), 2);
+    assert!(w_rx.try_recv().is_err());
+
+    app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(app.state.permission_policy, PermissionPolicy::Yolo);
+    assert_eq!(app.live_policy.get(), PermissionPolicy::Yolo);
+    assert_eq!(w_rx.try_recv().ok(), Some(PermissionDecision::Allow));
+    assert!(
+        ro_rx.try_recv().is_err(),
+        "yolo must not auto-approve read-only shell"
+    );
+    assert_eq!(app.perm_queue.len(), 1);
+    assert_eq!(app.perm_queue.front().unwrap().member, "gemini");
+
+    // The remaining read-only card clearly labels `[read-only agent]` and `(read-only)` in footer.
+    let (w, h) = (120u16, 20u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let rows = render_rows(term.backend().buffer(), w, h);
+    let screen: String = rows
+        .iter()
+        .map(|r| r.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let footer = rows[h as usize - 1].concat();
+    assert!(screen.contains("[read-only agent]"), "{screen}");
+    assert!(footer.contains("@gemini (read-only)"), "{footer}");
+    assert!(!footer.contains("a: always"), "{footer}");
+    assert!(
+        footer.contains("mode: yolo (writer only) (S-Tab)"),
+        "{footer}"
+    );
+
+    // Background HUD modal also labels read-only permissions.
+    let (bg_tx, _bg_rx) = mpsc::channel();
+    app.push_dispatch(
+        "bg-chan".into(),
+        "bg".into(),
+        DispatchKind::Permission(PermissionRequest {
+            member: "gemini".into(),
+            thread_root: None,
+            tool_name: "run_command".into(),
+            summary: "python3 -c 'print(2)'".into(),
+            reason: String::new(),
+            can_always: false,
+            can_write: false,
+            input: serde_json::json!({"CommandLine": "python3 -c 'print(2)'"}),
+            reply: bg_tx,
+        }),
+    );
+    app.open_dispatch_modal();
+    term.draw(|f| app.draw(f)).unwrap();
+    let modal: String = render_rows(term.backend().buffer(), w, h)
+        .into_iter()
+        .map(|r| r.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(modal.contains("@gemini (read-only)"), "{modal}");
 }

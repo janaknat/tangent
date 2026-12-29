@@ -345,7 +345,15 @@ impl ChannelApp {
                         self.state.permission_policy.as_str()
                     ))
                 } else {
-                    self.state.set_permissions(arg)
+                    self.state.set_permissions(arg).map(|msg| {
+                        let approved = self.apply_permission_policy(self.state.permission_policy);
+                        if approved > 0 {
+                            let plural = if approved == 1 { "" } else { "s" };
+                            format!("{msg} · auto-approved {approved} pending prompt{plural}")
+                        } else {
+                            msg
+                        }
+                    })
                 }
             }
             "model" => {
@@ -427,14 +435,6 @@ impl ChannelApp {
                 });
                 return;
             }
-            "sh" | "term" | "shell" => {
-                self.open_shell();
-                return;
-            }
-            "tangerine" => {
-                self.open_tangerine();
-                return;
-            }
             "open" => {
                 let target = arg.trim().trim_start_matches('@');
                 let resolved = if target.is_empty() {
@@ -464,15 +464,10 @@ impl ChannelApp {
                 return;
             }
             "threads" => {
-                if !self.threads_blocked_by_vim() {
-                    self.thread_switcher.open_fresh();
-                }
+                self.thread_switcher.open_fresh();
                 return;
             }
             "thread" => {
-                if self.threads_blocked_by_vim() {
-                    return;
-                }
                 let n = arg.trim_start_matches('#');
                 match n.parse::<u64>() {
                     Ok(n) => match self.state.thread_root_of(n) {
