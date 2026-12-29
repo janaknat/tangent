@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 pub enum MemberKind {
     #[default]
     Claude,
-    #[serde(alias = "agy")]
     Gemini,
-    #[serde(alias = "codex")]
     Chatgpt,
 }
 
