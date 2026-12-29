@@ -2284,6 +2284,7 @@ impl ChannelApp {
             self.input_history.push(text.to_string());
         }
         self.history_idx = None;
+        self.notice = None;
         self.state.interrupted = false;
         if thread_root.is_none() {
             self.state.maybe_auto_name(text);
@@ -2365,6 +2366,7 @@ impl ChannelApp {
             self.input_history.push(text.to_string());
         }
         self.history_idx = None;
+        self.notice = None;
         self.state.interrupted = false;
         if thread_root.is_none() {
             self.state.maybe_auto_name(text);
