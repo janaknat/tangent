@@ -616,3 +616,127 @@ fn slash_hops_sets_persists_resets_and_autocompletes_without_hijacking_custom_nu
     assert_eq!(app.state.permission_policy, PermissionPolicy::Auto);
     assert_eq!(app.live_policy.get(), PermissionPolicy::Auto);
 }
+
+#[test]
+fn leave_prompts_cover_ctrl_q_exit_done_and_detach_while_dnd_is_command_only() {
+    let mut app = app();
+    let (w, h) = (120u16, 20u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let footer = |app: &mut ChannelApp, term: &mut Terminal<TestBackend>| -> String {
+        term.draw(|f| app.draw(f)).unwrap();
+        render_rows(term.backend().buffer(), w, h)[h as usize - 1].concat()
+    };
+
+    // C-\ d is no longer a shortcut; /dnd toggles DND cleanly.
+    assert!(!app.dnd);
+    app.on_key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL));
+    app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(!app.dnd, "C-\\ d must no longer toggle DND");
+    app.run_slash("dnd");
+    assert!(app.dnd);
+    app.run_slash("dnd");
+    assert!(!app.dnd);
+
+    // In --no-daemon mode, /detach informs the user instead of detaching.
+    app.run_slash("detach");
+    assert!(!app.detach);
+
+    // Switch to daemon mode: /detach detaches immediately.
+    app.daemon_mode = true;
+    app.run_slash("detach");
+    assert!(app.detach);
+    app.detach = false;
+
+    // Ctrl-Q in daemon mode opens QuitOrDetach prompt even with a pending permission card,
+    // and choosing `d` detaches WITHOUT denying the queued permission!
+    let (p_tx, p_rx) = mpsc::channel();
+    app.perm_queue.push_back(PermissionRequest {
+        member: "claude".into(),
+        thread_root: None,
+        tool_name: "Bash".into(),
+        summary: "cargo test".into(),
+        reason: String::new(),
+        can_always: true,
+        can_write: true,
+        input: serde_json::json!({"command": "cargo test"}),
+        reply: p_tx,
+    });
+    app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    assert_eq!(app.leave_prompt, Some(LeavePrompt::QuitOrDetach));
+    let f1 = footer(&mut app, &mut term);
+    assert!(f1.contains("[d] detach"), "{f1}");
+    assert!(f1.contains("[q] quit"), "{f1}");
+    app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(app.detach);
+    assert!(!app.quit);
+    assert!(app.leave_prompt.is_none());
+    assert_eq!(app.perm_queue.len(), 1);
+    assert!(
+        p_rx.try_recv().is_err(),
+        "detach must keep permission queued"
+    );
+    app.detach = false;
+    app.perm_queue.clear();
+
+    // /exit on last channel opens QuitOrDetach; Esc cancels; q quits.
+    app.run_slash("exit");
+    assert_eq!(app.leave_prompt, Some(LeavePrompt::QuitOrDetach));
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.leave_prompt.is_none());
+    assert!(!app.quit);
+
+    // /done on last channel opens DoneLastChannel with [n] archive & new, [d] detach, [q] archive & quit.
+    let orig_id = app.state.id.clone();
+    app.state
+        .push_message("you", "", "keep me", None, false, false);
+    app.run_slash("done");
+    assert_eq!(app.leave_prompt, Some(LeavePrompt::DoneLastChannel));
+    let f2 = footer(&mut app, &mut term);
+    assert!(f2.contains("[n] new"), "{f2}");
+    assert!(f2.contains("[d] detach"), "{f2}");
+    assert!(f2.contains("[q] quit"), "{f2}");
+
+    // Picking `n` archives the channel and opens a fresh one.
+    app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(app.leave_prompt.is_none());
+    assert!(!app.quit);
+    assert_ne!(app.state.id, orig_id);
+    assert!(app.archived_channels.contains(&orig_id));
+
+    // Picking `q` on /done archives & quits without opening a spare channel.
+    let second_id = app.state.id.clone();
+    app.state
+        .push_message("you", "", "second work", None, false, false);
+    app.run_slash("done");
+    assert_eq!(app.leave_prompt, Some(LeavePrompt::DoneLastChannel));
+    app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(app.quit);
+    assert!(app.archived_channels.contains(&second_id));
+    assert!(app.open_order.is_empty());
+
+    // Mouse clicks are ignored while a leave confirmation prompt is open.
+    let mut app2 = super::app();
+    app2.create_new_channel("other");
+    let other_id = app2.state.id.clone();
+    app2.leave_prompt = Some(LeavePrompt::QuitOrDetach);
+    app2.header_hits
+        .push((Rect::new(0, 0, 10, 1), "claude".into()));
+    app2.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 2,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app2.state.id, other_id);
+    assert!(app2.main_input.text.is_empty());
+
+    // Separate channel vs workspace save errors: a successful workspace save
+    // must NOT clear an active channel save error.
+    let mut app3 = super::app();
+    app3.record_channel_save_result(Err(anyhow::anyhow!("disk full")));
+    app3.record_workspace_save_result(Ok(()));
+    assert!(
+        app3.active_save_error()
+            .is_some_and(|(e, _)| e.contains("disk full"))
+    );
+}

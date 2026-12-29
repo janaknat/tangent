@@ -232,7 +232,12 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
     },
     SlashOption {
         name: "dnd",
-        desc: "toggle Do Not Disturb for Tangerine HUD (C-\\ d)",
+        desc: "toggle Do Not Disturb for Tangerine HUD",
+        takes_args: false,
+    },
+    SlashOption {
+        name: "detach",
+        desc: "detach terminal while agents keep running in background",
         takes_args: false,
     },
     SlashOption {
@@ -1493,6 +1498,46 @@ impl ChannelApp {
             }
             return;
         }
+        if let Some(prompt) = self.leave_prompt {
+            let is_ctrl_q =
+                k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q');
+            match prompt {
+                LeavePrompt::QuitOrDetach => match k.code {
+                    KeyCode::Esc => self.leave_prompt = None,
+                    KeyCode::Char('d' | 'D') if self.daemon_mode => {
+                        self.leave_prompt = None;
+                        self.detach = true;
+                    }
+                    KeyCode::Char('q' | 'Q') => {
+                        self.leave_prompt = None;
+                        self.quit = true;
+                    }
+                    _ if is_ctrl_q => {
+                        self.leave_prompt = None;
+                        self.quit = true;
+                    }
+                    _ => {}
+                },
+                LeavePrompt::DoneLastChannel => match k.code {
+                    KeyCode::Esc => self.leave_prompt = None,
+                    KeyCode::Char('n' | 'N') => {
+                        self.leave_prompt = None;
+                        self.archive_active_channel();
+                    }
+                    KeyCode::Char('d' | 'D') if self.daemon_mode => {
+                        self.leave_prompt = None;
+                        self.detach = true;
+                    }
+                    KeyCode::Char('q' | 'Q') => {
+                        self.leave_prompt = None;
+                        self.archive_active_channel_for_quit();
+                        self.quit = true;
+                    }
+                    _ => {}
+                },
+            }
+            return;
+        }
         if self.effort.open {
             self.on_key_effort(k);
             return;
@@ -1519,8 +1564,7 @@ impl ChannelApp {
         }
         if !self.perm_queue.is_empty() {
             if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
-                self.deny_all_permissions();
-                self.quit = true;
+                self.request_ctrl_q();
                 return;
             }
             if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
@@ -1585,8 +1629,7 @@ impl ChannelApp {
         }
         if !self.question_queue.is_empty() {
             if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
-                self.dismiss_all_questions();
-                self.quit = true;
+                self.request_ctrl_q();
                 return;
             }
             if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
@@ -1629,7 +1672,7 @@ impl ChannelApp {
                     return;
                 }
                 KeyCode::Char('q') => {
-                    self.quit = true;
+                    self.request_ctrl_q();
                     return;
                 }
                 KeyCode::Char('?') => {
@@ -1678,10 +1721,6 @@ impl ChannelApp {
                     self.toggle_sidebar();
                     return;
                 }
-                KeyCode::Char('d') => {
-                    self.toggle_dnd();
-                    return;
-                }
                 KeyCode::Char('x') | KeyCode::Char('h') => {
                     self.open_thread = None;
                     self.focus = Focus::Main;
@@ -1707,7 +1746,7 @@ impl ChannelApp {
             return;
         }
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
-            self.quit = true;
+            self.request_ctrl_q();
             return;
         }
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {

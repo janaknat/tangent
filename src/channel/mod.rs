@@ -93,6 +93,14 @@ enum Focus {
     Dispatch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeavePrompt {
+    /// From `Ctrl-Q` or `/exit` on the last channel: detach (if daemon) or quit.
+    QuitOrDetach,
+    /// From `/done` on the last channel: archive & new, detach (if daemon), or archive & quit.
+    DoneLastChannel,
+}
+
 struct RunningTurn {
     pid: u32,
     steer: Option<Sender<String>>,
@@ -166,15 +174,15 @@ impl ChannelSlot {
     }
 }
 
-struct Restore;
+pub(crate) struct TerminalRestore;
 
-impl Drop for Restore {
+impl Drop for TerminalRestore {
     fn drop(&mut self) {
         restore_terminal();
     }
 }
 
-fn enter_terminal() -> Result<()> {
+pub(crate) fn enter_terminal() -> Result<()> {
     enable_raw_mode().context("switching terminal to raw mode")?;
     let mut stdout = std::io::stdout();
     execute!(
@@ -191,7 +199,7 @@ fn enter_terminal() -> Result<()> {
     Ok(())
 }
 
-fn restore_terminal() {
+pub(crate) fn restore_terminal() {
     let mut out = std::io::stdout();
     let _ = execute!(
         out,
@@ -204,10 +212,9 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
-/// Suspends `tangent`'s alternate screen and attaches directly to the native
-/// `claude`, `agy`, or `codex` interactive TUI, resuming the member's session if
-/// one exists.
-fn open_native_session(member: &MemberState, cwd: &str) -> Result<String> {
+/// Builds `(program, args)` to attach directly to the native `claude`, `agy`,
+/// or `codex` interactive TUI, resuming the member's session if one exists.
+fn native_session_command(member: &MemberState) -> Result<(String, Vec<String>)> {
     let Some((prog, base_args)) = member.command.split_first() else {
         anyhow::bail!("empty command for @{}", member.name);
     };
@@ -235,8 +242,16 @@ fn open_native_session(member: &MemberState, cwd: &str) -> Result<String> {
             args.extend(["--resume".into(), sid.clone()]);
         }
     }
+    Ok((prog.clone(), args))
+}
+
+/// Suspends `tangent`'s alternate screen and attaches directly to the native
+/// `claude`, `agy`, or `codex` interactive TUI, resuming the member's session if
+/// one exists.
+fn open_native_session(member: &MemberState, cwd: &str) -> Result<String> {
+    let (prog, args) = native_session_command(member)?;
     restore_terminal();
-    let mut cmd = Command::new(prog);
+    let mut cmd = Command::new(&prog);
     cmd.args(&args);
     if !cwd.trim().is_empty() {
         cmd.current_dir(cwd);
@@ -289,28 +304,28 @@ fn seed_welcome_message(st: &mut ChannelState) {
     st.mark_read();
 }
 
-pub fn run(cfg: Config, opts: Options) -> Result<i32> {
-    let store = ChannelStore::locate().ok();
+fn bootstrap_app_with_store(
+    cfg: Config,
+    opts: Options,
+    daemon_mode: bool,
+    store: Option<ChannelStore>,
+) -> Result<ChannelApp> {
     let mut loaded_bg: Vec<ChannelState> = Vec::new();
     let mut open_order: Vec<String> = Vec::new();
     let mut archived_channels: Vec<String> = Vec::new();
     let mut dnd = false;
 
-    let mut pruned_seats: Vec<String> = Vec::new();
-    let mut st = if let Some(id) = opts.resume {
-        let s = store
-            .as_ref()
-            .context("no state directory to resume a channel from")?;
-        let mut ch = s.load(&id)?;
-        ch.sync_installed_defaults(&cfg.channel);
-        ch
-    } else if let Some(s) = &store
+    // Always load workspace metadata first so archived_channels, dnd, and
+    // open_channels survive both `--resume <id>` and an empty `open_channels`
+    // list (e.g. after `/done` -> `q` on the last open channel).
+    let mut all_open: Vec<ChannelState> = Vec::new();
+    let mut active_id_from_ws: Option<String> = None;
+    if let Some(s) = &store
         && let Ok(Some(ws)) = s.load_workspace()
-        && !ws.open_channels.is_empty()
     {
         dnd = ws.dnd;
         archived_channels = ws.archived_channels;
-        let mut all_open = Vec::new();
+        active_id_from_ws = Some(ws.active_channel);
         for id in &ws.open_channels {
             if let Ok(mut ch) = s.load(id) {
                 ch.sync_installed_defaults(&cfg.channel);
@@ -318,19 +333,35 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
                 all_open.push(ch);
             }
         }
-        if all_open.is_empty() {
-            let mut fresh = ChannelState::from_config(&cfg.channel);
-            pruned_seats = fresh.prune_missing_clis();
-            fresh
-        } else {
-            let active_idx = all_open
-                .iter()
-                .position(|c| c.id == ws.active_channel)
-                .unwrap_or(0);
-            let active = all_open.remove(active_idx);
+    }
+
+    let mut pruned_seats: Vec<String> = Vec::new();
+    let mut st = if let Some(id) = opts.resume {
+        let s = store
+            .as_ref()
+            .context("no state directory to resume a channel from")?;
+        archived_channels.retain(|a| a != &id);
+        if let Some(pos) = all_open.iter().position(|c| c.id == id) {
+            let active = all_open.remove(pos);
             loaded_bg = all_open;
             active
+        } else {
+            let mut ch = s.load(&id)?;
+            ch.sync_installed_defaults(&cfg.channel);
+            if !open_order.contains(&ch.id) {
+                open_order.push(ch.id.clone());
+            }
+            loaded_bg = all_open;
+            ch
         }
+    } else if !all_open.is_empty() {
+        let active_idx = active_id_from_ws
+            .as_deref()
+            .and_then(|aid| all_open.iter().position(|c| c.id == aid))
+            .unwrap_or(0);
+        let active = all_open.remove(active_idx);
+        loaded_bg = all_open;
+        active
     } else {
         let mut fresh = ChannelState::from_config(&cfg.channel);
         pruned_seats = fresh.prune_missing_clis();
@@ -349,19 +380,9 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
         }
     }
 
-    enter_terminal()?;
-    let _restore = Restore;
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        default_hook(info);
-    }));
-
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
-    terminal.clear()?;
-
     let (tx, rx) = mpsc::channel();
     let mut app = ChannelApp::new(st, store, tx, rx);
+    app.daemon_mode = daemon_mode;
     app.keys = ResolvedChannelKeys::from_config(&cfg.channel.keys);
     app.channel_cfg = cfg.channel;
     app.dnd = dnd;
@@ -404,6 +425,27 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
     }
     app.save();
     app.save_workspace();
+    Ok(app)
+}
+
+fn bootstrap_app(cfg: Config, opts: Options, daemon_mode: bool) -> Result<ChannelApp> {
+    bootstrap_app_with_store(cfg, opts, daemon_mode, ChannelStore::locate().ok())
+}
+
+pub fn run(cfg: Config, opts: Options) -> Result<i32> {
+    let _instance_lock = crate::daemon::acquire_instance_lock(false)?;
+    let mut app = bootstrap_app(cfg, opts, false)?;
+
+    enter_terminal()?;
+    let _restore = TerminalRestore;
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        default_hook(info);
+    }));
+
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    terminal.clear()?;
 
     let mut last_tick = Instant::now();
     let mut last_idle_refresh = Instant::now();
@@ -479,6 +521,233 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
     Ok(0)
 }
 
+/// Runs tangent as a headless background daemon serving one attached terminal
+/// client at a time over a `0600` Unix socket. When no client is attached,
+/// rendering is skipped while agent turns, queues, and saves continue running.
+pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
+    use crate::daemon::{
+        ClientMsg, ClientWriter, DaemonInput, RemoteBackend, ServerMsg, build_fingerprint,
+        daemon_shutdown_requested, start_daemon_listener,
+    };
+
+    let (_daemon_guard, daemon_rx) = start_daemon_listener()?;
+    let daemon_build_id = build_fingerprint();
+    let mut app = bootstrap_app(cfg, opts, true)?;
+    let mut terminal = Terminal::new(RemoteBackend::new(120, 36))?;
+
+    struct AttachedClient {
+        id: u64,
+        writer: ClientWriter,
+        in_native_open: bool,
+    }
+    let mut attached: Option<AttachedClient> = None;
+
+    let mut last_tick = Instant::now();
+    let mut last_idle_refresh = Instant::now();
+    let mut dirty = false;
+    // Non-burst event received while draining a mouse scroll/move burst;
+    // held until after the next draw so clicks always hit the redrawn layout.
+    let mut carried: Option<DaemonInput> = None;
+
+    loop {
+        if daemon_shutdown_requested() {
+            app.quit = true;
+        }
+        if app.drain_runner() {
+            dirty = true;
+        }
+        if let Some(member_name) = app.pending_open.take()
+            && let Some(member) = app.state.members.get(&member_name).cloned()
+        {
+            if let Some(client) = attached.as_mut() {
+                match native_session_command(&member) {
+                    Ok((prog, args)) => {
+                        let cwd = app.state.effective_cwd();
+                        if client.writer.send_json(ServerMsg::OpenNative {
+                            member: member.name.clone(),
+                            prog,
+                            args,
+                            cwd,
+                        }) {
+                            client.in_native_open = true;
+                        } else {
+                            attached = None;
+                        }
+                    }
+                    Err(e) => {
+                        app.say(format!("{e:#}"));
+                        dirty = true;
+                    }
+                }
+            } else {
+                app.say("Attach a terminal before running /open");
+            }
+        }
+        if app.detach {
+            app.detach = false;
+            app.leave_prompt = None;
+            if let Some(client) = attached.take() {
+                client.writer.finish_with(ServerMsg::Detached {
+                    reason:
+                        "Detached — run `tangent` to reattach, or `tangent kill-server` to stop"
+                            .into(),
+                });
+            }
+        }
+        if app.quit {
+            if let Some(client) = attached.take() {
+                client.writer.finish_with(ServerMsg::Shutdown);
+            }
+            break;
+        }
+        if dirty
+            && let Some(client) = attached.as_ref()
+            && !client.in_native_open
+        {
+            if terminal.draw(|f| app.draw(f)).is_ok() {
+                let bytes = terminal.backend_mut().take_bytes();
+                if !bytes.is_empty() && !client.writer.send_ansi(bytes) {
+                    attached = None;
+                }
+            }
+            dirty = false;
+            last_idle_refresh = Instant::now();
+        }
+
+        let any_running =
+            !app.running.is_empty() || app.bg_channels.values().any(|s| !s.running.is_empty());
+        let timeout = if any_running || app.header_flash.is_some() {
+            Duration::from_millis(60)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        let mut handled = 0usize;
+        let mut next = carried
+            .take()
+            .or_else(|| daemon_rx.recv_timeout(timeout).ok());
+        while let Some(ev) = next.take() {
+            let mut continue_burst = false;
+            match ev {
+                DaemonInput::KillServer => {
+                    app.quit = true;
+                    break;
+                }
+                DaemonInput::Attach {
+                    client_id,
+                    writer,
+                    cols,
+                    rows,
+                    build_id,
+                    resume,
+                } => {
+                    if attached.as_ref().is_some_and(|c| c.in_native_open) {
+                        writer.finish_with(ServerMsg::Detached {
+                            reason: "Another terminal has a native /open session active — exit it first, then run `tangent` again".into(),
+                        });
+                        continue;
+                    }
+                    if let Some(prev) = attached.take() {
+                        prev.writer.finish_with(ServerMsg::Detached {
+                            reason: "Detached — attached from another terminal".into(),
+                        });
+                    }
+                    if let Some(cid) = resume {
+                        app.switch_channel(&cid);
+                    }
+                    if !build_id.is_empty() && build_id != daemon_build_id {
+                        app.say(
+                            "Daemon is running an older tangent binary — /quit and restart to pick up the new build",
+                        );
+                    }
+                    let cols = cols.max(1);
+                    let rows = rows.max(1);
+                    terminal.backend_mut().set_size(cols, rows);
+                    let _ = terminal.resize(Rect::new(0, 0, cols, rows));
+                    let _ = terminal.clear();
+                    attached = Some(AttachedClient {
+                        id: client_id,
+                        writer,
+                        in_native_open: false,
+                    });
+                    dirty = true;
+                }
+                DaemonInput::Disconnect { client_id } => {
+                    if attached.as_ref().is_some_and(|c| c.id == client_id) {
+                        attached = None;
+                        app.leave_prompt = None;
+                    }
+                }
+                DaemonInput::Client { client_id, msg } => {
+                    if attached.as_ref().is_none_or(|c| c.id != client_id) {
+                        continue;
+                    }
+                    match msg {
+                        ClientMsg::Resize { cols, rows } => {
+                            let cols = cols.max(1);
+                            let rows = rows.max(1);
+                            terminal.backend_mut().set_size(cols, rows);
+                            let _ = terminal.resize(Rect::new(0, 0, cols, rows));
+                            dirty = true;
+                        }
+                        ClientMsg::OpenDone {
+                            message,
+                            cols,
+                            rows,
+                        } => {
+                            if let Some(c) = attached.as_mut() {
+                                c.in_native_open = false;
+                            }
+                            app.say(message);
+                            let cols = cols.max(1);
+                            let rows = rows.max(1);
+                            terminal.backend_mut().set_size(cols, rows);
+                            let _ = terminal.resize(Rect::new(0, 0, cols, rows));
+                            let _ = terminal.clear();
+                            dirty = true;
+                        }
+                        other => {
+                            if let Some(tev) = other.to_term_event() {
+                                continue_burst = is_burst_event(&tev);
+                                app.on_event(tev);
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            handled += 1;
+            if continue_burst
+                && handled < MAX_EVENTS_PER_FRAME
+                && let Ok(peek) = daemon_rx.try_recv()
+            {
+                let peek_is_burst = matches!(
+                    &peek,
+                    DaemonInput::Client { msg, .. }
+                        if msg.to_term_event().as_ref().is_some_and(is_burst_event)
+                );
+                if peek_is_burst {
+                    next = Some(peek);
+                } else {
+                    carried = Some(peek);
+                }
+            }
+        }
+
+        if last_tick.elapsed() >= Duration::from_millis(100) {
+            if app.tick() {
+                dirty = true;
+            }
+            last_tick = Instant::now();
+        }
+        if attached.is_some() && !dirty && last_idle_refresh.elapsed() >= Duration::from_secs(30) {
+            dirty = true;
+        }
+    }
+    app.shutdown();
+    Ok(0)
+}
+
 /// Upper bound on queued events applied between two draws.
 const MAX_EVENTS_PER_FRAME: usize = 256;
 
@@ -544,6 +813,9 @@ struct ChannelApp {
     help: bool,
     prefix_armed: bool,
     stop_picker: bool,
+    leave_prompt: Option<LeavePrompt>,
+    daemon_mode: bool,
+    detach: bool,
     effort: EffortPicker,
     hover: Option<Position>,
     areas: LayoutAreas,
@@ -593,8 +865,13 @@ struct ChannelApp {
     always_allowed_tools: HashMap<String, HashSet<String>>,
     /// Live atomic mirror of `state.permission_policy` shared with running turns.
     live_policy: LivePolicy,
-    /// Active persistence error banner shown until a subsequent save succeeds.
-    save_error: Option<(String, Instant)>,
+    /// Active persistence error banners tracked separately so a successful
+    /// workspace save never clears a channel-save failure (and vice versa).
+    channel_save_error: Option<(String, Instant)>,
+    workspace_save_error: Option<(String, Instant)>,
+    /// Set by `/done` -> `q` on the last channel so `shutdown()` does not
+    /// re-create an unused channel file that was intentionally deleted.
+    skip_active_save_on_shutdown: bool,
     question_queue: VecDeque<QuestionRequest>,
     question_ui: QuestionUiState,
     question_hits: Vec<(Rect, QuestionHit)>,
@@ -666,6 +943,9 @@ impl ChannelApp {
             help: false,
             prefix_armed: false,
             stop_picker: false,
+            leave_prompt: None,
+            daemon_mode: false,
+            detach: false,
             effort: EffortPicker::default(),
             hover: None,
             areas: LayoutAreas::default(),
@@ -700,7 +980,9 @@ impl ChannelApp {
             inline_prompt_rect: None,
             always_allowed_tools: HashMap::new(),
             live_policy,
-            save_error: None,
+            channel_save_error: None,
+            workspace_save_error: None,
+            skip_active_save_on_shutdown: false,
             question_queue: VecDeque::new(),
             question_ui: QuestionUiState::default(),
             question_hits: Vec::new(),
@@ -719,11 +1001,44 @@ impl ChannelApp {
         self.notice = Some((msg.into(), Instant::now()));
     }
 
-    fn record_save_result(&mut self, res: Result<()>) {
+    pub(super) fn total_running_turns(&self) -> usize {
+        self.running.len()
+            + self
+                .bg_channels
+                .values()
+                .map(|s| s.running.len())
+                .sum::<usize>()
+    }
+
+    pub(super) fn request_ctrl_q(&mut self) {
+        if self.daemon_mode || self.total_running_turns() > 0 {
+            self.leave_prompt = Some(LeavePrompt::QuitOrDetach);
+        } else {
+            self.quit = true;
+        }
+    }
+
+    pub(super) fn active_save_error(&self) -> Option<&(String, Instant)> {
+        self.channel_save_error
+            .as_ref()
+            .or(self.workspace_save_error.as_ref())
+    }
+
+    fn record_channel_save_result(&mut self, res: Result<()>) {
         match res {
-            Ok(()) => self.save_error = None,
+            Ok(()) => self.channel_save_error = None,
             Err(e) => {
-                self.save_error = Some((format!("Save failed: {e}"), Instant::now()));
+                self.channel_save_error = Some((format!("Save failed: {e}"), Instant::now()));
+            }
+        }
+    }
+
+    fn record_workspace_save_result(&mut self, res: Result<()>) {
+        match res {
+            Ok(()) => self.workspace_save_error = None,
+            Err(e) => {
+                self.workspace_save_error =
+                    Some((format!("Workspace save failed: {e}"), Instant::now()));
             }
         }
     }
@@ -732,14 +1047,14 @@ impl ChannelApp {
         self.state.draft = self.main_input.text.clone();
         let res = self.store.as_ref().map(|store| store.save(&self.state));
         if let Some(res) = res {
-            self.record_save_result(res);
+            self.record_channel_save_result(res);
         }
     }
 
     fn save_channel_state(&mut self, st: &ChannelState) {
         let res = self.store.as_ref().map(|store| store.save(st));
         if let Some(res) = res {
-            self.record_save_result(res);
+            self.record_channel_save_result(res);
         }
     }
 
@@ -753,7 +1068,7 @@ impl ChannelApp {
         };
         let res = self.store.as_ref().map(|store| store.save_workspace(&ws));
         if let Some(res) = res {
-            self.record_save_result(res);
+            self.record_workspace_save_result(res);
         }
     }
 
@@ -793,14 +1108,19 @@ impl ChannelApp {
             changed = true;
         }
         if self
-            .save_error
+            .channel_save_error
             .as_ref()
             .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(5))
         {
             self.save();
-            if self.save_error.is_none() {
-                self.save_workspace();
-            }
+            changed = true;
+        }
+        if self
+            .workspace_save_error
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.save_workspace();
             changed = true;
         }
         if self
@@ -882,7 +1202,9 @@ impl ChannelApp {
         for st in bg_snapshots {
             self.save_channel_state(&st);
         }
-        self.save();
+        if !self.skip_active_save_on_shutdown {
+            self.save();
+        }
         self.save_workspace();
     }
 }

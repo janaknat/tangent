@@ -427,3 +427,106 @@ fn channel_navigation_shortcuts_cycle_and_toggle_previous_visited() {
     app.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
     assert_eq!(app.state.id, beta_id);
 }
+
+#[test]
+fn bootstrap_preserves_workspace_on_resume_and_preserves_archives_after_done_quit() {
+    let dir = std::env::temp_dir().join(format!("tangent-ws-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = ChannelStore::at(dir.clone());
+    let cfg = Config::default();
+
+    let mk_chan = |id: &str, name: &str, body: &str| {
+        let mut st = ChannelState::from_config(&cfg.channel);
+        st.id = id.into();
+        st.name = name.into();
+        st.push_message("you", "", body, None, false, false);
+        st
+    };
+
+    for (id, name, body) in [
+        ("ch-open-1", "one", "first"),
+        ("ch-open-2", "two", "second"),
+        ("ch-open-3", "three", "third"),
+        ("ch-arch-1", "old1", "archived one"),
+        ("ch-arch-2", "old2", "archived two"),
+    ] {
+        store.save(&mk_chan(id, name, body)).unwrap();
+    }
+    store
+        .save_workspace(&WorkspaceManifest {
+            version: 1,
+            open_channels: vec!["ch-open-1".into(), "ch-open-2".into(), "ch-open-3".into()],
+            active_channel: "ch-open-1".into(),
+            archived_channels: vec!["ch-arch-1".into(), "ch-arch-2".into()],
+            dnd: true,
+        })
+        .unwrap();
+
+    // 1. `--resume ch-open-2` preserves all 3 open channels, both archives, and DND.
+    let resumed = bootstrap_app_with_store(
+        cfg.clone(),
+        Options {
+            resume: Some("ch-open-2".into()),
+        },
+        true,
+        Some(ChannelStore::at(dir.clone())),
+    )
+    .unwrap();
+    assert_eq!(resumed.state.id, "ch-open-2");
+    assert_eq!(
+        resumed.open_order,
+        vec!["ch-open-1", "ch-open-2", "ch-open-3"]
+    );
+    assert_eq!(resumed.bg_channels.len(), 2);
+    assert_eq!(resumed.archived_channels, vec!["ch-arch-1", "ch-arch-2"]);
+    assert!(resumed.dnd);
+
+    // 2. `/done` -> `q` on an unused last channel deletes its file AND `shutdown()`
+    //    must NOT recreate it, while keeping `archived_channels` intact in workspace.json.
+    let mut unused = ChannelState::from_config(&cfg.channel);
+    unused.id = "ch-unused-last".into();
+    seed_welcome_message(&mut unused);
+    store.save(&unused).unwrap();
+    store
+        .save_workspace(&WorkspaceManifest {
+            version: 1,
+            open_channels: vec!["ch-unused-last".into()],
+            active_channel: "ch-unused-last".into(),
+            archived_channels: vec!["ch-arch-1".into(), "ch-arch-2".into()],
+            dnd: true,
+        })
+        .unwrap();
+
+    let mut app_last = bootstrap_app_with_store(
+        cfg.clone(),
+        Options { resume: None },
+        true,
+        Some(ChannelStore::at(dir.clone())),
+    )
+    .unwrap();
+    assert_eq!(app_last.state.id, "ch-unused-last");
+    app_last.run_slash("done");
+    assert_eq!(app_last.leave_prompt, Some(LeavePrompt::DoneLastChannel));
+    app_last.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(app_last.quit);
+    app_last.shutdown();
+
+    assert!(
+        store.load("ch-unused-last").is_err(),
+        "unused last channel must stay deleted after shutdown"
+    );
+
+    // 3. Starting again with empty `open_channels` still loads `archived_channels` and `dnd`!
+    let next_start = bootstrap_app_with_store(
+        cfg,
+        Options { resume: None },
+        true,
+        Some(ChannelStore::at(dir.clone())),
+    )
+    .unwrap();
+    assert_eq!(next_start.archived_channels, vec!["ch-arch-1", "ch-arch-2"]);
+    assert!(next_start.dnd);
+    assert_eq!(next_start.open_order.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

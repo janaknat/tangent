@@ -186,11 +186,23 @@ impl ChannelApp {
                 return;
             }
             "done" | "archive" => {
-                self.archive_active_channel();
+                if self.open_order.len() == 1 && self.running.is_empty() {
+                    self.leave_prompt = Some(LeavePrompt::DoneLastChannel);
+                } else {
+                    self.archive_active_channel();
+                }
                 return;
             }
             "dnd" => {
                 self.toggle_dnd();
+                return;
+            }
+            "detach" => {
+                if self.daemon_mode {
+                    self.detach = true;
+                } else {
+                    self.say("Not running in daemon mode (started with --no-daemon)");
+                }
                 return;
             }
             "steer" => {
@@ -504,9 +516,7 @@ impl ChannelApp {
                     self.open_thread = None;
                     self.focus = Focus::Main;
                 } else {
-                    self.say(
-                        "Last open channel — use /quit (or Ctrl-Q) to quit tangent, or /done to start a fresh one",
-                    );
+                    self.leave_prompt = Some(LeavePrompt::QuitOrDetach);
                 }
                 return;
             }

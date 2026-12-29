@@ -22,7 +22,7 @@ impl ChannelApp {
 
     pub(super) fn on_key_dispatch(&mut self, k: KeyEvent) {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
-            self.quit = true;
+            self.request_ctrl_q();
             return;
         }
         if self.keys.is_tangerine(k) {

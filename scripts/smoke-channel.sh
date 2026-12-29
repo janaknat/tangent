@@ -11,6 +11,7 @@ RUN_N=0
 SOCK=""
 T() { tmux -L "$SOCK" "$@"; }
 cleanup() {
+    env XDG_CONFIG_HOME="$WORK/cfg" XDG_STATE_HOME="$WORK/state" "$BIN" kill-server >/dev/null 2>&1 || true
     for i in $(seq 1 "$RUN_N"); do
         tmux -L "${SOCK_BASE}-${i}" kill-server 2>/dev/null || true
     done
@@ -52,6 +53,8 @@ if stream_in:
         last_line = [l for l in prompt.splitlines() if l.strip()][-1] if prompt.strip() else ""
         if "SLOW_TURN" in last_line:
             time.sleep(10)
+        if "DELAY_TURN" in last_line:
+            time.sleep(2.0)
         perm_res = ""
         if "TRY_EDIT" in last_line and forked:
             req = {
@@ -361,7 +364,7 @@ gone() {
 }
 key() { T send-keys -t s "$@"; sleep 0.6; }
 
-start ""
+start "--no-daemon"
 expect "claude ✎" "channel starts with claude as writer"
 expect "agy" "channel starts with agy active"
 expect "chatgpt" "channel starts with chatgpt active"
@@ -501,9 +504,104 @@ expect "Auto-handoff limit → 5 hops" "/hops updates auto-handoff limit live"
 key 'C-q'
 sleep 0.6
 
-start ""
+start "--no-daemon"
 expect "worker ✎" "restarting tangent restores added member and writer"
 expect "Auto-handoff limit → 5 hops" "restarting tangent resumes previous channel history"
 key 'C-q'
 sleep 0.5
+
+# --- Native daemon detach / reattach end-to-end checks ---
+start ""
+expect "worker ✎" "daemon auto-starts and attaches seamlessly"
+
+# Single-instance lock: `--no-daemon` refuses to start while a daemon holds state_dir().
+NO_DAEMON_OUT=$(env PATH="$WORK/bin:$PATH" XDG_CONFIG_HOME="$WORK/cfg" XDG_STATE_HOME="$WORK/state" "$BIN" --no-daemon 2>&1 || true)
+if echo "$NO_DAEMON_OUT" | grep -qF "another tangent instance"; then
+    echo "ok   --no-daemon refuses to start alongside live daemon"
+else
+    echo "FAIL --no-daemon lock check ($NO_DAEMON_OUT)"
+    fail=1
+fi
+
+key '@worker DELAY_TURN survive detach' Enter
+sleep 0.4
+key '/detach' Enter
+expect "[tangent] Detached" "/detach disconnects client while keeping daemon running"
+sleep 2.6
+
+start ""
+expect "heard: [you]: @worker DELAY_TURN survive detach" "reattaching sees turn that finished while detached"
+
+# Detach with an open permission card, reattach at a different size, and resolve it.
+key '@worker NEED_PERM while detached' Enter
+expect "Do you want to proceed?" "permission card appears before detach"
+key 'C-q'
+expect "[d] detach" "Ctrl-Q prompts to detach or quit in daemon mode"
+key 'd'
+expect "[tangent] Detached" "pressing d on Ctrl-Q prompt detaches cleanly"
+
+# Reattach at a smaller terminal size (110x28): pending permission card is still there and resolves.
+RUN_N=$((RUN_N + 1))
+SOCK="${SOCK_BASE}-${RUN_N}"
+env PATH="$WORK/bin:$PATH" XDG_CONFIG_HOME="$WORK/cfg" XDG_STATE_HOME="$WORK/state" \
+    tmux -L "$SOCK" new-session -d -s s -x 110 -y 28 -c "$PWD" "'$BIN'; sleep 60"
+expect "Do you want to proceed?" "reattaching at 110x28 preserves pending permission card"
+key Enter
+expect "perm=allow heard: [you]: @worker NEED_PERM while detached" "resolving permission card after reattach unblocks turn"
+
+# Second terminal takeover cleanly detaches the first terminal.
+FIRST_SOCK="$SOCK"
+RUN_N=$((RUN_N + 1))
+SOCK="${SOCK_BASE}-${RUN_N}"
+env PATH="$WORK/bin:$PATH" XDG_CONFIG_HOME="$WORK/cfg" XDG_STATE_HOME="$WORK/state" \
+    tmux -L "$SOCK" new-session -d -s s -x 150 -y 36 -c "$PWD" "'$BIN'; sleep 60"
+expect "worker ✎" "second terminal attaches and takes over session"
+if tmux -L "$FIRST_SOCK" capture-pane -p -t s | grep -qF "attached from another terminal"; then
+    echo "ok   first terminal receives clean takeover detach notice"
+else
+    echo "FAIL first terminal takeover detach notice"
+    tmux -L "$FIRST_SOCK" capture-pane -p -t s
+    fail=1
+fi
+
+# Abrupt client hangup mid-turn does not interrupt the daemon's running turn,
+# and the disconnected client process exits cleanly instead of spinning on POLLHUP.
+CLIENT_PID=$(tmux -L "$SOCK" list-panes -t s -F '#{pane_pid}' | xargs -r pgrep -P | head -n 1 || true)
+key '@worker DELAY_TURN survive sigkill' Enter
+sleep 0.4
+T kill-server 2>/dev/null || true
+sleep 0.5
+if [ -n "$CLIENT_PID" ] && kill -0 "$CLIENT_PID" 2>/dev/null; then
+    echo "FAIL client pid $CLIENT_PID lingered after PTY hangup"
+    kill -9 "$CLIENT_PID" 2>/dev/null || true
+    fail=1
+else
+    echo "ok   client exits cleanly on PTY hangup (no CPU spin)"
+fi
+sleep 2.2
+start ""
+expect "heard: [you]: @worker DELAY_TURN survive sigkill" "abrupt client disconnect leaves turn running to completion"
+key '/detach' Enter
+expect "[tangent] Detached" "detach before frozen-client check"
+
+# Frozen client (connects, attaches, never reads) must NOT freeze daemon or kill-server.
+python3 - "$WORK/state/tangent/daemon.sock" <<'PY' &
+import json, socket, struct, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+payload = json.dumps({"type": "attach", "cols": 120, "rows": 36, "build_id": "", "resume": None}).encode()
+s.sendall(struct.pack(">I", len(payload) + 1) + b"\x02" + payload)
+time.sleep(15)
+PY
+FROZEN_PID=$!
+sleep 0.4
+KILL_OUT=$(env PATH="$WORK/bin:$PATH" XDG_CONFIG_HOME="$WORK/cfg" XDG_STATE_HOME="$WORK/state" "$BIN" kill-server 2>&1)
+KILL_RC=$?
+kill "$FROZEN_PID" 2>/dev/null || true
+if [ "$KILL_RC" -eq 0 ] && echo "$KILL_OUT" | grep -qF "Stopped tangent server"; then
+    echo "ok   tangent kill-server stops daemon cleanly even with a frozen client"
+else
+    echo "FAIL tangent kill-server with frozen client (rc=$KILL_RC: $KILL_OUT)"
+    fail=1
+fi
 exit $fail

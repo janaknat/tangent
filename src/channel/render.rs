@@ -527,8 +527,84 @@ impl ChannelApp {
         } else {
             ""
         };
-        let (text, style): (Line<'static>, Style) = if self.stop_picker && !self.running.is_empty()
-        {
+        let (text, style): (Line<'static>, Style) = if let Some(prompt) = self.leave_prompt {
+            let mut spans = Vec::new();
+            let running = self.total_running_turns();
+            match prompt {
+                LeavePrompt::QuitOrDetach => {
+                    let head = if running > 0 {
+                        format!(" {running} running — ")
+                    } else {
+                        " Leave: ".into()
+                    };
+                    spans.push(Span::styled(
+                        head,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    if self.daemon_mode {
+                        spans.push(Span::styled(
+                            "[d] ",
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        spans.push(Span::styled("detach  ", Style::default().fg(Color::White)));
+                    }
+                    spans.push(Span::styled(
+                        "[q] ",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        if running > 0 {
+                            "stop & quit  "
+                        } else {
+                            "quit  "
+                        },
+                        Style::default().fg(Color::White),
+                    ));
+                    spans.push(Span::styled(
+                        "· Esc cancel",
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                LeavePrompt::DoneLastChannel => {
+                    spans.push(Span::styled(
+                        " Archive: ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        "[n] ",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled("new  ", Style::default().fg(Color::White)));
+                    if self.daemon_mode {
+                        spans.push(Span::styled(
+                            "[d] ",
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        spans.push(Span::styled("detach  ", Style::default().fg(Color::White)));
+                    }
+                    spans.push(Span::styled(
+                        "[q] ",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled("quit  ", Style::default().fg(Color::White)));
+                    spans.push(Span::styled(
+                        "· Esc cancel",
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+            }
+            (Line::from(spans), Style::default().fg(Color::Gray))
+        } else if self.stop_picker && !self.running.is_empty() {
             let mut spans = vec![Span::styled(
                 " Stop: ",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -612,12 +688,12 @@ impl ChannelApp {
             };
             (
                 format!(
-                    " {pfx} … (]: next ch · [: prev ch · -: last ch · j: attention · k: channels · a: HUD · t: Tangerine · ?: help)"
+                    " {pfx} … (]: next ch · [: prev ch · -: last ch · j: attention · k: channels · a: HUD · ?: help)"
                 )
                 .into(),
                 Style::default().fg(Color::Yellow),
             )
-        } else if let Some((err, _)) = &self.save_error {
+        } else if let Some((err, _)) = self.active_save_error() {
             (
                 format!(" ! {err} (retrying…)").into(),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -875,10 +951,8 @@ impl ChannelApp {
             Line::from(format!(
                 " {hud_key:<27} attend Tangerine HUD dispatch (y/a/n/j/l)"
             )),
-            Line::from(format!(
-                " {pfx} d / /dnd{:<17} toggle Do Not Disturb for HUD toasts",
-                ""
-            )),
+            Line::from(" /dnd                        toggle Do Not Disturb for HUD toasts"),
+            Line::from(" /detach                     detach terminal (keep agents running)"),
             Line::from(" ↑ (on empty input)          edit/drop queued follow-up (or history)"),
             Line::from(""),
             Line::from(" Keys & Mouse  (customize under [channel.keys] in config.toml)"),
@@ -912,8 +986,10 @@ impl ChannelApp {
                 " {pfx} p / /post{:<16} post thread's latest answer to main",
                 ""
             )),
-            Line::from(" /exit (or /close)           close active thread or channel"),
-            Line::from(" Ctrl-Q / /quit              save all channels and quit tangent"),
+            Line::from(" /exit (or /close)           close thread/channel (prompts on last)"),
+            Line::from(
+                " Ctrl-Q / /quit              prompt to detach or quit (/quit stops immediately)",
+            ),
         ];
         let w = 78.min(area.width);
         let h = (lines.len() as u16 + 2).min(area.height);

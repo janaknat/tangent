@@ -4,6 +4,9 @@ use super::*;
 
 impl ChannelApp {
     pub(super) fn on_mouse(&mut self, m: MouseEvent) {
+        if self.leave_prompt.is_some() {
+            return;
+        }
         let pos = Position::new(m.column, m.row);
         self.hover = Some(pos);
         match m.kind {

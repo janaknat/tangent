@@ -523,9 +523,37 @@ impl ChannelApp {
         self.save_workspace();
     }
 
+    /// Archives (or deletes if unused) the active channel right before quitting
+    /// from `/done` on the last open channel, without creating a spare channel.
+    pub(super) fn archive_active_channel_for_quit(&mut self) {
+        let archived_id = self.state.id.clone();
+        self.state.draft = self.main_input.text.clone();
+        self.state.mark_read();
+        let unused = self.state.is_unused();
+        if unused {
+            if let Some(store) = &self.store {
+                let _ = store.delete(&archived_id);
+            }
+            self.archived_channels.retain(|id| id != &archived_id);
+        } else {
+            self.save();
+            if !self.archived_channels.contains(&archived_id) {
+                self.archived_channels.push(archived_id.clone());
+            }
+        }
+        self.open_order.retain(|id| id != &archived_id);
+        self.dispatches.retain(|d| d.channel_id != archived_id);
+        self.skip_active_save_on_shutdown = true;
+        self.save_workspace();
+    }
+
     pub(super) fn archive_active_channel(&mut self) {
         if !self.running.is_empty() {
-            return self.say("Stop running turns (Esc) before archiving this channel");
+            return self.say(if self.daemon_mode {
+                "Stop running turns (Esc) before archiving, or use /detach"
+            } else {
+                "Stop running turns (Esc) before archiving this channel"
+            });
         }
         let archived_id = self.state.id.clone();
         let archived_name = self.state.display_name().to_string();

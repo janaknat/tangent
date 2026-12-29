@@ -319,7 +319,7 @@ fn always_allow_is_scoped_per_agent_and_save_errors_surface_in_footer() {
     std::fs::write(&bad_path, b"blocker").unwrap();
     app.store = Some(ChannelStore::at(bad_path.clone()));
     app.save();
-    assert!(app.save_error.is_some());
+    assert!(app.active_save_error().is_some());
     let (w, h) = (120u16, 20u16);
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
@@ -332,7 +332,7 @@ fn always_allow_is_scoped_per_agent_and_save_errors_surface_in_footer() {
     let _ = std::fs::remove_dir_all(&ok_dir);
     app.store = Some(ChannelStore::at(ok_dir.clone()));
     app.save();
-    assert!(app.save_error.is_none());
+    assert!(app.active_save_error().is_none());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

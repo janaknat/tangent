@@ -28,14 +28,24 @@ cargo install --path .
 ## Use
 
 ```sh
-tangent                      # open tangent (automatically restores open channels & sessions)
+tangent                      # attach to running server (or start one automatically)
 tangent --resume <id>        # open a specific saved or archived channel by ID
+tangent --no-daemon          # run directly in the foreground without background daemon
+tangent kill-server          # stop the background server cleanly
 ```
+
+By default, `tangent` runs a lightweight background daemon over a private
+`0600` Unix socket in your state directory so closing your terminal, dropping
+SSH, or typing `/detach` leaves all running Claude, Gemini, and ChatGPT turns
+working in the background. Running `tangent` again reattaches right where you
+left off. Because the daemon keeps its startup environment, changes to `PATH`,
+your SSH agent, or `config.toml` take effect after `/quit` (or
+`tangent kill-server`) and restarting.
 
 Everything else — switching the writer (`/writer`), default routing
 (`/default`), models (`/model`), permissions (`Shift-Tab` / `/permissions`),
-and opening parallel channels (`/new`) — is handled inside the TUI or in
-`config.toml`.
+Do Not Disturb (`/dnd`), and opening parallel channels (`/new`) — is handled
+inside the TUI or in `config.toml`.
 
 ## Features
 
@@ -66,7 +76,8 @@ and opening parallel channels (`/new`) — is handled inside the TUI or in
 - **Multi-channel workspace & Tangerine HUD:**
   - **`/new [name] [--worktree | dir]`**, **`/rename <name>`**, and **`/done`** manage persistent parallel channels (optionally in isolated git worktrees so writers never collide).
   - **`Ctrl-K`** (`C-\ k`) opens the fuzzy channel switcher (with archived channels and inline rename); **`C-\ b`** (`/sidebar`) toggles the persistent channels & threads sidebar; **`C-\ j`** jumps to the next channel needing attention.
-  - **Tangerine HUD (`Ctrl-T` / `C-\ a`):** surfaces background-channel permission requests and questions in a non-blocking top-right toast and a focusable home-row modal (`y/a/n/j/l`) without stealing focus from your active channel. **`C-\ d`** (`/dnd`) toggles Do Not Disturb (tinting dividers red and showing a clickable `DND` footer badge).
+  - **Tangerine HUD (`Ctrl-T` / `C-\ a`):** surfaces background-channel permission requests and questions in a non-blocking top-right toast and a focusable home-row modal (`y/a/n/j/l`) without stealing focus from your active channel. **`/dnd`** (or clicking the red `DND` footer badge) toggles Do Not Disturb.
+  - **Native detach & reattach:** **`/detach`** (or closing your terminal / losing SSH) disconnects your UI while running agents finish turns, save state, and queue any prompts. **`Ctrl-Q`**, **`/exit`** on the last channel, and **`/done`** on the last channel ask whether to detach or quit; **`/quit`** or **`tangent kill-server`** stops the daemon directly.
 - **Slack-style side threads:** click any message (or type `>> <text>` / press `Ctrl+Enter` /
   `C-\ Enter` in main) to open a side-by-side read-only thread on that message, with its
   own `[ ] Send to main channel also` checkbox (`<< <text>` / `Ctrl-S` / `Ctrl+Enter` /
@@ -153,8 +164,6 @@ any account.
 
 ## Next steps
 
-- **Native detach/reattach** (0.2): keep long-running agent turns alive across
-  terminal disconnects without requiring tmux or screen.
 - **Packaging:** `dist` release builds and installers, a Homebrew tap,
   `cargo binstall`.
 
