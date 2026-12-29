@@ -6,9 +6,16 @@ set -uo pipefail
 BIN="$PWD/target/release/tangent"
 [ -x "$BIN" ] || { echo "build first: cargo build --release" >&2; exit 1; }
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tangent-ch-smoke.XXXXXX")
-SOCK="tangent-ch-smoke-$$"
+SOCK_BASE="tangent-ch-smoke-$$"
+RUN_N=0
+SOCK=""
 T() { tmux -L "$SOCK" "$@"; }
-cleanup() { T kill-server 2>/dev/null || true; rm -rf "$WORK"; }
+cleanup() {
+    for i in $(seq 1 "$RUN_N"); do
+        tmux -L "${SOCK_BASE}-${i}" kill-server 2>/dev/null || true
+    done
+    rm -rf "$WORK"
+}
 trap cleanup EXIT
 
 mkdir -p "$WORK/cfg/tangent" "$WORK/state" "$WORK/bin"
@@ -328,7 +335,11 @@ command = ["$WORK/bin/fake-codex"]
 EOF
 
 start() {
-    T kill-server 2>/dev/null || true
+    if [ -n "$SOCK" ]; then
+        T kill-server 2>/dev/null || true
+    fi
+    RUN_N=$((RUN_N + 1))
+    SOCK="${SOCK_BASE}-${RUN_N}"
     env PATH="$WORK/bin:$PATH" XDG_CONFIG_HOME="$WORK/cfg" XDG_STATE_HOME="$WORK/state" \
         tmux -L "$SOCK" new-session -d -s s -x 150 -y 36 -c "$PWD" "'$BIN' $1; sleep 60"
 }
