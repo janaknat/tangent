@@ -147,8 +147,8 @@ fn header_pills_show_compaction_pct_with_threshold_colors() {
 
     let buf = draw(&mut app);
     let row = render_rows(&buf, w, h)[0].concat();
-    assert!(row.contains("claude ✎   25% "), "{row}");
-    assert!(row.contains("gemini   60% "), "{row}");
+    assert!(row.contains("claude ✎     25% "), "{row}");
+    assert!(row.contains("gemini    60% "), "{row}");
     let idle_claude_w = app
         .header_hits
         .iter()
@@ -172,10 +172,10 @@ fn header_pills_show_compaction_pct_with_threshold_colors() {
     };
     let c25 = find_cell(&buf, "25%");
     let c60 = find_cell(&buf, "60%");
-    // Active pill (claude) keeps its own solid pill bg with dark-green text;
-    // inactive pill (gemini) keeps dark-gray bg with bright-orange text.
-    assert_eq!(buf[(c25, 0)].fg, Color::Indexed(22));
-    assert_eq!(buf[(c25, 0)].bg, member_color(&app.state, "claude"));
+    // Both active and inactive pills render the `%` in a dark right-side badge
+    // so green/orange/red never clashes with yellow/green/cyan pill fills.
+    assert_eq!(buf[(c25, 0)].fg, Color::Green);
+    assert_eq!(buf[(c25, 0)].bg, Color::Indexed(235));
     assert_eq!(buf[(c60, 0)].fg, Color::Indexed(208));
     assert_eq!(buf[(c60, 0)].bg, Color::Indexed(236));
 
@@ -199,7 +199,7 @@ fn header_pills_show_compaction_pct_with_threshold_colors() {
     app.state.members.get_mut("claude").unwrap().context_used = 40_000; // 5%
     let buf_run = draw(&mut app);
     let run_row = render_rows(&buf_run, w, h)[0].concat();
-    assert!(run_row.contains("claude ✎ ⠋  5% "), "{run_row}");
+    assert!(run_row.contains("claude ✎  ⠋   5% "), "{run_row}");
     let running_claude_w = app
         .header_hits
         .iter()
@@ -435,4 +435,91 @@ fn sidebar_stays_open_with_thread_focus_weighted_and_renders_threads_and_done() 
     app.toggle_sidebar();
     term.draw(|f| app.draw(f)).unwrap();
     assert!(app.areas.sidebar.is_some());
+}
+
+#[test]
+fn header_omits_threads_and_hud_footer_keeps_default_and_mode_aligned_and_dnd_tints_dividers() {
+    let mut app = app();
+    app.state.default_target = state::DefaultTarget::Member("gemini".into());
+    let (w, h) = (120u16, 20u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+
+    let draw_rows = |app: &mut ChannelApp, term: &mut Terminal<TestBackend>| {
+        term.draw(|f| app.draw(f)).unwrap();
+        let rows = render_rows(term.backend().buffer(), w, h);
+        (rows[0].concat(), rows[h as usize - 1].concat())
+    };
+
+    let col_of = |row: &str, needle: &str| {
+        row.find(needle)
+            .map(|byte_idx| UnicodeWidthStr::width(&row[..byte_idx]))
+    };
+
+    // Header has no `threads`, `hud`, or `default` pills.
+    let (header, footer_accept) = draw_rows(&mut app, &mut term);
+    assert!(!header.contains("threads"), "header: {header}");
+    assert!(!header.contains("hud"), "header: {header}");
+    assert!(!header.contains("default"), "header: {header}");
+    assert!(
+        footer_accept.contains("default: @gemini | mode: accept-edits (S-Tab)"),
+        "footer: {footer_accept}"
+    );
+    let def_col_accept = col_of(&footer_accept, "default: @gemini").unwrap();
+    let mode_col_accept = col_of(&footer_accept, "mode:").unwrap();
+
+    // Switching permission modes keeps `default:` and `mode:` in the exact same columns.
+    app.state.permission_policy = PermissionPolicy::Auto;
+    let (_, footer_auto) = draw_rows(&mut app, &mut term);
+    assert!(
+        footer_auto.contains("default: @gemini | mode: auto (S-Tab)"),
+        "footer: {footer_auto}"
+    );
+    assert_eq!(
+        col_of(&footer_auto, "default: @gemini"),
+        Some(def_col_accept),
+        "default shifted between accept-edits and auto:\n{footer_accept}\n{footer_auto}"
+    );
+    assert_eq!(
+        col_of(&footer_auto, "mode:"),
+        Some(mode_col_accept),
+        "mode shifted between accept-edits and auto:\n{footer_accept}\n{footer_auto}"
+    );
+
+    app.state.permission_policy = PermissionPolicy::Yolo;
+    let (_, footer_yolo) = draw_rows(&mut app, &mut term);
+    assert_eq!(
+        col_of(&footer_yolo, "default: @gemini"),
+        Some(def_col_accept)
+    );
+    assert_eq!(col_of(&footer_yolo, "mode:"), Some(mode_col_accept));
+
+    // Enabling DND tints input and sidebar dividers red and shows a clickable footer DND badge.
+    app.toggle_dnd();
+    let (header_dnd, footer_dnd) = draw_rows(&mut app, &mut term);
+    assert!(!header_dnd.contains("DND"), "header: {header_dnd}");
+    assert!(footer_dnd.contains(" DND "), "footer: {footer_dnd}");
+    assert_eq!(
+        col_of(&footer_dnd, "default: @gemini"),
+        Some(def_col_accept)
+    );
+    assert_eq!(col_of(&footer_dnd, "mode:"), Some(mode_col_accept));
+
+    let buf = term.backend().buffer();
+    let in_div_y = app.areas.main_input.y;
+    let in_div_x = app.areas.main_input.x;
+    assert_eq!(buf[(in_div_x, in_div_y)].fg, Color::Red);
+    if let Some(sd) = app.areas.sidebar_divider {
+        assert_eq!(buf[(sd.x, sd.y)].fg, Color::Red);
+    }
+
+    // Clicking the footer DND badge turns DND back off.
+    let dnd_rect = app.dnd_hit.expect("footer DND hit rect recorded");
+    assert_eq!(dnd_rect.y, h - 1);
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dnd_rect.x + 1,
+        row: dnd_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.dnd);
 }

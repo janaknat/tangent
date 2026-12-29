@@ -416,7 +416,8 @@ const SCIENTIST_NAMES: &[&str] = &[
 fn provider_label(kind: MemberKind) -> &'static str {
     match kind {
         MemberKind::Claude => "claude",
-        MemberKind::Agy => "gemini",
+        MemberKind::Gemini => "gemini",
+        MemberKind::Chatgpt => "chatgpt",
     }
 }
 
@@ -475,6 +476,50 @@ impl ChannelState {
             last_read_msg_id: 0,
             interrupted: false,
         }
+    }
+
+    /// Adds any configured default members whose CLI binary is installed on
+    /// `PATH` and that have never been added (or removed) in this channel.
+    /// Respects explicit `/remove` (which leaves the entry with `enabled: false`).
+    pub fn sync_installed_defaults(&mut self, cfg: &ChannelConfig) -> Vec<String> {
+        self.sync_installed_defaults_with(cfg, binary_on_path)
+    }
+
+    pub fn sync_installed_defaults_with<F: Fn(&str) -> bool>(
+        &mut self,
+        cfg: &ChannelConfig,
+        has_bin: F,
+    ) -> Vec<String> {
+        let mut added = Vec::new();
+        for (name, mc) in &cfg.members {
+            if self.members.contains_key(name) {
+                continue;
+            }
+            let command = mc.resolved_command();
+            if command.first().is_none_or(|b| !has_bin(b)) {
+                continue;
+            }
+            self.members.insert(
+                name.clone(),
+                MemberState {
+                    name: name.clone(),
+                    kind: mc.kind,
+                    command,
+                    model: mc.model.clone(),
+                    options: mc.options.clone(),
+                    extra_args: mc.extra_args.clone(),
+                    enabled: true,
+                    session_id: None,
+                    last_seen_id: 0,
+                    deferred_seen_ids: Vec::new(),
+                    last_briefed: None,
+                    context_used: 0,
+                    context_limit: 0,
+                },
+            );
+            added.push(name.clone());
+        }
+        added
     }
 
     /// Disables default seats whose underlying CLI binary isn't installed on
@@ -622,7 +667,12 @@ impl ChannelState {
     pub fn add_member(&mut self, name: &str, kind: MemberKind, model: String) -> Result<String> {
         let cleaned = name.trim().trim_start_matches('@').to_ascii_lowercase();
         let name = if cleaned.is_empty() {
-            self.pick_auto_member_name()
+            let default_handle = provider_label(kind);
+            if !self.members.get(default_handle).is_some_and(|m| m.enabled) {
+                default_handle.to_string()
+            } else {
+                self.pick_auto_member_name()
+            }
         } else {
             cleaned
         };
@@ -641,7 +691,8 @@ impl ChannelState {
         }
         let command = match kind {
             MemberKind::Claude => vec!["claude".into()],
-            MemberKind::Agy => vec!["agy".into()],
+            MemberKind::Gemini => vec!["agy".into()],
+            MemberKind::Chatgpt => vec!["codex".into()],
         };
         let entry = self
             .members
@@ -941,13 +992,13 @@ impl ChannelState {
         if let Some(why) = options::reserved(kind, &key) {
             bail!("`{key}` is {why}");
         }
-        // `agy` calls effort `thought_level` over ACP and `--effort` on the CLI.
+        // Gemini (`agy`) calls effort `thought_level` over ACP and `--effort` on the CLI.
         let alias = match (kind, key.as_str()) {
-            (MemberKind::Agy, "effort") => {
+            (MemberKind::Gemini, "effort") => {
                 key = options::effort_key(kind).to_string();
                 Some("effort")
             }
-            (MemberKind::Agy, "thought_level") => Some("effort"),
+            (MemberKind::Gemini, "thought_level") => Some("effort"),
             _ => None,
         };
         let m = self.members.get_mut(&name).unwrap();
@@ -963,10 +1014,23 @@ impl ChannelState {
                 format!("@{name} has no `{key}` set")
             });
         }
-        let acp = kind == MemberKind::Agy;
+        let acp = kind == MemberKind::Gemini;
         let mut specs =
             options::cached_flags(&options::help_argv(kind, &m.command, acp)).unwrap_or_default();
-        specs.extend(options::cached_session(&m.command).unwrap_or_default());
+        if acp {
+            specs.extend(options::cached_session(&m.command).unwrap_or_default());
+        }
+        if kind == MemberKind::Chatgpt
+            && key == "effort"
+            && let Some(info) = options::effort_info(kind, &m.command, &m.model)
+            && !info.levels.is_empty()
+            && !info.levels.iter().any(|l| l == value)
+        {
+            bail!(
+                "`{value}` isn't a valid effort: {}",
+                info.levels.join(" | ")
+            );
+        }
         options::validate(&specs, &key, value)?;
         let note = if specs.is_empty() || options::is_advertised(&specs, &key) {
             String::new()
@@ -1207,6 +1271,36 @@ impl ChannelState {
         }
     }
 
+    /// Concise prompt label without the `(last)` suffix (shown in the footer).
+    pub fn default_prompt_label(&self) -> String {
+        match &self.default_target {
+            DefaultTarget::All => "all".into(),
+            DefaultTarget::Last => self
+                .last_addressed
+                .clone()
+                .or_else(|| self.fallback_member())
+                .unwrap_or_else(|| "last".into()),
+            DefaultTarget::Member(name) => name.clone(),
+        }
+    }
+
+    /// Footer-formatted default target with `@` prefix, plus the concrete
+    /// member name (when one is targeted) for colouring.
+    pub fn default_mention_target(&self) -> (String, Option<String>) {
+        match &self.default_target {
+            DefaultTarget::All => ("@all".into(), None),
+            DefaultTarget::Last => match self
+                .last_addressed
+                .clone()
+                .or_else(|| self.fallback_member())
+            {
+                Some(m) => (format!("@{m} (last)"), Some(m)),
+                None => ("last".into(), None),
+            },
+            DefaultTarget::Member(name) => (format!("@{name}"), Some(name.clone())),
+        }
+    }
+
     /// If the triggering message (`up_to_msg_id`) in a main-channel turn is a
     /// user native CLI slash command (sent via `//cmd` or `@agent //cmd`),
     /// returns `(msg_id, "/cmd ...")`. Kept in one helper so `build_turn_prompt`
@@ -1225,6 +1319,13 @@ impl ChannelState {
         Some((msg.id, cmd))
     }
 
+    /// True when `up_to_msg_id` is a main-channel native CLI slash command
+    /// (`//cmd` / `@agent //cmd`), which must run standalone and never be
+    /// coalesced with adjacent turns.
+    pub fn is_native_slash_msg(&self, member_name: &str, up_to_msg_id: u64) -> bool {
+        self.main_native_slash(member_name, up_to_msg_id).is_some()
+    }
+
     /// Builds the prompt sent to `member` for a turn: includes role framing on
     /// first turn (or whenever role/write-baton changed) plus all unseen
     /// channel messages (and thread context when replying in a thread).
@@ -1233,6 +1334,28 @@ impl ChannelState {
         member_name: &str,
         thread_root: Option<u64>,
         up_to_msg_id: u64,
+    ) -> String {
+        self.build_turn_prompt_inner(member_name, thread_root, up_to_msg_id, false)
+    }
+
+    /// Builds a full fresh-session prompt (briefing + entire history up to
+    /// `up_to_msg_id`), used when resuming a backend session fails and falls
+    /// back to starting a brand-new session.
+    pub fn build_turn_prompt_fresh(
+        &self,
+        member_name: &str,
+        thread_root: Option<u64>,
+        up_to_msg_id: u64,
+    ) -> String {
+        self.build_turn_prompt_inner(member_name, thread_root, up_to_msg_id, true)
+    }
+
+    fn build_turn_prompt_inner(
+        &self,
+        member_name: &str,
+        thread_root: Option<u64>,
+        up_to_msg_id: u64,
+        force_fresh: bool,
     ) -> String {
         let Some(member) = self.members.get(member_name) else {
             return String::new();
@@ -1244,10 +1367,11 @@ impl ChannelState {
             return native_cmd.to_string();
         }
         let provider = provider_label(member.kind);
-        let has_existing_session = match thread_root {
-            Some(root) => self.thread_session(root, member_name).is_some(),
-            None => member.session_id.is_some(),
-        };
+        let has_existing_session = !force_fresh
+            && match thread_root {
+                Some(root) => self.thread_session(root, member_name).is_some(),
+                None => member.session_id.is_some(),
+            };
         let can_write = !is_thread && self.can_write(member_name);
         let roster: Vec<String> = self
             .active_members()
@@ -1275,7 +1399,9 @@ impl ChannelState {
                  You are @{member_name} ({provider}) in an isolated side thread off the main #tangent channel.\n\
                  Side threads are READ-ONLY (do not edit files). Main channel sessions do not see thread chatter unless posted back. Be concise and focused on the thread topic."
             ));
-        } else if !is_thread && (member.session_id.is_none() || member.last_briefed.is_none()) {
+        } else if !is_thread
+            && (force_fresh || member.session_id.is_none() || member.last_briefed.is_none())
+        {
             let write_rule = if can_write {
                 "You currently hold the write baton and may edit files in the working tree."
             } else {
@@ -1338,6 +1464,7 @@ impl ChannelState {
             // we never need to advance `last_seen_id` past reply IDs and skip
             // queued msgs. Their thread answers (sent back or `/post`ed) came
             // from a separate thread session, so the main session needs them.
+            let last_seen = if force_fresh { 0 } else { member.last_seen_id };
             let unseen: Vec<&Message> = self
                 .messages
                 .iter()
@@ -1345,8 +1472,8 @@ impl ChannelState {
                     let own_main_reply = m.author == member_name
                         && m.thread_root.is_none()
                         && m.posted_from.is_none();
-                    let in_window = (m.id > member.last_seen_id && m.id <= up_to_msg_id)
-                        || member.deferred_seen_ids.contains(&m.id);
+                    let in_window = (m.id > last_seen && m.id <= up_to_msg_id)
+                        || (!force_fresh && member.deferred_seen_ids.contains(&m.id));
                     in_window
                         && (m.thread_root.is_none() || m.also_in_main)
                         && m.author != "system"
@@ -1674,6 +1801,38 @@ struct ChannelUpdatedOnly {
     updated: u64,
 }
 
+fn create_private_dir_all(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_data().ok();
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
 impl ChannelStore {
     pub fn at(dir: PathBuf) -> ChannelStore {
         ChannelStore { dir }
@@ -1693,9 +1852,9 @@ impl ChannelStore {
 
     pub fn save(&self, state: &ChannelState) -> Result<()> {
         let path = self.path(&state.id)?;
-        std::fs::create_dir_all(&self.dir)?;
+        create_private_dir_all(&self.dir)?;
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
+        write_private_file(&tmp, &serde_json::to_vec_pretty(state)?)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -1764,10 +1923,10 @@ impl ChannelStore {
     pub fn save_workspace(&self, ws: &WorkspaceManifest) -> Result<()> {
         let path = self.workspace_path();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            create_private_dir_all(parent)?;
         }
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(ws)?)?;
+        write_private_file(&tmp, &serde_json::to_vec_pretty(ws)?)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -1879,7 +2038,7 @@ mod tests {
         );
         assert_eq!(
             st.resolve_user_targets("@all design options"),
-            vec!["claude", "gemini"]
+            vec!["claude", "chatgpt", "gemini"]
         );
         // Email address should not trigger a mention.
         assert_eq!(
@@ -2144,19 +2303,21 @@ mod tests {
 
     #[test]
     fn prune_missing_clis_promotes_installed_provider_and_never_empties_team() {
-        // Only `agy` installed -> disables `claude` and hands writer baton to `gemini`.
+        // Only `agy` installed -> disables `claude` & `chatgpt`, hands baton to `gemini`.
         let mut st = ChannelState::from_config(&ChannelConfig::default());
         let disabled = st.prune_missing_clis_with(|bin| bin == "agy");
-        assert_eq!(disabled, vec!["claude"]);
+        assert_eq!(disabled, vec!["chatgpt", "claude"]);
         assert!(!st.members["claude"].enabled);
+        assert!(!st.members["chatgpt"].enabled);
         assert!(st.members["gemini"].enabled);
         assert_eq!(st.writer, "gemini");
 
-        // Only `claude` installed -> disables `gemini`, keeps `claude` as writer.
+        // Only `claude` installed -> disables `chatgpt` & `gemini`, keeps `claude` as writer.
         let mut st2 = ChannelState::from_config(&ChannelConfig::default());
         let disabled2 = st2.prune_missing_clis_with(|bin| bin == "claude");
-        assert_eq!(disabled2, vec!["gemini"]);
+        assert_eq!(disabled2, vec!["chatgpt", "gemini"]);
         assert!(st2.members["claude"].enabled);
+        assert!(!st2.members["chatgpt"].enabled);
         assert!(!st2.members["gemini"].enabled);
         assert_eq!(st2.writer, "claude");
 
@@ -2164,7 +2325,34 @@ mod tests {
         let mut st3 = ChannelState::from_config(&ChannelConfig::default());
         let disabled3 = st3.prune_missing_clis_with(|_| false);
         assert!(disabled3.is_empty());
-        assert_eq!(st3.active_members().len(), 2);
+        assert_eq!(st3.active_members().len(), 3);
+
+        // Existing saved channel missing `chatgpt` picks it up automatically once
+        // `codex` is on PATH, but respects explicit `/remove` (enabled: false).
+        let cfg = ChannelConfig::default();
+        let mut saved = ChannelState::from_config(&cfg);
+        saved.members.remove("chatgpt");
+        saved.remove_member("gemini").unwrap();
+        let added = saved
+            .sync_installed_defaults_with(&cfg, |bin| matches!(bin, "claude" | "agy" | "codex"));
+        assert_eq!(added, vec!["chatgpt"]);
+        assert!(saved.members["chatgpt"].enabled);
+        assert!(
+            !saved.members["gemini"].enabled,
+            "explicitly removed seat stays disabled"
+        );
+
+        // `/add chatgpt` uses the default `chatgpt` handle when absent, then
+        // picks a scientist name for a second instance.
+        saved.members.remove("chatgpt");
+        let first = saved
+            .add_member("", MemberKind::Chatgpt, String::new())
+            .unwrap();
+        assert!(first.contains("@chatgpt (chatgpt"), "{first}");
+        let second = saved
+            .add_member("", MemberKind::Chatgpt, String::new())
+            .unwrap();
+        assert!(!second.contains("@chatgpt "), "{second}");
     }
 
     #[test]
@@ -2173,7 +2361,7 @@ mod tests {
         let msg1 = st
             .add_member("", MemberKind::Claude, String::new())
             .unwrap();
-        let msg2 = st.add_member("", MemberKind::Agy, "pro".into()).unwrap();
+        let msg2 = st.add_member("", MemberKind::Gemini, "pro".into()).unwrap();
         assert!(msg1.contains("(claude, read-only)"), "{msg1}");
         assert!(msg2.contains("(gemini --model pro, read-only)"), "{msg2}");
 
@@ -2181,7 +2369,7 @@ mod tests {
             .active_members()
             .into_iter()
             .map(|m| m.name.clone())
-            .filter(|n| n != "claude" && n != "gemini")
+            .filter(|n| !matches!(n.as_str(), "claude" | "gemini" | "chatgpt"))
             .collect();
         assert_eq!(added.len(), 2, "two distinct auto-named agents added");
         assert_ne!(added[0], added[1]);

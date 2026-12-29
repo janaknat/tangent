@@ -69,7 +69,7 @@ use state::{
     ChannelState, ChannelStore, MemberState, Message, PermissionPolicy, PlanEntry, PlanStatus,
     QueuedMessage, ToolCall, TraceStep, WorkspaceManifest,
 };
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
@@ -138,7 +138,7 @@ struct ChannelSlot {
     pending: VecDeque<PendingTurn>,
     perm_queue: VecDeque<PermissionRequest>,
     question_queue: VecDeque<QuestionRequest>,
-    always_allowed_tools: HashSet<String>,
+    always_allowed_tools: HashMap<String, HashSet<String>>,
     expanded_traces: HashSet<u64>,
     /// Set when a background turn completes cleanly so the sidebar can briefly
     /// highlight `✓ done` before settling to `• unread`.
@@ -164,7 +164,7 @@ impl ChannelSlot {
             pending: VecDeque::new(),
             perm_queue: VecDeque::new(),
             question_queue: VecDeque::new(),
-            always_allowed_tools: HashSet::new(),
+            always_allowed_tools: HashMap::new(),
             expanded_traces: HashSet::new(),
             last_done: None,
         }
@@ -210,19 +210,35 @@ fn restore_terminal() {
 }
 
 /// Suspends `tangent`'s alternate screen and attaches directly to the native
-/// `agy` or `claude` interactive TUI, resuming the member's session if one exists.
+/// `claude`, `agy`, or `codex` interactive TUI, resuming the member's session if
+/// one exists.
 fn open_native_session(member: &MemberState, cwd: &str) -> Result<String> {
     let Some((prog, base_args)) = member.command.split_first() else {
         anyhow::bail!("empty command for @{}", member.name);
     };
     let mut args: Vec<String> = base_args.to_vec();
-    if !member.model.is_empty() {
-        args.extend(["--model".into(), member.model.clone()]);
-    }
-    args.extend(options::plan_launch(member.kind, &member.command, false, &member.options).flags);
-    args.extend(member.extra_args.iter().cloned());
-    if let Some(sid) = &member.session_id {
-        args.extend(["--resume".into(), sid.clone()]);
+    if member.kind == crate::config::MemberKind::Chatgpt {
+        if let Some(sid) = &member.session_id {
+            args.extend(["resume".into(), sid.clone()]);
+        }
+        if !member.model.is_empty() {
+            args.extend(["--model".into(), member.model.clone()]);
+        }
+        args.extend(
+            options::plan_launch(member.kind, &member.command, false, &member.options).flags,
+        );
+        args.extend(member.extra_args.iter().cloned());
+    } else {
+        if !member.model.is_empty() {
+            args.extend(["--model".into(), member.model.clone()]);
+        }
+        args.extend(
+            options::plan_launch(member.kind, &member.command, false, &member.options).flags,
+        );
+        args.extend(member.extra_args.iter().cloned());
+        if let Some(sid) = &member.session_id {
+            args.extend(["--resume".into(), sid.clone()]);
+        }
     }
     restore_terminal();
     let mut cmd = Command::new(prog);
@@ -290,7 +306,9 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
         let s = store
             .as_ref()
             .context("no state directory to resume a channel from")?;
-        s.load(&id)?
+        let mut ch = s.load(&id)?;
+        ch.sync_installed_defaults(&cfg.channel);
+        ch
     } else if let Some(s) = &store
         && let Ok(Some(ws)) = s.load_workspace()
         && !ws.open_channels.is_empty()
@@ -299,7 +317,8 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
         archived_channels = ws.archived_channels;
         let mut all_open = Vec::new();
         for id in &ws.open_channels {
-            if let Ok(ch) = s.load(id) {
+            if let Ok(mut ch) = s.load(id) {
+                ch.sync_installed_defaults(&cfg.channel);
                 open_order.push(ch.id.clone());
                 all_open.push(ch);
             }
@@ -319,7 +338,11 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
         }
     } else if opts.continue_latest {
         match store.as_ref().and_then(|s| s.latest().ok().flatten()) {
-            Some(id) => store.as_ref().unwrap().load(&id)?,
+            Some(id) => {
+                let mut ch = store.as_ref().unwrap().load(&id)?;
+                ch.sync_installed_defaults(&cfg.channel);
+                ch
+            }
             None => {
                 let mut fresh = ChannelState::from_config(&cfg.channel);
                 pruned_seats = fresh.prune_missing_clis();
@@ -542,7 +565,6 @@ struct ChannelApp {
     header_hits: Vec<(Rect, String)>,
     /// `(pill_id, clicked_at)` for brief visual press feedback on header buttons.
     header_flash: Option<(String, Instant)>,
-    threads_btn_hit: Option<Rect>,
     live_strip_hits: Vec<(Rect, Option<u64>)>,
     thread_post_hit: Option<Rect>,
     thread_close_hit: Option<Rect>,
@@ -564,7 +586,11 @@ struct ChannelApp {
     perm_inspect_hit: Option<Rect>,
     perm_hits: Vec<(Rect, PermissionDecision)>,
     inline_prompt_rect: Option<Rect>,
-    always_allowed_tools: HashSet<String>,
+    /// Tools the user chose `[a] Always` for in this channel, scoped per agent
+    /// so approving a tool for the writer never leaks to read-only seats.
+    always_allowed_tools: HashMap<String, HashSet<String>>,
+    /// Active persistence error banner shown until a subsequent save succeeds.
+    save_error: Option<(String, Instant)>,
     question_queue: VecDeque<QuestionRequest>,
     question_ui: QuestionUiState,
     question_hits: Vec<(Rect, QuestionHit)>,
@@ -653,7 +679,6 @@ impl ChannelApp {
             scroll_anchor: None,
             header_hits: Vec::new(),
             header_flash: None,
-            threads_btn_hit: None,
             live_strip_hits: Vec::new(),
             thread_post_hit: None,
             thread_close_hit: None,
@@ -673,7 +698,8 @@ impl ChannelApp {
             perm_inspect_hit: None,
             perm_hits: Vec::new(),
             inline_prompt_rect: None,
-            always_allowed_tools: HashSet::new(),
+            always_allowed_tools: HashMap::new(),
+            save_error: None,
             question_queue: VecDeque::new(),
             question_ui: QuestionUiState::default(),
             question_hits: Vec::new(),
@@ -698,34 +724,56 @@ impl ChannelApp {
         self.notice = Some((msg.into(), Instant::now()));
     }
 
+    fn record_save_result(&mut self, res: Result<()>) {
+        match res {
+            Ok(()) => self.save_error = None,
+            Err(e) => {
+                self.save_error = Some((format!("Save failed: {e}"), Instant::now()));
+            }
+        }
+    }
+
     fn save(&mut self) {
         self.state.draft = self.main_input.text.clone();
-        if let Some(store) = &self.store {
-            let _ = store.save(&self.state);
+        let res = self.store.as_ref().map(|store| store.save(&self.state));
+        if let Some(res) = res {
+            self.record_save_result(res);
         }
     }
 
-    fn save_channel_state(&self, st: &ChannelState) {
-        if let Some(store) = &self.store {
-            let _ = store.save(st);
+    fn save_channel_state(&mut self, st: &ChannelState) {
+        let res = self.store.as_ref().map(|store| store.save(st));
+        if let Some(res) = res {
+            self.record_save_result(res);
         }
     }
 
-    fn save_workspace(&self) {
-        if let Some(store) = &self.store {
-            let ws = WorkspaceManifest {
-                version: 1,
-                open_channels: self.open_order.clone(),
-                active_channel: self.state.id.clone(),
-                archived_channels: self.archived_channels.clone(),
-                dnd: self.dnd,
-            };
-            let _ = store.save_workspace(&ws);
+    fn save_workspace(&mut self) {
+        let ws = WorkspaceManifest {
+            version: 1,
+            open_channels: self.open_order.clone(),
+            active_channel: self.state.id.clone(),
+            archived_channels: self.archived_channels.clone(),
+            dnd: self.dnd,
+        };
+        let res = self.store.as_ref().map(|store| store.save_workspace(&ws));
+        if let Some(res) = res {
+            self.record_save_result(res);
         }
     }
 
     fn tick(&mut self) {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        if self
+            .save_error
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.save();
+            if self.save_error.is_none() {
+                self.save_workspace();
+            }
+        }
         if self
             .notice
             .as_ref()

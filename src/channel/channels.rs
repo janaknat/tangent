@@ -449,10 +449,11 @@ impl ChannelApp {
         }
         if !self.bg_channels.contains_key(target_id) {
             let loaded = self.store.as_ref().and_then(|s| s.load(target_id).ok());
-            let Some(st) = loaded else {
+            let Some(mut st) = loaded else {
                 self.say(format!("Channel `{target_id}` not found"));
                 return;
             };
+            st.sync_installed_defaults(&self.channel_cfg);
             self.archived_channels.retain(|id| id != target_id);
             if !self.open_order.iter().any(|id| id == target_id) {
                 self.open_order.push(target_id.to_string());

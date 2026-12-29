@@ -70,17 +70,17 @@ const AGY_SESSION_EFFORT: &str = "thought_level";
 /// Option key that `/effort` writes for each agent.
 pub fn effort_key(kind: MemberKind) -> &'static str {
     match kind {
-        MemberKind::Claude => "effort",
-        MemberKind::Agy => AGY_SESSION_EFFORT,
+        MemberKind::Claude | MemberKind::Chatgpt => "effort",
+        MemberKind::Gemini => AGY_SESSION_EFFORT,
     }
 }
 
-/// The effort set for a member, if any (`agy` also takes the `effort` alias).
+/// The effort set for a member, if any (Gemini also takes the `effort` alias).
 pub fn effort_value(kind: MemberKind, options: &BTreeMap<String, String>) -> Option<&str> {
     options
         .get(effort_key(kind))
         .or_else(|| {
-            (kind == MemberKind::Agy)
+            (kind == MemberKind::Gemini)
                 .then(|| options.get("effort"))
                 .flatten()
         })
@@ -88,7 +88,8 @@ pub fn effort_value(kind: MemberKind, options: &BTreeMap<String, String>) -> Opt
 }
 
 /// The effort levels an agent's CLI advertises, plus its own effective default
-/// when known (e.g. `agy acp`'s `currentValue` or Claude's `settings.json`).
+/// when known (e.g. Gemini ACP's `currentValue`, Claude's `settings.json`, or
+/// ChatGPT/Codex's `model/list`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffortInfo {
     pub levels: Vec<String>,
@@ -96,11 +97,27 @@ pub struct EffortInfo {
 }
 
 /// The effort levels and effective CLI default an agent advertises, from the
-/// discovery caches: agy's ACP `thought_level` choices + `currentValue`, else
-/// the `--effort` flag's choices (+ Claude's settings default). `None` until
-/// discovered; empty `levels` when there are no fixed levels.
+/// discovery caches. `None` until discovered; empty `levels` when there are no
+/// fixed levels.
 pub fn effort_info(kind: MemberKind, command: &[String], model: &str) -> Option<EffortInfo> {
-    let acp = kind == MemberKind::Agy;
+    if kind == MemberKind::Chatgpt {
+        if let Some(entries) = cached_codex_efforts(command) {
+            let picked = entries
+                .iter()
+                .find(|e| !model.trim().is_empty() && e.model_id.eq_ignore_ascii_case(model.trim()))
+                .or_else(|| entries.iter().find(|e| e.is_default))
+                .or_else(|| entries.first());
+            let (levels, default) = picked
+                .map(|e| {
+                    let def = e.default_effort.clone().filter(|d| e.levels.contains(d));
+                    (e.levels.clone(), def)
+                })
+                .unwrap_or_default();
+            return Some(EffortInfo { levels, default });
+        }
+        return None;
+    }
+    let acp = kind == MemberKind::Gemini;
     let flags = cached_flags(&help_argv(kind, command, acp));
     let session = if acp { cached_session(command) } else { None };
     if flags.is_none() && session.is_none() {
@@ -261,7 +278,7 @@ pub fn reserved(kind: MemberKind, key: &str) -> Option<&'static str> {
             "version",
             "v",
         ],
-        MemberKind::Agy => &[
+        MemberKind::Gemini => &[
             "print",
             "p",
             "prompt",
@@ -280,6 +297,23 @@ pub fn reserved(kind: MemberKind, key: &str) -> Option<&'static str> {
             "login",
             "help",
             "h",
+        ],
+        MemberKind::Chatgpt => &[
+            "json",
+            "sandbox",
+            "s",
+            "dangerously-bypass-approvals-and-sandbox",
+            "approve-for-me",
+            "approvals-reviewer",
+            "cd",
+            "c",
+            "ephemeral",
+            "output-last-message",
+            "o",
+            "help",
+            "h",
+            "version",
+            "v",
         ],
     };
     owned
@@ -712,11 +746,146 @@ fn cache_put(key: CacheKey, specs: Vec<OptionSpec>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexModelEffort {
+    pub model_id: String,
+    pub is_default: bool,
+    pub levels: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+fn codex_efforts_cache() -> &'static Mutex<HashMap<Vec<String>, Vec<CodexModelEffort>>> {
+    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, Vec<CodexModelEffort>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cached_codex_efforts(command: &[String]) -> Option<Vec<CodexModelEffort>> {
+    codex_efforts_cache().lock().ok()?.get(command).cloned()
+}
+
+pub fn store_codex_efforts(command: &[String], efforts: Vec<CodexModelEffort>) {
+    if efforts.is_empty() {
+        return;
+    }
+    if let Ok(mut cache) = codex_efforts_cache().lock() {
+        cache.insert(command.to_vec(), efforts);
+    }
+}
+
+/// Parses Codex `app-server` `model/list` response `result.data` into
+/// selectable [`ModelSpec`]s and per-model effort scales.
+pub fn parse_codex_models(v: &Value) -> (Vec<ModelSpec>, Vec<CodexModelEffort>) {
+    let Some(items) = v.as_array() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut models = Vec::new();
+    let mut efforts = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(id) = item["id"]
+            .as_str()
+            .or_else(|| item["model"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        let display_name = item["displayName"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let description = item["description"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_default = item["isDefault"].as_bool().unwrap_or(false);
+        let levels: Vec<String> = item["supportedReasoningEfforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                e["reasoningEffort"]
+                    .as_str()
+                    .or_else(|| e.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+        let default_effort = item["defaultReasoningEffort"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        models.push(ModelSpec {
+            value: id.to_string(),
+            resolved: String::new(),
+            display_name,
+            description,
+            is_default,
+        });
+        efforts.push(CodexModelEffort {
+            model_id: id.to_string(),
+            is_default,
+            levels,
+            default_effort,
+        });
+    }
+    (models, efforts)
+}
+
+/// Parses Codex `app-server` `skills/list` response `result.data` into native
+/// slash commands (plus the built-in `/compact` command).
+pub fn parse_codex_skills(v: &Value) -> Vec<NativeCommand> {
+    let mut out = vec![NativeCommand {
+        name: "compact".into(),
+        description: "Compact the conversation now".into(),
+        arg_hint: String::new(),
+    }];
+    let mut seen: HashSet<String> = HashSet::from(["compact".to_string()]);
+    for bucket in v.as_array().into_iter().flatten() {
+        for sk in bucket["skills"].as_array().into_iter().flatten() {
+            if sk["enabled"].as_bool() == Some(false) {
+                continue;
+            }
+            let Some(name) = sk["name"]
+                .as_str()
+                .map(|s| s.trim().trim_start_matches('/'))
+                .filter(|s| !s.is_empty() && !s.starts_with("__"))
+            else {
+                continue;
+            };
+            if !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let description = sk["shortDescription"]
+                .as_str()
+                .or_else(|| sk["description"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            out.push(NativeCommand {
+                name: name.to_string(),
+                description,
+                arg_hint: String::new(),
+            });
+        }
+    }
+    out
+}
+
 /// The argv whose `--help` lists launch flags for this agent.
 pub fn help_argv(kind: MemberKind, command: &[String], acp: bool) -> Vec<String> {
     let mut argv = command.to_vec();
-    if kind == MemberKind::Agy && acp {
-        argv.push("acp".into());
+    match kind {
+        MemberKind::Gemini if acp => argv.push("acp".into()),
+        MemberKind::Chatgpt => argv.push("exec".into()),
+        _ => {}
     }
     argv
 }
@@ -763,7 +932,7 @@ pub fn cached_specs(
     kind: MemberKind,
     command: &[String],
 ) -> (Vec<OptionSpec>, Option<Vec<OptionSpec>>) {
-    let acp = kind == MemberKind::Agy;
+    let acp = kind == MemberKind::Gemini;
     let flags = cached_flags(&help_argv(kind, command, acp)).unwrap_or_default();
     let session = if acp { cached_session(command) } else { None };
     (flags, session)
@@ -881,8 +1050,126 @@ pub fn probe_acp_session(command: &[String], cwd: &str) -> Result<Vec<OptionSpec
     let _ = child.wait();
     let (specs, native_cmds) = result?;
     store_session(command, specs.clone());
-    store_native_commands(MemberKind::Agy, command, native_cmds);
+    store_native_commands(MemberKind::Gemini, command, native_cmds);
     Ok(specs)
+}
+
+/// Starts `codex app-server --stdio`, queries `model/list` and `skills/list`
+/// (no session created, zero tokens), caches models, effort scales, and native
+/// commands, then kills it.
+pub fn probe_codex_app_server(command: &[String], cwd: &str) -> Result<()> {
+    let (prog, rest) = command.split_first().context("empty agent command")?;
+    let mut cmd = Command::new(prog);
+    cmd.args(rest)
+        .args(["app-server", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if !cwd.trim().is_empty() {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting `{prog} app-server --stdio`"))?;
+    let mut stdin = child.stdin.take().context("codex app-server stdin")?;
+    let stdout = child.stdout.take().context("codex app-server stdout")?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let send = |stdin: &mut std::process::ChildStdin, v: Value| -> Result<()> {
+        writeln!(stdin, "{v}")?;
+        stdin.flush()?;
+        Ok(())
+    };
+    let result = (|| -> Result<(Vec<ModelSpec>, Vec<CodexModelEffort>, Vec<NativeCommand>)> {
+        send(
+            &mut stdin,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "clientInfo": { "name": "tangent", "version": env!("CARGO_PKG_VERSION") } }
+            }),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut models = Vec::new();
+        let mut efforts = Vec::new();
+        let mut skills: Option<Vec<NativeCommand>> = None;
+        let mut got_models = false;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx
+                .recv_timeout(left)
+                .context("timed out waiting for codex app-server")?;
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match v["id"].as_u64() {
+                Some(1) => {
+                    if let Some(err) = v.get("error") {
+                        bail!("{}", err["message"].as_str().unwrap_or("codex init error"));
+                    }
+                    send(
+                        &mut stdin,
+                        serde_json::json!({"jsonrpc":"2.0","method":"initialized"}),
+                    )?;
+                    send(
+                        &mut stdin,
+                        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}),
+                    )?;
+                    let cwds = if cwd.trim().is_empty() {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!([cwd])
+                    };
+                    send(
+                        &mut stdin,
+                        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"skills/list","params":{"cwds": cwds}}),
+                    )?;
+                }
+                Some(2) => {
+                    if v.get("error").is_none() {
+                        let (m, e) = parse_codex_models(&v["result"]["data"]);
+                        models = m;
+                        efforts = e;
+                    }
+                    got_models = true;
+                    if skills.is_some() {
+                        break;
+                    }
+                }
+                Some(3) => {
+                    skills = Some(if v.get("error").is_none() {
+                        parse_codex_skills(&v["result"]["data"])
+                    } else {
+                        parse_codex_skills(&Value::Null)
+                    });
+                    if got_models {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((
+            models,
+            efforts,
+            skills.unwrap_or_else(|| parse_codex_skills(&Value::Null)),
+        ))
+    })();
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let (models, efforts, cmds) = result?;
+    store_models(MemberKind::Chatgpt, command, models);
+    store_codex_efforts(command, efforts);
+    store_native_commands(MemberKind::Chatgpt, command, cmds);
+    Ok(())
 }
 
 /// Starts `claude` in `--no-session-persistence` stream-json mode and sends a
@@ -987,7 +1274,7 @@ pub fn plan_launch(
     if options.is_empty() {
         return launch;
     }
-    let acp_flags: HashSet<String> = if kind == MemberKind::Agy && acp {
+    let acp_flags: HashSet<String> = if kind == MemberKind::Gemini && acp {
         flags(&help_argv(kind, command, true))
             .into_iter()
             .map(|s| s.key.replace('_', "-"))
@@ -1001,22 +1288,22 @@ pub fn plan_launch(
             continue;
         }
         let as_flag = match kind {
-            MemberKind::Claude => true,
-            MemberKind::Agy if !acp => true,
-            MemberKind::Agy => acp_flags.contains(&key.replace('_', "-")),
+            MemberKind::Claude | MemberKind::Chatgpt => true,
+            MemberKind::Gemini if !acp => true,
+            MemberKind::Gemini => acp_flags.contains(&key.replace('_', "-")),
         };
         if as_flag {
-            let key = if kind == MemberKind::Agy && key == AGY_SESSION_EFFORT {
+            let key = if kind == MemberKind::Gemini && key == AGY_SESSION_EFFORT {
                 "effort".to_string()
             } else {
                 key
             };
             match (kind, value.as_str()) {
                 (_, "true") => launch.flags.push(format!("--{key}")),
-                (MemberKind::Claude, "false") => {}
+                (MemberKind::Claude | MemberKind::Chatgpt, "false") => {}
                 // Go flags take `--k=v`, which also handles `=false`.
-                (MemberKind::Agy, v) => launch.flags.push(format!("--{key}={v}")),
-                (MemberKind::Claude, v) => {
+                (MemberKind::Gemini, v) => launch.flags.push(format!("--{key}={v}")),
+                (MemberKind::Claude | MemberKind::Chatgpt, v) => {
                     launch.flags.push(format!("--{key}"));
                     launch.flags.push(v.to_string());
                 }
@@ -1054,7 +1341,8 @@ pub fn render_listing(
     let mut out = String::new();
     let provider = match kind {
         MemberKind::Claude => "claude",
-        MemberKind::Agy => "agy",
+        MemberKind::Gemini => "gemini",
+        MemberKind::Chatgpt => "chatgpt",
     };
     out.push_str(&format!("**@{member}** options ({provider})"));
     if !set.is_empty() {
@@ -1116,7 +1404,7 @@ pub fn render_listing(
         format!("- {name}{value}{choices}{about}{note}\n")
     };
     let mut shown = 0;
-    if kind == MemberKind::Agy {
+    if kind == MemberKind::Gemini {
         match session {
             Some(specs) => {
                 let rows: Vec<&OptionSpec> = specs
@@ -1139,7 +1427,7 @@ pub fn render_listing(
         .filter(|s| matches(s) && (detailed || reserved(kind, &s.key).is_none()))
         .collect();
     if !rows.is_empty() {
-        out.push_str(if kind == MemberKind::Agy {
+        out.push_str(if kind == MemberKind::Gemini {
             "Launch flags:\n"
         } else {
             "Flags:\n"
@@ -1375,11 +1663,11 @@ Available subcommands:
             ("sandbox", "true"),
             ("mode", "plan"),
         ]);
-        let print = plan_launch(MemberKind::Agy, &["agy".into()], false, &o);
+        let print = plan_launch(MemberKind::Gemini, &["agy".into()], false, &o);
         assert_eq!(print.flags, ["--sandbox", "--effort=xhigh"]);
         let cmd = vec!["agy-opts-test".to_string()];
         seed_flags(
-            &help_argv(MemberKind::Agy, &cmd, true),
+            &help_argv(MemberKind::Gemini, &cmd, true),
             parse_help("Flags:\n  --sandbox   Run in a sandbox\n  --add_dir   Add a dir\n"),
         );
         let o = opts(&[
@@ -1388,7 +1676,7 @@ Available subcommands:
             ("add-dir", "../x"),
             ("custom", "1"),
         ]);
-        let acp = plan_launch(MemberKind::Agy, &cmd, true, &o);
+        let acp = plan_launch(MemberKind::Gemini, &cmd, true, &o);
         assert_eq!(acp.flags, ["--add-dir=../x", "--sandbox"]);
         assert_eq!(
             acp.session,
@@ -1423,7 +1711,7 @@ Available subcommands:
         ]));
         let agy = render_listing(
             "gemini",
-            MemberKind::Agy,
+            MemberKind::Gemini,
             "",
             &BTreeMap::new(),
             &[],
@@ -1437,7 +1725,7 @@ Available subcommands:
         assert!(!agy.contains("`mode`"), "{agy}");
         let pending = render_listing(
             "gemini",
-            MemberKind::Agy,
+            MemberKind::Gemini,
             "",
             &BTreeMap::new(),
             &[],
@@ -1543,5 +1831,33 @@ Available subcommands:
         assert_eq!(models[1].value, "claude-opus-4-6");
         assert_eq!(models[1].resolved, "");
         assert!(!models[1].is_default);
+
+        let (codex_models, codex_efforts) = parse_codex_models(&serde_json::json!([
+            {
+                "id": "gpt-6.3-astra",
+                "displayName": "GPT-6.3-Astra",
+                "isDefault": true,
+                "defaultReasoningEffort": "high",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "low"},
+                    {"reasoningEffort": "high"},
+                    {"reasoningEffort": "persistent"}
+                ]
+            }
+        ]));
+        assert_eq!(codex_models.len(), 1);
+        assert_eq!(codex_models[0].value, "gpt-6.3-astra");
+        assert!(codex_models[0].is_default);
+        assert_eq!(codex_efforts[0].levels, vec!["low", "high", "persistent"]);
+        assert_eq!(codex_efforts[0].default_effort.as_deref(), Some("high"));
+
+        let skills = parse_codex_skills(&serde_json::json!([
+            {"skills": [
+                {"name": "review", "shortDescription": "Review diff", "enabled": true},
+                {"name": "disabled-one", "shortDescription": "Nope", "enabled": false}
+            ]}
+        ]));
+        let sk_names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(sk_names, ["compact", "review"]);
     }
 }

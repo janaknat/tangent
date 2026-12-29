@@ -205,20 +205,21 @@ fn slash_add_auto_names_and_shows_in_header() {
     let mut app = app();
     app.run_slash("add claude");
     app.run_slash("add gemini");
-    assert_eq!(app.state.active_members().len(), 4);
+    assert_eq!(app.state.active_members().len(), 5);
 
-    let (w, h) = (140u16, 20u16);
+    let (w, h) = (160u16, 20u16);
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     let header = render_rows(term.backend().buffer(), w, h)[0].concat();
     assert!(header.contains("claude ✎"), "{header}");
     assert!(header.contains("gemini"), "{header}");
+    assert!(header.contains("chatgpt"), "{header}");
 
     let extra = app
         .state
         .active_members()
         .into_iter()
-        .find(|m| m.name != "claude" && m.name != "gemini")
+        .find(|m| !matches!(m.name.as_str(), "claude" | "gemini" | "chatgpt"))
         .unwrap()
         .name
         .clone();
@@ -227,7 +228,7 @@ fn slash_add_auto_names_and_shows_in_header() {
         "added scientist handle appears in header: {header}"
     );
     app.run_slash(&format!("remove {extra}"));
-    assert_eq!(app.state.active_members().len(), 3);
+    assert_eq!(app.state.active_members().len(), 4);
 }
 
 #[test]
@@ -254,7 +255,7 @@ fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
         ])),
     );
     options::seed_flags(
-        &options::help_argv(MemberKind::Agy, &agy_cmd, true),
+        &options::help_argv(MemberKind::Gemini, &agy_cmd, true),
         options::parse_help("Flags:\n  --sandbox  Run in a sandbox\n"),
     );
 
@@ -265,17 +266,22 @@ fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
         app.slash_dismissed = None;
     };
 
-    // `/writer ` lists active members; Down + Enter hands off the write baton.
+    // `/writer ` lists active members; first Enter selects into input, second Enter executes.
     type_text(&mut app, "/writer ");
     let sp = app.slash_popup().expect("writer arg popup");
     let labels: Vec<&str> = sp.items.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, ["claude", "gemini"]);
+    assert_eq!(labels, ["claude", "chatgpt", "gemini"]);
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.writer, "claude", "first Enter only selects");
+    assert_eq!(app.main_input.text, "/writer gemini");
+    assert!(app.slash_popup().is_none());
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.state.writer, "gemini");
     assert!(app.main_input.text.is_empty());
 
-    // `/permissions ` lists all 3 policies and clicking one applies it.
+    // `/permissions ` lists all 3 policies; clicking selects into input, Enter applies.
     type_text(&mut app, "/permissions ");
     let _ = frame(&mut app, 110, 24);
     let auto_hit = app
@@ -285,6 +291,12 @@ fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
         .map(|(r, _)| *r)
         .unwrap();
     click(&mut app, auto_hit.x + 1, auto_hit.y);
+    assert_eq!(app.main_input.text, "/permissions auto");
+    assert_eq!(
+        app.state.permission_policy,
+        state::PermissionPolicy::AcceptEdits
+    );
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.state.permission_policy, state::PermissionPolicy::Auto);
 
     // `/default ` lists active members plus `last` and `all`.
@@ -296,9 +308,9 @@ fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
         .into_iter()
         .map(|i| i.label)
         .collect();
-    assert_eq!(labels, ["gemini", "claude", "last", "all"]);
+    assert_eq!(labels, ["gemini", "chatgpt", "claude", "last", "all"]);
 
-    // 2-stage `/model ` -> pick `gemini` -> shows ACP models -> Enter applies.
+    // 2-stage `/model ` -> pick `gemini` -> shows ACP models -> first Enter selects, second applies.
     type_text(&mut app, "/model ");
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.main_input.text, "/model gemini ");
@@ -312,9 +324,12 @@ fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
     assert_eq!(models, ["default", "gemini-4-neon", "gemini-4-carbon"]);
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "/model gemini gemini-4-neon");
+    assert!(app.state.members["gemini"].model.is_empty());
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.state.members["gemini"].model, "gemini-4-neon");
 
-    // 3-stage `/opt ` -> `claude` -> `effort` -> `high`.
+    // 3-stage `/opt ` -> `claude` -> `effort` -> `high` (first Enter selects, second applies).
     type_text(&mut app, "/opt cl");
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.main_input.text, "/opt claude ");
@@ -339,11 +354,29 @@ fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "/opt claude effort high");
+    assert!(!app.state.members["claude"].options.contains_key("effort"));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.state.members["claude"].options["effort"], "high");
 
-    // Exact `/opt claude` + Enter runs the listing directly (doesn't trap in Arg 2).
+    // Selecting a zero-arg command (`/q` -> `/quit`) from the popup: first Enter selects, second executes.
+    type_text(&mut app, "/q");
+    assert_eq!(app.slash_popup().unwrap().items[0].label, "/quit");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.quit, "first Enter only selects /quit");
+    assert_eq!(app.main_input.text, "/quit");
+    assert!(app.slash_popup().is_none());
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.quit);
+    app.quit = false;
+
+    // Exact `/opt claude` typed in full auto-hides the sole-match popup so Enter runs it directly.
     let before = app.state.messages.len();
     type_text(&mut app, "/opt claude");
+    assert!(
+        app.slash_popup().is_none(),
+        "sole exact match hides popup once fully typed"
+    );
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.state.messages.len(), before + 1);
     assert!(app.state.messages.last().unwrap().text.contains("--effort"));
@@ -354,7 +387,7 @@ fn slash_argument_autocomplete_lists_members_modes_models_and_options() {
     app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.slash_popup().is_none());
     app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-    assert_eq!(app.slash_popup().unwrap().items[0].label, "claude");
+    assert_eq!(app.slash_popup().unwrap().items[0].label, "chatgpt");
 }
 
 #[test]
@@ -427,7 +460,7 @@ fn double_slash_autocomplete_shows_target_agent_native_commands() {
         ],
     );
     options::seed_native_commands(
-        MemberKind::Agy,
+        MemberKind::Gemini,
         &agy_cmd,
         vec![
             options::NativeCommand {
@@ -468,9 +501,12 @@ fn double_slash_autocomplete_shows_target_agent_native_commands() {
     assert_eq!(app.main_input.text, "@gemini //swarm ");
     assert!(app.slash_popup().is_none(), "space closes command popup");
 
-    // Typing an exact native command (`//compact`) + Enter sends immediately.
-    app.main_input.text = "//compact".into();
+    // Selecting `//com` from the popup: first Enter fills `//compact `, second Enter sends.
+    app.main_input.text = "//com".into();
     app.main_input.cursor = app.main_input.text.chars().count();
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "//compact ");
+    assert!(app.state.queued_inputs.is_empty());
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.state.queued_inputs.len(), 1);
     assert_eq!(app.state.queued_inputs[0].text, "/compact");
@@ -511,5 +547,59 @@ fn double_slash_autocomplete_shows_target_agent_native_commands() {
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "/model claude claude-opus-4-6");
+    assert!(app.state.members["claude"].model.is_empty());
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.state.members["claude"].model, "claude-opus-4-6");
+}
+
+#[test]
+fn slash_hops_sets_persists_resets_and_autocompletes_without_hijacking_custom_numbers() {
+    let mut app = app();
+    assert_eq!(app.state.max_auto_hops, 2);
+
+    // `/hops ` opens presets with current value annotated.
+    app.main_input.text = "/hops ".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    let sp = app.slash_popup().expect("/hops popup");
+    let labels: Vec<&str> = sp.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["0", "2", "5", "10", "20", "default"]);
+    assert!(
+        sp.items[1].desc.contains("(current)"),
+        "{}",
+        sp.items[1].desc
+    );
+
+    // Selecting from `/hops ` popup: first Enter fills `/hops 5`, second Enter applies it.
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "/hops 5");
+    assert_eq!(app.state.max_auto_hops, 2);
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.max_auto_hops, 5);
+
+    // Typing `/hops 1` shows both `1` and `10`: first Enter selects `1` (hides popup), second runs it.
+    app.main_input.text = "/hops 1".into();
+    app.main_input.cursor = app.main_input.text.chars().count();
+    app.slash_dismissed = None;
+    assert!(app.slash_popup().is_some());
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_input.text, "/hops 1");
+    assert_eq!(app.state.max_auto_hops, 5, "first Enter only selects");
+    assert!(app.slash_popup().is_none());
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.state.max_auto_hops, 1);
+
+    // Setting larger and zero limits works, and `default` restores config default.
+    app.run_slash("hops 6");
+    assert_eq!(app.state.max_auto_hops, 6);
+    app.run_slash("hops 0");
+    assert_eq!(app.state.max_auto_hops, 0);
+    app.run_slash("hops default");
+    assert_eq!(app.state.max_auto_hops, app.channel_cfg.max_auto_hops);
+
+    // Invalid input leaves the limit unchanged.
+    app.run_slash("hops nope");
+    assert_eq!(app.state.max_auto_hops, app.channel_cfg.max_auto_hops);
 }

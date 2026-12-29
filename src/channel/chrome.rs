@@ -86,7 +86,7 @@ impl ChannelApp {
             spans.push(Span::styled(" ", base));
             x = x.saturating_add(1);
             let write = if self.state.can_write(&m.name) {
-                " ✎"
+                " ✎ "
             } else {
                 ""
             };
@@ -101,11 +101,9 @@ impl ChannelApp {
             };
             let pct = m.compaction_pct();
             let head = format!(" {}{write} {indicator} ", m.name);
-            let pct_text = pct.map(|p| format!("{p:>2}%"));
-            let tail = if pct_text.is_some() { " " } else { "" };
+            let pct_text = pct.map(|p| format!(" {p:>2}% "));
             let w = (UnicodeWidthStr::width(head.as_str())
-                + pct_text.as_deref().map_or(0, UnicodeWidthStr::width)
-                + UnicodeWidthStr::width(tail)) as u16;
+                + pct_text.as_deref().map_or(0, UnicodeWidthStr::width)) as u16;
             let rect = Rect::new(x, area.y, w, 1);
             let color = member_color(&self.state, &m.name);
             let is_active = active_targets.iter().any(|t| t == &m.name);
@@ -140,39 +138,26 @@ impl ChannelApp {
             self.header_hits.push((rect, m.name.clone()));
             x = x.saturating_add(w);
             if let (Some(p), Some(p_txt)) = (pct, pct_text) {
+                let pct_fg = if p < 40 {
+                    Color::Green
+                } else if p <= 80 {
+                    Color::Indexed(208)
+                } else {
+                    Color::Red
+                };
                 let pct_st = if is_flashing {
                     st
-                } else if is_active {
-                    let dark_fg = if p < 40 {
-                        Color::Indexed(22)
-                    } else if p <= 80 {
-                        Color::Indexed(94)
-                    } else {
-                        Color::Indexed(88)
-                    };
-                    let mut s = Style::default()
-                        .fg(dark_fg)
-                        .bg(color)
-                        .add_modifier(Modifier::BOLD);
-                    if is_hovered {
-                        s = s.add_modifier(Modifier::UNDERLINED);
-                    }
-                    s
                 } else {
-                    let bright_fg = if p < 40 {
-                        Color::Green
-                    } else if p <= 80 {
-                        Color::Indexed(208)
+                    let bg = if is_active {
+                        Color::Indexed(235)
+                    } else if is_hovered {
+                        Color::Indexed(240)
                     } else {
-                        Color::Red
+                        Color::Indexed(236)
                     };
                     let mut s = Style::default()
-                        .fg(bright_fg)
-                        .bg(if is_hovered {
-                            Color::Indexed(240)
-                        } else {
-                            Color::Indexed(236)
-                        })
+                        .fg(pct_fg)
+                        .bg(bg)
                         .add_modifier(Modifier::BOLD);
                     if is_hovered {
                         s = s.add_modifier(Modifier::UNDERLINED);
@@ -181,40 +166,9 @@ impl ChannelApp {
                 };
                 spans.push(Span::styled(head, st));
                 spans.push(Span::styled(p_txt, pct_st));
-                spans.push(Span::styled(tail, st));
             } else {
-                spans.push(Span::styled(format!("{head}{tail}"), st));
+                spans.push(Span::styled(head, st));
             }
-        }
-        let def = format!("  default → {} ", self.state.default_label());
-        x = x.saturating_add(UnicodeWidthStr::width(def.as_str()) as u16);
-        spans.push(Span::styled(def, base));
-        let tcount = self.state.threaded_roots().len();
-        let tbtn = format!(" threads {tcount} ");
-        let tw = UnicodeWidthStr::width(tbtn.as_str()) as u16;
-        if x + tw <= area.right() {
-            let trect = Rect::new(x, area.y, tw, 1);
-            let t_hovered = self.hover.is_some_and(|p| trect.contains(p));
-            let t_flashing = self
-                .header_flash
-                .as_ref()
-                .is_some_and(|(n, t)| n == "__threads__" && t.elapsed() <= HEADER_FLASH_FOR);
-            let tst = if t_flashing {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if t_hovered {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Gray).bg(Color::Indexed(236))
-            };
-            self.threads_btn_hit = Some(trect);
-            x = x.saturating_add(tw);
-            spans.push(Span::styled(tbtn, tst));
         }
         if !self.dispatches.is_empty() {
             let dbadge = format!(" ! {} ", self.dispatches.len());
@@ -239,41 +193,8 @@ impl ChannelApp {
                         .add_modifier(Modifier::BOLD)
                 };
                 self.dispatch_badge_hit = Some(drect);
-                x = x.saturating_add(dw);
                 spans.push(Span::styled(dbadge, dst));
             }
-        }
-        let dnd_lbl = if self.dnd { " DND " } else { " hud " };
-        let dnd_w = UnicodeWidthStr::width(dnd_lbl) as u16;
-        if x + 1 + dnd_w <= area.right() {
-            spans.push(Span::styled(" ", base));
-            x = x.saturating_add(1);
-            let drect = Rect::new(x, area.y, dnd_w, 1);
-            let d_hovered = self.hover.is_some_and(|p| drect.contains(p));
-            let d_flash = self
-                .header_flash
-                .as_ref()
-                .is_some_and(|(n, t)| n == "__dnd__" && t.elapsed() <= HEADER_FLASH_FOR);
-            let dst = if d_flash {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if self.dnd {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Red)
-                    .add_modifier(Modifier::BOLD)
-            } else if d_hovered {
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Indexed(240))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray).bg(Color::Indexed(236))
-            };
-            self.dnd_hit = Some(drect);
-            spans.push(Span::styled(dnd_lbl, dst));
         }
         f.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
     }
@@ -470,11 +391,13 @@ impl ChannelApp {
             let sep_y = if y + 1 < chan_bottom { y + 1 } else { y };
             if sep_y + 2 <= area.bottom() {
                 let rule = "─".repeat(area.width as usize);
-                Paragraph::new(Line::from(Span::styled(
-                    rule,
-                    Style::default().fg(Color::DarkGray),
-                )))
-                .render_into(Rect::new(area.x, sep_y, area.width, 1), buf);
+                let rule_fg = if self.dnd {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                };
+                Paragraph::new(Line::from(Span::styled(rule, Style::default().fg(rule_fg))))
+                    .render_into(Rect::new(area.x, sep_y, area.width, 1), buf);
 
                 let th_title = if threads.is_empty() {
                     " THREADS".to_string()

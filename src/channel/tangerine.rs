@@ -332,7 +332,8 @@ impl ChannelApp {
         };
         let fast_model = match member.kind {
             crate::config::MemberKind::Claude => "haiku".to_string(),
-            crate::config::MemberKind::Agy => "gemini-4-carbon-low".to_string(),
+            crate::config::MemberKind::Gemini => "gemini-4-carbon-low".to_string(),
+            crate::config::MemberKind::Chatgpt => String::new(),
         };
         let ctx_block = self.editor_context_prefix();
         let prompt = format!(
@@ -353,6 +354,7 @@ impl ChannelApp {
             permission_policy: PermissionPolicy::AcceptEdits,
             always_allowed_tools: HashSet::new(),
             prompt,
+            fresh_prompt: None,
             thread_root: Some(0),
             msg_id: 0,
             auto_hops: 0,

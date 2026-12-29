@@ -12,6 +12,27 @@ pub(super) const USER_ACCENT: Color = Color::Indexed(75);
 
 pub(super) const STICKY_TINT: Color = Color::Indexed(237);
 
+/// Formats a message's `role_tag` for the TUI timeline header so the write
+/// baton `✎` sits cleanly outside parentheses with a trailing breathing space
+/// (matching the header pills, since `✎` overflows slightly right in many
+/// monospace terminal fonts).
+fn format_timeline_role(role_tag: &str) -> String {
+    let clean = role_tag.trim();
+    if clean.is_empty() {
+        String::new()
+    } else if clean == "✎" {
+        " ✎ ".into()
+    } else if let Some(provider) = clean.strip_suffix('✎').map(str::trim) {
+        if provider.is_empty() {
+            " ✎ ".into()
+        } else {
+            format!(" ({provider}) ✎ ")
+        }
+    } else {
+        format!(" ({clean})")
+    }
+}
+
 pub(super) fn user_pill() -> Span<'static> {
     Span::styled(
         " you ",
@@ -305,12 +326,7 @@ impl ChannelApp {
                 continue;
             };
             let color = member_color(&self.state, &m.author);
-            let clean_role = m.role_tag.trim();
-            let role = if clean_role.is_empty() {
-                String::new()
-            } else {
-                format!(" ({clean_role})")
-            };
+            let role = format_timeline_role(&m.role_tag);
             let thread_note = match m.thread_root.or(m.posted_from) {
                 Some(root) => format!(" · thread #{root}"),
                 None => String::new(),
@@ -326,7 +342,7 @@ impl ChannelApp {
                     user_pill()
                 } else {
                     Span::styled(
-                        format!("{} ", m.author),
+                        m.author.clone(),
                         Style::default().fg(color).add_modifier(Modifier::BOLD),
                     )
                 },
@@ -707,7 +723,9 @@ impl ChannelApp {
         if area.height == 0 {
             return;
         }
-        let border_fg = if self.focus == Focus::Main {
+        let border_fg = if self.dnd {
+            Color::Red
+        } else if self.focus == Focus::Main {
             self.target_color()
         } else {
             Color::DarkGray
@@ -888,12 +906,7 @@ impl ChannelApp {
                 toggle: None,
             };
             heads.push((m.id, rows.len()));
-            let clean_role = m.role_tag.trim();
-            let role = if clean_role.is_empty() {
-                String::new()
-            } else {
-                format!(" ({clean_role})")
-            };
+            let role = format_timeline_role(&m.role_tag);
             let mut h = vec![if is_user {
                 user_pill()
             } else {
@@ -1037,7 +1050,9 @@ impl ChannelApp {
         }
         let accent =
             self.color_for_targets(&self.state.resolve_user_targets(&self.thread_input.text));
-        let border_fg = if self.focus == Focus::Thread {
+        let border_fg = if self.dnd {
+            Color::Red
+        } else if self.focus == Focus::Thread {
             accent
         } else {
             Color::DarkGray

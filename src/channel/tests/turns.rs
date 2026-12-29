@@ -249,3 +249,94 @@ fn start_turn_skips_empty_prompt_without_pushing_blank_message() {
     assert!(app.running.is_empty());
     assert_eq!(app.state.messages.len(), before);
 }
+
+#[test]
+fn queued_native_slash_commands_stay_ordered_and_unmerged() {
+    let mut app = app();
+    let m1 = app
+        .state
+        .push_message("you", "", "@claude /compact", None, false, false);
+    let m2 = app
+        .state
+        .push_message("you", "", "@claude /usage", None, false, false);
+    let m3 = app
+        .state
+        .push_message("you", "", "@claude now review", None, false, false);
+    let m4 = app
+        .state
+        .push_message("you", "", "@claude also check tests", None, false, false);
+
+    for up_to in [m1, m2, m3, m4] {
+        push_pending_coalesced(
+            &app.state,
+            &mut app.pending,
+            PendingTurn {
+                member: "claude".into(),
+                thread_root: None,
+                up_to_msg_id: up_to,
+                auto_hops: 0,
+                also_main: false,
+            },
+        );
+    }
+    // Two native commands stay separate, and the two normal messages coalesce AFTER them.
+    assert_eq!(app.pending.len(), 3);
+    assert_eq!(app.pending[0].up_to_msg_id, m1);
+    assert_eq!(app.pending[1].up_to_msg_id, m2);
+    assert_eq!(app.pending[2].up_to_msg_id, m4);
+}
+
+#[test]
+fn always_allow_is_scoped_per_agent_and_save_errors_surface_in_footer() {
+    let mut app = app();
+    // Approving [a] Always for writer `claude` must NOT grant `Bash` to `chatgpt`.
+    let (tx, _rx) = mpsc::channel();
+    app.perm_queue.push_back(PermissionRequest {
+        member: "claude".into(),
+        thread_root: None,
+        tool_name: "Bash".into(),
+        summary: "cargo test".into(),
+        reason: String::new(),
+        can_always: true,
+        reply: tx,
+    });
+    app.resolve_permission(PermissionDecision::Always);
+    assert!(
+        app.always_allowed_tools
+            .get("claude")
+            .is_some_and(|s| s.contains("Bash"))
+    );
+    assert!(
+        !app.always_allowed_tools
+            .get("chatgpt")
+            .is_some_and(|s| s.contains("Bash"))
+    );
+
+    // A save failure surfaces persistently in the footer until a later save succeeds.
+    let bad_path = std::env::temp_dir().join(format!("tangent-not-a-dir-{}", std::process::id()));
+    std::fs::write(&bad_path, b"blocker").unwrap();
+    app.store = Some(ChannelStore::at(bad_path.clone()));
+    app.save();
+    assert!(app.save_error.is_some());
+    let (w, h) = (120u16, 20u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let footer = render_rows(term.backend().buffer(), w, h)[h as usize - 1].concat();
+    assert!(footer.contains("Save failed:"), "{footer}");
+    let _ = std::fs::remove_file(&bad_path);
+
+    // Pointing at a valid dir succeeds, clears the banner, and writes with 0600 on Unix.
+    let ok_dir = std::env::temp_dir().join(format!("tangent-save-ok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ok_dir);
+    app.store = Some(ChannelStore::at(ok_dir.clone()));
+    app.save();
+    assert!(app.save_error.is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ch_path = ok_dir.join(format!("{}.json", app.state.id));
+        let mode = std::fs::metadata(&ch_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&ok_dir);
+}

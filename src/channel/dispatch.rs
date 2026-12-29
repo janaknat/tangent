@@ -156,11 +156,17 @@ impl ChannelApp {
                 PermissionDecision::Deny => "Denied",
             };
             if let DispatchKind::Permission(req) = item.kind {
-                if dec == PermissionDecision::Always {
+                if dec == PermissionDecision::Always && req.can_always {
                     if item.channel_id == self.state.id {
-                        self.always_allowed_tools.insert(req.tool_name.clone());
+                        self.always_allowed_tools
+                            .entry(req.member.clone())
+                            .or_default()
+                            .insert(req.tool_name.clone());
                     } else if let Some(slot) = self.bg_channels.get_mut(&item.channel_id) {
-                        slot.always_allowed_tools.insert(req.tool_name.clone());
+                        slot.always_allowed_tools
+                            .entry(req.member.clone())
+                            .or_default()
+                            .insert(req.tool_name.clone());
                     }
                 }
                 let _ = req.reply.send(dec);

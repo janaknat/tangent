@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 pub enum MemberKind {
     #[default]
     Claude,
-    #[serde(alias = "gemini")]
-    Agy,
+    #[serde(alias = "agy")]
+    Gemini,
+    #[serde(alias = "codex")]
+    Chatgpt,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -75,7 +77,8 @@ impl ChannelMemberConfig {
         }
         match self.kind {
             MemberKind::Claude => vec!["claude".into()],
-            MemberKind::Agy => vec!["agy".into()],
+            MemberKind::Gemini => vec!["agy".into()],
+            MemberKind::Chatgpt => vec!["codex".into()],
         }
     }
 }
@@ -409,8 +412,16 @@ impl Default for ChannelConfig {
         members.insert(
             "gemini".into(),
             ChannelMemberConfig {
-                kind: MemberKind::Agy,
+                kind: MemberKind::Gemini,
                 command: vec!["agy".into()],
+                ..ChannelMemberConfig::default()
+            },
+        );
+        members.insert(
+            "chatgpt".into(),
+            ChannelMemberConfig {
+                kind: MemberKind::Chatgpt,
+                command: vec!["codex".into()],
                 ..ChannelMemberConfig::default()
             },
         );

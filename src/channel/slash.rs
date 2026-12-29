@@ -55,18 +55,20 @@ impl ChannelApp {
     }
 
     /// Reads a member's options in the background (`--help`, plus an ACP
-    /// probe for `agy`) unless they are cached; `OptionsReady` reports back
-    /// with `listing`. Returns whether discovery started.
+    /// probe for Gemini or `app-server` probe for ChatGPT) unless cached;
+    /// `OptionsReady` reports back with `listing`. Returns whether discovery started.
     pub(super) fn discover_options(&mut self, member: &str, listing: Option<String>) -> bool {
         let Some(m) = self.state.members.get(member) else {
             return false;
         };
-        let acp = m.kind == crate::config::MemberKind::Agy;
+        let acp = m.kind == crate::config::MemberKind::Gemini;
+        let is_chatgpt = m.kind == crate::config::MemberKind::Chatgpt;
         let command = m.command.clone();
         let argv = options::help_argv(m.kind, &command, acp);
         let need_flags = options::cached_flags(&argv).is_none();
         let need_session = acp && options::cached_session(&command).is_none();
-        if !need_flags && !need_session {
+        let need_codex = is_chatgpt && options::cached_codex_efforts(&command).is_none();
+        if !need_flags && !need_session && !need_codex {
             return false;
         }
         let tx = self.bg_tx.clone();
@@ -77,10 +79,14 @@ impl ChannelApp {
             if need_flags {
                 options::flags(&argv);
             }
-            let error = need_session
-                .then(|| options::probe_acp_session(&command, &cwd).err())
-                .flatten()
-                .map(|e| format!("{e:#}"));
+            let error = if need_session {
+                options::probe_acp_session(&command, &cwd).err()
+            } else if need_codex {
+                options::probe_codex_app_server(&command, &cwd).err()
+            } else {
+                None
+            }
+            .map(|e| format!("{e:#}"));
             let _ = tx.send((
                 channel,
                 RunnerEvent::OptionsReady {
@@ -93,14 +99,14 @@ impl ChannelApp {
         true
     }
 
-    /// Discovers a member's native CLI slash commands (and Claude models) in
-    /// the background on demand, once per session.
+    /// Discovers a member's native CLI slash commands (and Claude/ChatGPT models)
+    /// in the background on demand, once per session.
     pub(super) fn discover_native_commands(&mut self, member: &str) -> bool {
         let Some(m) = self.state.members.get(member) else {
             return false;
         };
         let have_cmds = options::cached_native_commands(m.kind, &m.command).is_some();
-        let have_models = m.kind != crate::config::MemberKind::Claude
+        let have_models = m.kind == crate::config::MemberKind::Gemini
             || options::cached_models(m.kind, &m.command).is_some();
         if have_cmds && have_models {
             return false;
@@ -117,9 +123,14 @@ impl ChannelApp {
         let member = member.to_string();
         std::thread::spawn(move || {
             let error = match kind {
-                crate::config::MemberKind::Agy => options::probe_acp_session(&command, &cwd).err(),
+                crate::config::MemberKind::Gemini => {
+                    options::probe_acp_session(&command, &cwd).err()
+                }
                 crate::config::MemberKind::Claude => {
                     options::probe_claude_commands(&command, &cwd).err()
+                }
+                crate::config::MemberKind::Chatgpt => {
+                    options::probe_codex_app_server(&command, &cwd).err()
                 }
             }
             .map(|e| format!("{e:#}"));
@@ -219,15 +230,16 @@ impl ChannelApp {
                 let tokens: Vec<&str> = arg.split_whitespace().collect();
                 if tokens.is_empty() {
                     Err(anyhow::anyhow!(
-                        "usage: /add <claude|gemini> [--model M]  or  /add <name> [claude|gemini] [--model M]"
+                        "usage: /add <claude|gemini|chatgpt> [--model M]  or  /add <name> [claude|gemini|chatgpt] [--model M]"
                     ))
                 } else {
-                    // If the first token is a provider name (`claude`, `gemini`, `agy`),
+                    // If the first token is a provider name (`claude`, `gemini`, `chatgpt`),
                     // auto-pick a global scientist/mathematician handle!
                     let first_lc = tokens[0].to_ascii_lowercase();
                     let (name, mut kind, mut i) = match first_lc.as_str() {
                         "claude" => ("", MemberKind::Claude, 1),
-                        "gemini" | "agy" => ("", MemberKind::Agy, 1),
+                        "gemini" | "agy" => ("", MemberKind::Gemini, 1),
+                        "chatgpt" | "codex" | "openai" => ("", MemberKind::Chatgpt, 1),
                         _ => (tokens[0], MemberKind::Claude, 1),
                     };
                     let mut model = String::new();
@@ -239,7 +251,11 @@ impl ChannelApp {
                                 i += 1;
                             }
                             "gemini" | "agy" => {
-                                kind = MemberKind::Agy;
+                                kind = MemberKind::Gemini;
+                                i += 1;
+                            }
+                            "chatgpt" | "codex" | "openai" => {
+                                kind = MemberKind::Chatgpt;
                                 i += 1;
                             }
                             "--model" | "-m" => {
@@ -286,6 +302,40 @@ impl ChannelApp {
                     ))
                 } else {
                     self.state.set_default(arg)
+                }
+            }
+            "hops" => {
+                if arg.is_empty() {
+                    let cur = self.state.max_auto_hops;
+                    if cur == 0 {
+                        Ok("Auto-handoff limit: 0 (always ask; use /hops <N|default>)".into())
+                    } else if cur == 1 {
+                        Ok("Auto-handoff limit: 1 hop (use /hops <N|default>)".into())
+                    } else {
+                        Ok(format!(
+                            "Auto-handoff limit: {cur} hops (use /hops <N|default>)"
+                        ))
+                    }
+                } else if arg.eq_ignore_ascii_case("default") {
+                    let def = self.channel_cfg.max_auto_hops;
+                    self.state.max_auto_hops = def;
+                    Ok(format!("Auto-handoff limit → {def} (config default)"))
+                } else {
+                    match arg.trim().parse::<u8>() {
+                        Ok(n) => {
+                            self.state.max_auto_hops = n;
+                            if n == 0 {
+                                Ok("Auto-handoff limit → 0 (always ask)".into())
+                            } else if n == 1 {
+                                Ok("Auto-handoff limit → 1 hop".into())
+                            } else {
+                                Ok(format!("Auto-handoff limit → {n} hops"))
+                            }
+                        }
+                        Err(_) => Err(anyhow::anyhow!(
+                            "usage: /hops <0..=255|default> (got `{arg}`)"
+                        )),
+                    }
                 }
             }
             "permissions" | "perm" => {
@@ -470,7 +520,7 @@ impl ChannelApp {
                 return;
             }
             other => Err(anyhow::anyhow!(
-                "unknown command `/{other}` — try /add, /remove, /writer, /default, /steer, /stop, /permissions, /model, /opt, /effort, /tools, /open, /thread, /help (or `//{other}` to send to the agent)"
+                "unknown command `/{other}` — try /add, /remove, /writer, /default, /hops, /steer, /stop, /permissions, /model, /opt, /effort, /tools, /open, /thread, /help (or `//{other}` to send to the agent)"
             )),
         };
         match result {

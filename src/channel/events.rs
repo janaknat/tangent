@@ -97,6 +97,7 @@ pub(super) fn apply_handoff_reply(
             continue;
         }
         push_pending_coalesced(
+            state,
             pending,
             PendingTurn {
                 member,
@@ -584,6 +585,7 @@ pub(super) fn apply_runner_event(
                     if auto_hops < state.max_auto_hops {
                         for target in mentions {
                             push_pending_coalesced(
+                                state,
                                 pending,
                                 PendingTurn {
                                     member: target,

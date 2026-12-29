@@ -329,13 +329,36 @@ pub(super) fn handle_question_key(
                     return commit_question_answer(req, ui, text);
                 }
             }
+            KeyCode::Backspace
+                if k.modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let mut input = TextInput {
+                    cursor: ui.other_buf.chars().count(),
+                    text: std::mem::take(&mut ui.other_buf),
+                };
+                input.delete_word();
+                ui.other_buf = input.text;
+            }
             KeyCode::Backspace => {
                 ui.other_buf.pop();
             }
             KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 ui.other_buf.clear();
             }
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('w' | 'h') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                let mut input = TextInput {
+                    cursor: ui.other_buf.chars().count(),
+                    text: std::mem::take(&mut ui.other_buf),
+                };
+                input.delete_word();
+                ui.other_buf = input.text;
+            }
+            KeyCode::Char(c)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 ui.other_buf.push(c);
             }
             _ => {}
@@ -435,8 +458,11 @@ impl ChannelApp {
         self.perm_scroll = 0;
         self.perm_expanded = false;
         if let Some(req) = self.perm_queue.pop_front() {
-            if decision == PermissionDecision::Always {
-                self.always_allowed_tools.insert(req.tool_name.clone());
+            if decision == PermissionDecision::Always && req.can_always {
+                self.always_allowed_tools
+                    .entry(req.member.clone())
+                    .or_default()
+                    .insert(req.tool_name.clone());
             }
             let label = match decision {
                 PermissionDecision::Allow => "Allowed",

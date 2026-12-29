@@ -49,7 +49,9 @@ fn user_messages_are_tinted_with_a_you_pill_in_main_and_thread() {
         .state
         .push_message("you", "", "my question", None, false, false);
     app.state
-        .push_message("claude", "", "agent answer", None, false, false);
+        .push_message("claude", "✎", "agent answer", None, false, false);
+    app.state
+        .push_message("euler", "gemini ✎", "custom writer", None, false, false);
     let (w, h) = (120u16, 24u16);
     let buf = frame(&mut app, w, h);
     let rows: Vec<String> = render_rows(&buf, w, h)
@@ -58,7 +60,26 @@ fn user_messages_are_tinted_with_a_you_pill_in_main_and_thread() {
         .collect();
     let row_of = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap() as u16;
     let area = app.areas.main_msgs;
-    let (urow, arow) = (row_of("my question"), row_of("agent answer"));
+    let (urow, arow, erow) = (
+        row_of("my question"),
+        row_of("agent answer"),
+        row_of("custom writer"),
+    );
+    assert!(
+        rows[arow as usize - 1].contains("claude ✎  · "),
+        "writer baton sits outside parens: {}",
+        rows[arow as usize - 1]
+    );
+    assert!(
+        !rows[arow as usize - 1].contains("(✎)"),
+        "{}",
+        rows[arow as usize - 1]
+    );
+    assert!(
+        rows[erow as usize - 1].contains("euler (gemini) ✎  · "),
+        "{}",
+        rows[erow as usize - 1]
+    );
     assert_eq!(buf[(area.x, urow)].symbol(), "▌");
     assert_eq!(buf[(area.x, urow)].fg, USER_ACCENT);
     assert_eq!(

@@ -46,12 +46,62 @@ impl TextInput {
         self.text.replace_range(start..end, "");
     }
 
-    pub(super) fn delete_word(&mut self) {
-        while self.cursor > 0 && self.char_at(self.cursor - 1) == Some(' ') {
-            self.backspace();
+    pub(super) fn word_left_pos(&self) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
         }
-        while self.cursor > 0 && self.char_at(self.cursor - 1) != Some(' ') {
-            self.backspace();
+        if i > 0 {
+            let want_word = is_word_char(chars[i - 1]);
+            while i > 0 && !chars[i - 1].is_whitespace() && is_word_char(chars[i - 1]) == want_word
+            {
+                i -= 1;
+            }
+        }
+        i
+    }
+
+    pub(super) fn word_right_pos(&self) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        let mut i = self.cursor.min(len);
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i < len {
+            let want_word = is_word_char(chars[i]);
+            while i < len && !chars[i].is_whitespace() && is_word_char(chars[i]) == want_word {
+                i += 1;
+            }
+        }
+        i
+    }
+
+    pub(super) fn word_left(&mut self) {
+        self.cursor = self.word_left_pos();
+    }
+
+    pub(super) fn word_right(&mut self) {
+        self.cursor = self.word_right_pos();
+    }
+
+    pub(super) fn delete_word(&mut self) {
+        let new_cursor = self.word_left_pos();
+        if new_cursor < self.cursor {
+            let start = self.byte_index(new_cursor);
+            let end = self.byte_index(self.cursor);
+            self.text.replace_range(start..end, "");
+            self.cursor = new_cursor;
+        }
+    }
+
+    pub(super) fn delete_word_forward(&mut self) {
+        let target = self.word_right_pos();
+        if target > self.cursor {
+            let start = self.byte_index(self.cursor);
+            let end = self.byte_index(target);
+            self.text.replace_range(start..end, "");
         }
     }
 
@@ -89,10 +139,10 @@ impl TextInput {
             .map(|(b, _)| b)
             .unwrap_or(self.text.len())
     }
+}
 
-    pub(super) fn char_at(&self, char_idx: usize) -> Option<char> {
-        self.text.chars().nth(char_idx)
-    }
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 pub(super) fn is_handle_char(c: char) -> bool {
@@ -187,7 +237,7 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
     },
     SlashOption {
         name: "add",
-        desc: "add extra agent instance <claude|gemini> or <name> [claude|gemini] [--model M]",
+        desc: "add extra agent instance <claude|gemini|chatgpt> or <name> [provider] [--model M]",
         takes_args: true,
     },
     SlashOption {
@@ -223,6 +273,11 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
     SlashOption {
         name: "default",
         desc: "set default target <name|last|all>",
+        takes_args: true,
+    },
+    SlashOption {
+        name: "hops",
+        desc: "set agent-to-agent auto-handoff limit [N|default]",
         takes_args: true,
     },
     SlashOption {
@@ -351,14 +406,9 @@ pub(super) struct SlashItem {
     pub(super) insert: String,
     pub(super) desc: String,
     pub(super) color: Color,
-    /// Execute immediately when picked with Enter or a mouse click.
-    pub(super) execute: bool,
-    /// Append a trailing space when inserted without executing so the next
-    /// argument's popup opens right away.
+    /// Append a trailing space when inserted so the next argument's popup opens
+    /// right away (or the user can type optional trailing arguments).
     pub(super) add_space: bool,
-    /// When the user already typed `label` exactly (no trailing space), let
-    /// Enter run the current input line instead of advancing to another arg.
-    pub(super) enter_runs_exact: bool,
     /// Member whose CLI options should be discovered in the background when
     /// this item is accepted (e.g. picking `<member>` for `/model` or `/opt`).
     pub(super) probe_member: Option<String>,
@@ -533,9 +583,7 @@ fn native_slash_popup(
                     insert: String::new(),
                     desc: format!("discovering {target_label} native commands…"),
                     color: Color::DarkGray,
-                    execute: false,
                     add_space: false,
-                    enter_runs_exact: false,
                     probe_member: None,
                 }],
             });
@@ -569,9 +617,7 @@ fn native_slash_popup(
                 insert: format!("{}//{name}", q.prefix),
                 desc,
                 color,
-                execute: false,
                 add_space: true,
-                enter_runs_exact: true,
                 probe_member: None,
             }
         })
@@ -588,8 +634,7 @@ fn native_slash_popup(
 fn member_items(
     state: &ChannelState,
     prefix: &str,
-    execute: bool,
-    enter_runs_exact: bool,
+    add_space: bool,
     probe: bool,
     desc_fn: impl Fn(&MemberState) -> String,
 ) -> Vec<SlashItem> {
@@ -601,9 +646,7 @@ fn member_items(
             insert: format!("{prefix} {}", m.name),
             desc: desc_fn(m),
             color: member_color(state, &m.name),
-            execute,
-            add_space: !execute,
-            enter_runs_exact,
+            add_space,
             probe_member: probe.then(|| m.name.clone()),
         })
         .collect()
@@ -612,7 +655,8 @@ fn member_items(
 fn member_role_desc(state: &ChannelState, m: &MemberState) -> String {
     let provider = match m.kind {
         MemberKind::Claude => "claude",
-        MemberKind::Agy => "gemini",
+        MemberKind::Gemini => "gemini",
+        MemberKind::Chatgpt => "chatgpt",
     };
     let role = if state.can_write(&m.name) {
         "current writer ✎"
@@ -637,12 +681,10 @@ fn slash_arg_popup(
     let (title, raw): (String, Vec<SlashItem>) = match (cmd, q.done.as_slice()) {
         ("writer" | "baton", []) => (
             " /writer — hand write baton to ".into(),
-            member_items(state, &prefix, true, true, false, |m| {
-                member_role_desc(state, m)
-            }),
+            member_items(state, &prefix, false, false, |m| member_role_desc(state, m)),
         ),
         ("default", []) => {
-            let mut items = member_items(state, &prefix, true, true, false, |m| {
+            let mut items = member_items(state, &prefix, false, false, |m| {
                 let mut d = member_role_desc(state, m);
                 if matches!(&state.default_target, state::DefaultTarget::Member(n) if n == &m.name)
                 {
@@ -661,9 +703,7 @@ fn slash_arg_popup(
                     "last @mentioned member".into()
                 },
                 color: Color::Cyan,
-                execute: true,
                 add_space: false,
-                enter_runs_exact: true,
                 probe_member: None,
             });
             items.push(SlashItem {
@@ -675,9 +715,7 @@ fn slash_arg_popup(
                     "every active agent".into()
                 },
                 color: Color::Green,
-                execute: true,
                 add_space: false,
-                enter_runs_exact: true,
                 probe_member: None,
             });
             (" /default — unmentioned messages go to ".into(), items)
@@ -694,9 +732,7 @@ fn slash_arg_popup(
                         desc.into()
                     },
                     color,
-                    execute: true,
                     add_space: false,
-                    enter_runs_exact: true,
                     probe_member: None,
                 };
             (
@@ -725,15 +761,11 @@ fn slash_arg_popup(
         }
         ("remove" | "rm" | "kick", []) => (
             " /remove — remove agent from channel ".into(),
-            member_items(state, &prefix, true, true, false, |m| {
-                member_role_desc(state, m)
-            }),
+            member_items(state, &prefix, false, false, |m| member_role_desc(state, m)),
         ),
         ("stop", []) => {
             let mut items: Vec<SlashItem> = if running.is_empty() {
-                member_items(state, &prefix, true, true, false, |m| {
-                    member_role_desc(state, m)
-                })
+                member_items(state, &prefix, false, false, |m| member_role_desc(state, m))
             } else {
                 running
                     .keys()
@@ -742,9 +774,7 @@ fn slash_arg_popup(
                         insert: format!("{prefix} {name}"),
                         desc: "running now".into(),
                         color: member_color(state, name),
-                        execute: true,
                         add_space: false,
-                        enter_runs_exact: true,
                         probe_member: None,
                     })
                     .collect()
@@ -754,16 +784,14 @@ fn slash_arg_popup(
                 insert: format!("{prefix} all"),
                 desc: "stop every running agent".into(),
                 color: Color::Red,
-                execute: true,
                 add_space: false,
-                enter_runs_exact: true,
                 probe_member: None,
             });
             (" /stop — stop running agent ".into(), items)
         }
         ("open", []) => (
             " /open — attach to native CLI TUI ".into(),
-            member_items(state, &prefix, true, true, false, |m| {
+            member_items(state, &prefix, false, false, |m| {
                 if running.contains_key(&m.name) {
                     "running — stop before /open".into()
                 } else {
@@ -779,26 +807,30 @@ fn slash_arg_popup(
                     insert: format!("{prefix} claude"),
                     desc: "add Claude Code seat (auto-named)".into(),
                     color: Color::Indexed(215),
-                    execute: true,
                     add_space: true,
-                    enter_runs_exact: true,
                     probe_member: None,
                 },
                 SlashItem {
                     label: "gemini".into(),
                     insert: format!("{prefix} gemini"),
-                    desc: "add Antigravity/Gemini seat (auto-named)".into(),
+                    desc: "add Gemini seat (auto-named)".into(),
                     color: Color::Indexed(141),
-                    execute: true,
                     add_space: true,
-                    enter_runs_exact: true,
+                    probe_member: None,
+                },
+                SlashItem {
+                    label: "chatgpt".into(),
+                    insert: format!("{prefix} chatgpt"),
+                    desc: "add ChatGPT/Codex seat (auto-named)".into(),
+                    color: Color::Indexed(114),
+                    add_space: true,
                     probe_member: None,
                 },
             ],
         ),
         ("model", []) => (
             " /model — pick agent ".into(),
-            member_items(state, &prefix, false, false, true, |m| {
+            member_items(state, &prefix, true, true, |m| {
                 let cur = if m.model.is_empty() {
                     "default"
                 } else {
@@ -819,13 +851,11 @@ fn slash_arg_popup(
                     "reset to CLI default".into()
                 },
                 color: Color::Cyan,
-                execute: true,
                 add_space: false,
-                enter_runs_exact: true,
                 probe_member: None,
             }];
             let mut seen = vec!["default".to_string()];
-            if m.kind == MemberKind::Agy {
+            if m.kind == MemberKind::Gemini {
                 if let Some(specs) = options::cached_session(&m.command)
                     && let Some(mspec) = specs.iter().find(|s| s.key == "model")
                 {
@@ -842,14 +872,12 @@ fn slash_arg_popup(
                             insert: format!("{prefix} {who} {choice}"),
                             desc,
                             color: member_color(state, who),
-                            execute: true,
                             add_space: false,
-                            enter_runs_exact: true,
                             probe_member: None,
                         });
                     }
                 }
-            } else if let Some(models) = options::cached_models(MemberKind::Claude, &m.command)
+            } else if let Some(models) = options::cached_models(m.kind, &m.command)
                 && !models.is_empty()
             {
                 if let Some(def) = models.iter().find(|ms| ms.is_default) {
@@ -894,13 +922,11 @@ fn slash_arg_popup(
                         insert: format!("{prefix} {who} {}", ms.value),
                         desc,
                         color: member_color(state, who),
-                        execute: true,
                         add_space: false,
-                        enter_runs_exact: true,
                         probe_member: None,
                     });
                 }
-            } else {
+            } else if m.kind == MemberKind::Claude {
                 for (alias, about) in [
                     ("opus", "most capable Claude model"),
                     ("sonnet", "balanced Claude model"),
@@ -917,9 +943,7 @@ fn slash_arg_popup(
                         insert: format!("{prefix} {who} {alias}"),
                         desc,
                         color: member_color(state, who),
-                        execute: true,
                         add_space: false,
-                        enter_runs_exact: true,
                         probe_member: None,
                     });
                 }
@@ -930,17 +954,73 @@ fn slash_arg_popup(
                     insert: format!("{prefix} {who} {}", m.model),
                     desc: "current".into(),
                     color: member_color(state, who),
-                    execute: true,
                     add_space: false,
-                    enter_runs_exact: true,
                     probe_member: None,
                 });
             }
             (format!(" /model @{who} — pick model "), items)
         }
+        ("hops", []) => {
+            let cur = state.max_auto_hops;
+            let presets: &[(u8, &str)] = &[
+                (0, "always ask before agent→agent handoff"),
+                (2, "2 auto-handoffs"),
+                (5, "5 auto-handoffs"),
+                (10, "10 auto-handoffs"),
+                (20, "20 auto-handoffs"),
+            ];
+            let mut items = Vec::new();
+            if let Ok(typed) = q.partial.parse::<u8>()
+                && !presets.iter().any(|(n, _)| *n == typed)
+            {
+                let mut desc = if typed == 1 {
+                    "1 auto-handoff".to_string()
+                } else {
+                    format!("{typed} auto-handoffs")
+                };
+                if typed == cur {
+                    desc.push_str(" (current)");
+                }
+                items.push(SlashItem {
+                    label: typed.to_string(),
+                    insert: format!("{prefix} {typed}"),
+                    desc,
+                    color: Color::Cyan,
+                    add_space: false,
+                    probe_member: None,
+                });
+            }
+            for &(n, base_desc) in presets {
+                let desc = if n == cur {
+                    format!("{base_desc} (current)")
+                } else {
+                    base_desc.to_string()
+                };
+                items.push(SlashItem {
+                    label: n.to_string(),
+                    insert: format!("{prefix} {n}"),
+                    desc,
+                    color: if n == 0 { Color::Yellow } else { Color::Cyan },
+                    add_space: false,
+                    probe_member: None,
+                });
+            }
+            items.push(SlashItem {
+                label: "default".into(),
+                insert: format!("{prefix} default"),
+                desc: "reset to config default".into(),
+                color: Color::Gray,
+                add_space: false,
+                probe_member: None,
+            });
+            (
+                format!(" /hops — agent→agent limit (current: {cur}) "),
+                items,
+            )
+        }
         ("effort", []) => (
             " /effort — pick agent (or Enter /effort for picker) ".into(),
-            member_items(state, &prefix, false, true, true, |m| {
+            member_items(state, &prefix, true, true, |m| {
                 let cur = options::effort_value(m.kind, &m.options).unwrap_or("default");
                 format!("current: {cur}")
             }),
@@ -965,9 +1045,7 @@ fn slash_arg_popup(
                         insert: format!("{prefix} {who} {lvl}"),
                         desc,
                         color: member_color(state, who),
-                        execute: true,
                         add_space: false,
-                        enter_runs_exact: true,
                         probe_member: None,
                     });
                 }
@@ -981,16 +1059,14 @@ fn slash_arg_popup(
                     "reset to CLI default".into()
                 },
                 color: Color::Cyan,
-                execute: true,
                 add_space: false,
-                enter_runs_exact: true,
                 probe_member: None,
             });
             (format!(" /effort @{who} — pick level "), items)
         }
         ("opt" | "opts" | "options", []) => (
             " /opt — pick agent ".into(),
-            member_items(state, &prefix, false, true, true, |m| {
+            member_items(state, &prefix, true, true, |m| {
                 if m.options.is_empty() {
                     "defaults".into()
                 } else {
@@ -1029,9 +1105,7 @@ fn slash_arg_popup(
                     insert: format!("{prefix} {who} {}", s.key),
                     desc,
                     color: Color::Cyan,
-                    execute: false,
                     add_space: true,
-                    enter_runs_exact: true,
                     probe_member: None,
                 });
             }
@@ -1067,9 +1141,7 @@ fn slash_arg_popup(
                             insert: format!("{prefix} {who} {norm} {choice}"),
                             desc,
                             color: member_color(state, who),
-                            execute: true,
                             add_space: false,
-                            enter_runs_exact: true,
                             probe_member: None,
                         });
                     }
@@ -1080,9 +1152,7 @@ fn slash_arg_popup(
                             insert: format!("{prefix} {who} {norm} {val}"),
                             desc: about.into(),
                             color: Color::Cyan,
-                            execute: true,
                             add_space: false,
-                            enter_runs_exact: true,
                             probe_member: None,
                         });
                     }
@@ -1094,9 +1164,7 @@ fn slash_arg_popup(
                     insert: format!("{prefix} {who} {norm} default"),
                     desc: "clear override".into(),
                     color: Color::Cyan,
-                    execute: true,
                     add_space: false,
-                    enter_runs_exact: true,
                     probe_member: None,
                 });
             }
@@ -1113,9 +1181,7 @@ fn slash_arg_popup(
                     insert: format!("{prefix} on"),
                     desc: "expand full thinking & tool trace".into(),
                     color: Color::Cyan,
-                    execute: true,
                     add_space: false,
-                    enter_runs_exact: true,
                     probe_member: None,
                 },
                 SlashItem {
@@ -1123,9 +1189,7 @@ fn slash_arg_popup(
                     insert: format!("{prefix} off"),
                     desc: "collapse trace to compact summary".into(),
                     color: Color::Cyan,
-                    execute: true,
                     add_space: false,
-                    enter_runs_exact: true,
                     probe_member: None,
                 },
             ],
@@ -1142,9 +1206,7 @@ fn slash_arg_popup(
                         if replies == 1 { "y" } else { "ies" }
                     ),
                     color: Color::Cyan,
-                    execute: true,
                     add_space: false,
-                    enter_runs_exact: true,
                     probe_member: None,
                 })
                 .collect();
@@ -1237,7 +1299,7 @@ impl ChannelApp {
         if self.slash_dismissed.as_deref() == Some(input.text.as_str()) {
             return None;
         }
-        if let Some(query) = slash_query(input) {
+        let popup = if let Some(query) = slash_query(input) {
             let items: Vec<SlashItem> = slash_options(&query)
                 .into_iter()
                 .map(|o| {
@@ -1251,25 +1313,34 @@ impl ChannelApp {
                         } else {
                             Color::Cyan
                         },
-                        execute: !o.takes_args && !is_passthrough,
                         add_space: o.takes_args,
-                        enter_runs_exact: !is_passthrough,
                         probe_member: None,
                     }
                 })
                 .collect();
-            return (!items.is_empty()).then_some(SlashPopup {
+            (!items.is_empty()).then_some(SlashPopup {
                 focus: self.focus,
                 title: " / commands (↑↓ · Tab/Enter · Esc) ".into(),
                 query,
                 items,
-            });
-        }
-        if let Some(nq) = native_slash_query(input) {
-            return native_slash_popup(&self.state, &self.native_cmd_probing, self.focus, nq);
-        }
-        let arg_q = slash_arg_query(input)?;
-        slash_arg_popup(&self.state, &self.running, self.focus, arg_q)
+            })
+        } else if let Some(nq) = native_slash_query(input) {
+            native_slash_popup(&self.state, &self.native_cmd_probing, self.focus, nq)
+        } else {
+            let arg_q = slash_arg_query(input)?;
+            slash_arg_popup(&self.state, &self.running, self.focus, arg_q)
+        };
+        // Once the user has already typed the sole matching command/argument in
+        // full, hide the popup so Enter visibly sends rather than looking like
+        // a popup selection.
+        popup.filter(|p| {
+            !(p.items.len() == 1
+                && !p.items[0].insert.is_empty()
+                && input
+                    .text
+                    .trim_end()
+                    .eq_ignore_ascii_case(&p.items[0].insert))
+        })
     }
 
     pub(super) fn maybe_discover_native_commands(&mut self) {
@@ -1297,16 +1368,8 @@ impl ChannelApp {
         }
     }
 
-    pub(super) fn accept_slash(&mut self, item: &SlashItem, allow_execute: bool) {
+    pub(super) fn accept_slash(&mut self, item: &SlashItem) {
         if item.insert.is_empty() {
-            return;
-        }
-        if allow_execute && item.execute {
-            let cmdline = item.insert.trim().trim_start_matches('/').to_string();
-            self.active_input().clear();
-            self.slash_sel = 0;
-            self.slash_dismissed = None;
-            self.run_slash(&cmdline);
             return;
         }
         let next_text = if item.add_space {
@@ -1741,8 +1804,32 @@ impl ChannelApp {
                 KeyCode::PageDown => {
                     self.tangerine.scroll_up = self.tangerine.scroll_up.saturating_sub(2);
                 }
+                KeyCode::Backspace
+                    if k.modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.tangerine.input.delete_word();
+                }
                 KeyCode::Backspace => self.tangerine.input.backspace(),
+                KeyCode::Delete
+                    if k.modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.tangerine.input.delete_word_forward();
+                }
                 KeyCode::Delete => self.tangerine.input.delete(),
+                KeyCode::Left
+                    if k.modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.tangerine.input.word_left();
+                }
+                KeyCode::Right
+                    if k.modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.tangerine.input.word_right();
+                }
                 KeyCode::Left => self.tangerine.input.left(),
                 KeyCode::Right => self.tangerine.input.right(),
                 KeyCode::Home => self.tangerine.input.home(),
@@ -1750,8 +1837,26 @@ impl ChannelApp {
                 KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.tangerine.input.clear();
                 }
-                KeyCode::Char('w') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('w' | 'h') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.tangerine.input.delete_word();
+                }
+                KeyCode::Char('d')
+                    if k.modifiers.contains(KeyModifiers::ALT)
+                        && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    self.tangerine.input.delete_word_forward();
+                }
+                KeyCode::Char('b')
+                    if k.modifiers.contains(KeyModifiers::ALT)
+                        && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    self.tangerine.input.word_left();
+                }
+                KeyCode::Char('f')
+                    if k.modifiers.contains(KeyModifiers::ALT)
+                        && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    self.tangerine.input.word_right();
                 }
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     if self.tangerine.streaming {
@@ -1760,7 +1865,11 @@ impl ChannelApp {
                         self.tangerine.input.clear();
                     }
                 }
-                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c)
+                    if !k
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     self.tangerine.input.insert(c);
                 }
                 _ => {}
@@ -1854,7 +1963,10 @@ impl ChannelApp {
                 }
                 KeyCode::Tab => {
                     let item = sp.items[sel].clone();
-                    return self.accept_slash(&item, false);
+                    if !item.insert.is_empty() {
+                        self.accept_slash(&item);
+                    }
+                    return;
                 }
                 KeyCode::Enter => {
                     let item = sp.items[sel].clone();
@@ -1862,16 +1974,9 @@ impl ChannelApp {
                         if sp.query.is_empty() {
                             return;
                         }
-                    } else if item.execute {
-                        return self.accept_slash(&item, true);
                     } else {
-                        let exact = item
-                            .label
-                            .trim_start_matches('/')
-                            .eq_ignore_ascii_case(&sp.query);
-                        if !(exact && item.enter_runs_exact) {
-                            return self.accept_slash(&item, false);
-                        }
+                        self.accept_slash(&item);
+                        return;
                     }
                 }
                 KeyCode::Esc => {
@@ -1961,6 +2066,13 @@ impl ChannelApp {
                 self.on_down_arrow();
             }
             KeyCode::Enter => self.submit_current(false),
+            KeyCode::Backspace
+                if k.modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.history_idx = None;
+                self.active_input().delete_word();
+            }
             KeyCode::Backspace => {
                 self.history_idx = None;
                 if self.focus == Focus::Main && self.main_input.cursor == 0 && self.main_to_thread {
@@ -1974,9 +2086,28 @@ impl ChannelApp {
                     self.active_input().backspace();
                 }
             }
+            KeyCode::Delete
+                if k.modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.history_idx = None;
+                self.active_input().delete_word_forward();
+            }
             KeyCode::Delete => {
                 self.history_idx = None;
                 self.active_input().delete();
+            }
+            KeyCode::Left
+                if k.modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.active_input().word_left();
+            }
+            KeyCode::Right
+                if k.modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.active_input().word_right();
             }
             KeyCode::Left => self.active_input().left(),
             KeyCode::Right => self.active_input().right(),
@@ -1991,12 +2122,33 @@ impl ChannelApp {
                     Focus::Vim | Focus::Tangerine | Focus::Dispatch => {}
                 }
             }
-            KeyCode::Char('w') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('w' | 'h') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.history_idx = None;
                 self.active_input().delete_word();
             }
+            KeyCode::Char('d')
+                if k.modifiers.contains(KeyModifiers::ALT)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.history_idx = None;
+                self.active_input().delete_word_forward();
+            }
+            KeyCode::Char('b')
+                if k.modifiers.contains(KeyModifiers::ALT)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.active_input().word_left();
+            }
+            KeyCode::Char('f')
+                if k.modifiers.contains(KeyModifiers::ALT)
+                    && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.active_input().word_right();
+            }
             KeyCode::Char(' ')
-                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && self.focus == Focus::Main
                     && self.vim.is_none()
                     && self.main_input.text == ">>"
@@ -2006,7 +2158,9 @@ impl ChannelApp {
                 self.main_to_thread = true;
             }
             KeyCode::Char(' ')
-                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && self.focus == Focus::Thread
                     && self.thread_input.text == "<<"
                     && self.thread_input.cursor == 2 =>
@@ -2014,7 +2168,11 @@ impl ChannelApp {
                 self.thread_input.clear();
                 self.thread_also_main = true;
             }
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.history_idx = None;
                 self.active_input().insert(c);
             }
@@ -2340,6 +2498,7 @@ impl ChannelApp {
                     steered_restart.push(format!("@{target}"));
                 }
                 push_pending_coalesced(
+                    &self.state,
                     &mut self.pending,
                     PendingTurn {
                         member: target,
@@ -2438,6 +2597,7 @@ impl ChannelApp {
 
         for (target, up_to, also_main) in flushed_targets {
             push_pending_coalesced(
+                &self.state,
                 &mut self.pending,
                 PendingTurn {
                     member: target,
@@ -2450,6 +2610,7 @@ impl ChannelApp {
         }
         for target in targets {
             push_pending_coalesced(
+                &self.state,
                 &mut self.pending,
                 PendingTurn {
                     member: target,
@@ -2500,7 +2661,7 @@ impl ChannelApp {
             w += UnicodeWidthStr::width(" > ");
             return (spans, w);
         }
-        let text = format!(" → {} > ", self.state.default_label());
+        let text = format!(" → {} > ", self.state.default_prompt_label());
         let w = UnicodeWidthStr::width(text.as_str());
         (vec![Span::styled(text, bold)], w)
     }

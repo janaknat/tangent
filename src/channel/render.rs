@@ -279,6 +279,7 @@ pub(super) fn member_color(state: &ChannelState, name: &str) -> Color {
         "system" => Color::DarkGray,
         "claude" => Color::Yellow,
         "gemini" | "agy" => Color::Cyan,
+        "chatgpt" | "codex" => Color::Indexed(114),
         _ => {
             // Give dynamically added instances (e.g. `@ramanujan`, `@youyou`) a
             // distinct color from the default `@claude`/`@gemini` seats.
@@ -433,7 +434,6 @@ impl ChannelApp {
         self.msg_hits.clear();
         self.trace_hits.clear();
         self.header_hits.clear();
-        self.threads_btn_hit = None;
         self.live_strip_hits.clear();
         self.chan_pill_hit = None;
         self.dnd_hit = None;
@@ -517,12 +517,17 @@ impl ChannelApp {
         if let Some(sb) = self.areas.sidebar {
             self.draw_sidebar(f, sb);
         }
+        let divider_fg = if self.dnd {
+            Color::Red
+        } else {
+            Color::DarkGray
+        };
         if let Some(sd) = self.areas.sidebar_divider {
             let buf = f.buffer_mut();
             for y in sd.y..sd.bottom() {
                 buf[(sd.x, y)]
                     .set_symbol("│")
-                    .set_style(Style::default().fg(Color::DarkGray));
+                    .set_style(Style::default().fg(divider_fg));
             }
         }
         if has_vim {
@@ -581,7 +586,7 @@ impl ChannelApp {
             for y in d.y..d.bottom() {
                 buf[(d.x, y)]
                     .set_symbol("│")
-                    .set_style(Style::default().fg(Color::DarkGray));
+                    .set_style(Style::default().fg(divider_fg));
             }
         }
         if !has_vim && let Some(root_id) = self.open_thread {
@@ -648,7 +653,7 @@ impl ChannelApp {
         }
     }
 
-    pub(super) fn draw_status(&self, f: &mut ratatui::Frame, area: Rect) {
+    pub(super) fn draw_status(&mut self, f: &mut ratatui::Frame, area: Rect) {
         let tools_tag = if self.tools_expanded {
             " [trace: full]"
         } else {
@@ -736,6 +741,11 @@ impl ChannelApp {
                 )
                 .into(),
                 Style::default().fg(Color::Yellow),
+            )
+        } else if let Some((err, _)) = &self.save_error {
+            (
+                format!(" ! {err} (retrying…)").into(),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )
         } else if let Some((n, _)) = &self.notice {
             (format!(" {n}").into(), Style::default().fg(Color::Cyan))
@@ -857,16 +867,87 @@ impl ChannelApp {
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
         };
-        let mode_label = format!(" mode: {mode_name}{mode_key_suffix} ");
-        let mode_w = UnicodeWidthStr::width(mode_label.as_str()) as u16;
-        if area.width > mode_w + 8 {
-            let left_area = Rect::new(area.x, area.y, area.width - mode_w, 1);
-            let right_area = Rect::new(area.right() - mode_w, area.y, mode_w, 1);
+        // Reserve width for the longest mode name ("accept-edits") so cycling
+        // modes never shifts the footer text around it.
+        let mode_slot_w = UnicodeWidthStr::width("mode: accept-edits")
+            + UnicodeWidthStr::width(mode_key_suffix.as_str())
+            + 1;
+        let mode_raw = format!("mode: {mode_name}{mode_key_suffix}");
+        let mode_pad = mode_slot_w.saturating_sub(UnicodeWidthStr::width(mode_raw.as_str()));
+        let mode_label = format!("{mode_raw}{}", " ".repeat(mode_pad));
+        let mode_w = mode_slot_w as u16;
+
+        let (def_text, def_member) = self.state.default_mention_target();
+        let def_color = def_member
+            .as_deref()
+            .map_or(Color::White, |m| member_color(&self.state, m));
+        let def_spans = vec![
+            Span::styled(" default: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(def_text, Style::default().fg(def_color)),
+            Span::styled(" | ", Style::default().fg(Color::DarkGray)),
+        ];
+        let def_w: u16 = def_spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16)
+            .sum();
+
+        let dnd_lbl = " DND ";
+        let dnd_badge_w = UnicodeWidthStr::width(dnd_lbl) as u16;
+        let dnd_w: u16 = if self.dnd { 1 + dnd_badge_w } else { 0 };
+        let full_right_w = dnd_w + def_w + mode_w;
+        let compact_right_w = dnd_w + 1 + mode_w;
+
+        let build_dnd_span = |drect: Rect| {
+            let d_hovered = self.hover.is_some_and(|p| drect.contains(p));
+            let d_flash = self
+                .header_flash
+                .as_ref()
+                .is_some_and(|(n, t)| n == "__dnd__" && t.elapsed() <= HEADER_FLASH_FOR);
+            let mut dst = if d_flash {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD)
+            };
+            if d_hovered {
+                dst = dst.add_modifier(Modifier::UNDERLINED);
+            }
+            Span::styled(dnd_lbl, dst)
+        };
+
+        if area.width > full_right_w + 8 {
+            let left_area = Rect::new(area.x, area.y, area.width - full_right_w, 1);
+            let right_area = Rect::new(area.right() - full_right_w, area.y, full_right_w, 1);
+            let mut right_spans: Vec<Span<'static>> = Vec::with_capacity(6);
+            if self.dnd {
+                let drect = Rect::new(right_area.x + 1, area.y, dnd_badge_w, 1);
+                right_spans.push(Span::raw(" "));
+                right_spans.push(build_dnd_span(drect));
+                self.dnd_hit = Some(drect);
+            }
+            right_spans.extend(def_spans);
+            right_spans.push(Span::styled(mode_label, mode_style));
             f.render_widget(Paragraph::new(text).style(style), left_area);
-            f.render_widget(
-                Paragraph::new(Span::styled(mode_label, mode_style)),
-                right_area,
-            );
+            f.render_widget(Paragraph::new(Line::from(right_spans)), right_area);
+        } else if area.width > compact_right_w + 8 {
+            let left_area = Rect::new(area.x, area.y, area.width - compact_right_w, 1);
+            let right_area = Rect::new(area.right() - compact_right_w, area.y, compact_right_w, 1);
+            let mut right_spans: Vec<Span<'static>> = Vec::with_capacity(4);
+            if self.dnd {
+                let drect = Rect::new(right_area.x + 1, area.y, dnd_badge_w, 1);
+                right_spans.push(Span::raw(" "));
+                right_spans.push(build_dnd_span(drect));
+                self.dnd_hit = Some(drect);
+            }
+            right_spans.push(Span::raw(" "));
+            right_spans.push(Span::styled(mode_label, mode_style));
+            f.render_widget(Paragraph::new(text).style(style), left_area);
+            f.render_widget(Paragraph::new(Line::from(right_spans)), right_area);
         } else {
             f.render_widget(Paragraph::new(text).style(style), area);
         }
@@ -900,19 +981,18 @@ impl ChannelApp {
         let lines = vec![
             Line::from(" Engineering Team & Commands"),
             Line::from(""),
-            Line::from(" /add <claude|gemini> [--model M]  spawn auto-named agent instance"),
-            Line::from(" /add <name> [claude|gemini] [--model M]  add custom-named agent"),
+            Line::from(" /add <claude|gemini|chatgpt> [--model M]  spawn auto-named agent"),
+            Line::from(" /add <name> [claude|gemini|chatgpt] [--model M]  add custom-named agent"),
             Line::from(" /remove <name>              remove an added agent from this channel"),
             Line::from(" /writer <name>              hand single-writer edit baton to one agent"),
             Line::from(" /default <name|last|all>    choose where unmentioned messages go"),
+            Line::from(" /hops [N|default]           set agent-to-agent auto-handoff limit"),
             Line::from(" /permissions <accept-edits|auto|yolo>"),
             Line::from("                             set writer tool-approval mode"),
             Line::from(" /model <member> <M>         switch an agent's model (or `default`)"),
             Line::from(" /opt <member> [filter]      list every option that agent's CLI supports"),
             Line::from(" /opt <member> <key> <v>     set an option (`default` clears it)"),
-            Line::from(
-                " /effort <member> <level>    reasoning effort (claude effort / agy thought_level)",
-            ),
+            Line::from(" /effort [member] [level]    pick or set reasoning effort for agents"),
             Line::from(format!(
                 " /trace [on|off]             toggle full thinking & tool trace ({trace_key})"
             )),
@@ -920,8 +1000,8 @@ impl ChannelApp {
             Line::from(format!(
                 " {tang_key:<27} open inline Tangerine panel in shell or Vim"
             )),
-            Line::from(" /open <member>              pop into native agy/claude TUI on demand"),
-            Line::from(" @claude @gemini @all        route a single message explicitly"),
+            Line::from(" /open <member>              pop into native claude/gemini/chatgpt TUI"),
+            Line::from(" @claude @gemini @chatgpt @all  route a single message explicitly"),
             Line::from(""),
             Line::from(" Multi-Channel & Tangerine HUD"),
             Line::from(" /new [name] [--worktree | dir]  open a new persistent channel"),

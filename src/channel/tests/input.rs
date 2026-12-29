@@ -66,10 +66,10 @@ fn input_prompt_updates_live_for_single_and_multiple_mentions() {
     assert_eq!(buf[(cx, 1)].fg, member_color(&app.state, "claude"));
     assert_eq!(buf[(gx, 1)].fg, cyan);
 
-    // Clearing input reverts to sticky/default target.
+    // Clearing input reverts to sticky/default target (without `(last)` clutter).
     app.main_input.clear();
     let (buf, row1) = render(&app);
-    assert!(row1.starts_with(" → claude (last) > "), "{row1:?}");
+    assert!(row1.starts_with(" → claude > "), "{row1:?}");
     assert_eq!(buf[(0, 0)].fg, member_color(&app.state, "claude"));
 }
 
@@ -231,4 +231,38 @@ fn steer_injects_live_on_claude_and_interrupts_on_gemini() {
             .text
             .contains("[interrupted to steer]")
     );
+}
+
+#[test]
+fn prompt_word_delete_and_word_navigation_cover_ctrl_and_alt_bindings() {
+    let mut app = app();
+    app.main_input.insert_str("review src/main.rs please now");
+
+    // Ctrl-Backspace deletes the last word.
+    app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+    assert_eq!(app.main_input.text, "review src/main.rs please ");
+
+    // Alt-Backspace skips trailing whitespace and deletes the previous word.
+    app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+    assert_eq!(app.main_input.text, "review src/main.rs ");
+
+    // Ctrl-W deletes backward across word boundaries (`rs`, `.`, `main`).
+    app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(app.main_input.text, "review src/main.");
+    // Ctrl-H (what legacy terminals emit for Ctrl-Backspace) also deletes backward by word.
+    app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+    assert_eq!(app.main_input.text, "review src/main");
+
+    // Ctrl-Left moves by word; Alt-d deletes the word forward (never inserts 'd').
+    app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+    assert_eq!(app.main_input.cursor, "review src/".len());
+    app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
+    assert_eq!(app.main_input.text, "review src/");
+
+    // Jump to start and delete forward with Ctrl-Delete.
+    app.main_input.home();
+    app.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+    assert_eq!(app.main_input.text, " src/");
+    app.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::ALT));
+    assert_eq!(app.main_input.text, "/");
 }

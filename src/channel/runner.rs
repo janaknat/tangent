@@ -34,9 +34,12 @@ pub struct TurnSpec {
     pub fork_session: bool,
     pub can_write: bool,
     pub permission_policy: PermissionPolicy,
-    /// Tools the user already approved with `[a] Always` in this channel.
+    /// Tools the user already approved with `[a] Always` for THIS agent in this channel.
     pub always_allowed_tools: HashSet<String>,
     pub prompt: String,
+    /// Full channel-briefing fallback prompt used if resuming an existing
+    /// session fails and the runner must start a brand-new session.
+    pub fresh_prompt: Option<String>,
     pub thread_root: Option<u64>,
     pub msg_id: u64,
     pub auto_hops: u8,
@@ -454,6 +457,53 @@ pub fn build_acp_question_response(
 /// Returns a denial message when a tool permission request must be rejected
 /// automatically without prompting the user (read-only edit guard and
 /// plan-mode transitions on read-only seats/threads).
+fn is_edit_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "Edit"
+            | "Write"
+            | "NotebookEdit"
+            | "edit_file"
+            | "write_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    )
+}
+
+fn is_shell_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "run_command" | "Bash")
+}
+
+/// Unified permission outcome shared across Claude, Gemini ACP, and ChatGPT Codex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionOutcome {
+    Deny(&'static str),
+    Allow,
+    Prompt,
+}
+
+/// Evaluates any backend's tool-permission request in one place:
+/// 1. Read-only / plan-mode hard denials ALWAYS run first (never bypassed by Always).
+/// 2. Per-agent `[a] Always` (never for read-only shell commands) and policy allowlists.
+/// 3. Otherwise prompt the user.
+pub fn evaluate_permission(
+    can_write: bool,
+    is_thread: bool,
+    policy: PermissionPolicy,
+    tool_name: &str,
+    args: &serde_json::Value,
+    cwd: &str,
+    always_allowed: &HashSet<String>,
+) -> PermissionOutcome {
+    if let Some(why) = auto_deny_reason(can_write, is_thread, tool_name) {
+        return PermissionOutcome::Deny(why);
+    }
+    if should_auto_allow_tool(can_write, policy, tool_name, args, cwd, always_allowed) {
+        return PermissionOutcome::Allow;
+    }
+    PermissionOutcome::Prompt
+}
+
 pub fn auto_deny_reason(can_write: bool, is_thread: bool, tool_name: &str) -> Option<&'static str> {
     if !can_write && matches!(tool_name, "ExitPlanMode" | "EnterPlanMode") {
         return Some(if is_thread {
@@ -462,18 +512,7 @@ pub fn auto_deny_reason(can_write: bool, is_thread: bool, tool_name: &str) -> Op
             "Read-only seats cannot exit plan mode or edit files; reply directly in prose."
         });
     }
-    if !can_write
-        && matches!(
-            tool_name,
-            "Edit"
-                | "Write"
-                | "NotebookEdit"
-                | "edit_file"
-                | "write_file"
-                | "replace_file_content"
-                | "multi_replace_file_content"
-        )
-    {
+    if !can_write && is_edit_tool(tool_name) {
         return Some(if is_thread {
             "Side threads are read-only and cannot edit files; propose changes or post to main instead."
         } else {
@@ -493,8 +532,13 @@ const OPTION_RPC_BASE: u64 = 100;
 /// (`plan`), so any tool requiring confirmation prompts in `#tangent` instead of
 /// failing on a closed stdin pipe. Only `yolo` runs one-shot stream-json.
 pub fn uses_agy_acp(spec: &TurnSpec) -> bool {
-    spec.kind == MemberKind::Agy
+    spec.kind == MemberKind::Gemini
         && (!spec.can_write || spec.permission_policy != PermissionPolicy::Yolo)
+}
+
+/// Whether a turn runs over the Codex `app-server --stdio` JSON-RPC protocol.
+pub fn uses_codex_app_server(spec: &TurnSpec) -> bool {
+    spec.kind == MemberKind::Chatgpt
 }
 
 fn agy_acp_mode_id(can_write: bool, policy: PermissionPolicy) -> &'static str {
@@ -512,7 +556,9 @@ fn agy_acp_mode_id(can_write: bool, policy: PermissionPolicy) -> &'static str {
 }
 
 /// Splits a shell command line on unquoted `&&`, `||`, `;`, or `|` operators.
-fn split_shell_segments(cmd: &str) -> Vec<String> {
+/// Returns `None` on unclosed quotes, unquoted single `&` (backgrounding), or
+/// unquoted subshell/group delimiters `(`, `)`, `{`, `}`.
+fn split_shell_segments(cmd: &str) -> Option<Vec<String>> {
     let mut segs = Vec::new();
     let mut cur = String::new();
     let chars: Vec<char> = cmd.chars().collect();
@@ -541,9 +587,13 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
                 segs.push(std::mem::take(&mut cur));
                 i += 1;
             }
-            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
-                segs.push(std::mem::take(&mut cur));
-                i += 2;
+            '&' => {
+                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                    segs.push(std::mem::take(&mut cur));
+                    i += 2;
+                } else {
+                    return None;
+                }
             }
             '|' => {
                 segs.push(std::mem::take(&mut cur));
@@ -553,16 +603,20 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
                     i += 1;
                 }
             }
+            '(' | ')' | '{' | '}' => return None,
             _ => {
                 cur.push(c);
                 i += 1;
             }
         }
     }
+    if quote.is_some() {
+        return None;
+    }
     if !cur.trim().is_empty() {
         segs.push(cur);
     }
-    segs
+    Some(segs)
 }
 
 /// Conservative local dev/read-only shell command allowlist for `mode: auto`.
@@ -582,6 +636,9 @@ pub fn is_safe_read_only_command(cmd: &str) -> bool {
 fn safe_command(cmd: &str, read_only: bool) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
         || trimmed.contains('`')
         || trimmed.contains("$(")
         || trimmed.contains("<(")
@@ -594,11 +651,29 @@ fn safe_command(cmd: &str, read_only: bool) -> bool {
     if cleaned.contains('>') {
         return false;
     }
-    let segs = split_shell_segments(&cleaned);
+    let Some(segs) = split_shell_segments(&cleaned) else {
+        return false;
+    };
     if segs.is_empty() {
         return false;
     }
     segs.iter().all(|seg| is_safe_auto_segment(seg, read_only))
+}
+
+fn is_valid_env_assignment(word: &str) -> bool {
+    let Some((k, _)) = word.split_once('=') else {
+        return false;
+    };
+    !k.is_empty()
+        && k.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_timeout_duration(word: &str) -> bool {
+    let digits = word.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(word);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
 fn is_safe_auto_segment(seg: &str, read_only: bool) -> bool {
@@ -607,14 +682,10 @@ fn is_safe_auto_segment(seg: &str, read_only: bool) -> bool {
         return true;
     }
     // Strip leading `KEY=VAL` env assignments.
-    while !words.is_empty()
-        && words[0].contains('=')
-        && !words[0].starts_with('-')
-        && !words[0].starts_with('/')
-    {
+    while !words.is_empty() && is_valid_env_assignment(words[0]) {
         words.remove(0);
     }
-    if words.first() == Some(&"timeout") && words.len() >= 3 {
+    if words.first() == Some(&"timeout") && words.len() >= 3 && is_timeout_duration(words[1]) {
         words.drain(0..2);
     }
     if words.is_empty() {
@@ -625,19 +696,33 @@ fn is_safe_auto_segment(seg: &str, read_only: bool) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or(words[0]);
     match bin {
-        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "ls" | "ll" | "la" | "cat" | "head"
-        | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" | "awk" | "pwd" | "which" | "stat"
-        | "file" | "tree" | "du" | "df" | "realpath" | "readlink" | "dirname" | "basename"
-        | "diff" | "cmp" | "echo" | "printf" | "true" | "false" | "test" | "[" => true,
+        "grep" | "egrep" | "fgrep" | "ag" | "fd" | "ls" | "ll" | "la" | "cat" | "head" | "tail"
+        | "wc" | "uniq" | "cut" | "tr" | "pwd" | "which" | "stat" | "file" | "tree" | "du"
+        | "df" | "realpath" | "readlink" | "dirname" | "basename" | "diff" | "cmp" | "echo"
+        | "printf" | "true" | "false" | "test" | "[" => true,
+        "rg" => !words.iter().any(|w| {
+            *w == "--pre"
+                || w.starts_with("--pre=")
+                || *w == "--pre-glob"
+                || w.starts_with("--pre-glob=")
+        }),
+        "sort" => !words.iter().any(|w| {
+            *w == "-o" || w.starts_with("-o") || *w == "--output" || w.starts_with("--output=")
+        }),
         "find" => !words.iter().any(|w| {
             matches!(
                 *w,
-                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fls"
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
             )
         }),
-        "sed" => !words
-            .iter()
-            .any(|w| *w == "-i" || w.starts_with("-i") || w.starts_with("--in-place")),
         "cargo" if read_only => {
             matches!(
                 words.get(1).copied().unwrap_or(""),
@@ -675,24 +760,41 @@ fn is_safe_auto_segment(seg: &str, read_only: bool) -> bool {
                 | "verify-project"
         ),
         "rustc" | "rustfmt" | "pytest" => true,
-        "git" => match words.get(1).copied().unwrap_or("") {
-            "status" | "diff" | "log" | "show" | "grep" | "rev-parse" | "ls-files" | "ls-tree"
-            | "describe" | "blame" | "shortlog" => true,
-            // Read-only seats may list branches/tags but not create them.
-            "branch" | "tag" if read_only => words[2..].iter().all(|w| {
-                w.starts_with('-')
-                    && !matches!(
-                        *w,
-                        "-d" | "-D" | "--delete" | "-m" | "-M" | "-f" | "--force"
-                    )
-            }),
-            "branch" => !words
-                .iter()
-                .any(|w| matches!(*w, "-d" | "-D" | "--delete" | "-m" | "-M")),
-            "tag" => !words.iter().any(|w| matches!(*w, "-d" | "--delete")),
-            "worktree" => matches!(words.get(2).copied(), Some("list")),
-            _ => false,
-        },
+        "git" => {
+            if words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "-c" | "--config-env"
+                        | "--exec-path"
+                        | "--ext-diff"
+                        | "--output"
+                        | "--upload-pack"
+                ) || w.starts_with("--config-env=")
+                    || w.starts_with("--exec-path=")
+                    || w.starts_with("--output=")
+                    || w.starts_with("--upload-pack=")
+            }) {
+                return false;
+            }
+            match words.get(1).copied().unwrap_or("") {
+                "status" | "diff" | "log" | "show" | "grep" | "rev-parse" | "ls-files"
+                | "ls-tree" | "describe" | "blame" | "shortlog" => true,
+                // Read-only seats may list branches/tags but not create them.
+                "branch" | "tag" if read_only => words[2..].iter().all(|w| {
+                    w.starts_with('-')
+                        && !matches!(
+                            *w,
+                            "-d" | "-D" | "--delete" | "-m" | "-M" | "-f" | "--force"
+                        )
+                }),
+                "branch" => !words
+                    .iter()
+                    .any(|w| matches!(*w, "-d" | "-D" | "--delete" | "-m" | "-M")),
+                "tag" => !words.iter().any(|w| matches!(*w, "-d" | "--delete")),
+                "worktree" => matches!(words.get(2).copied(), Some("list")),
+                _ => false,
+            }
+        }
         "go" => {
             matches!(
                 words.get(1).copied().unwrap_or(""),
@@ -721,12 +823,9 @@ fn is_safe_auto_segment(seg: &str, read_only: bool) -> bool {
     }
 }
 
-/// Decides whether a tool permission request (`agy acp`
-/// `session/request_permission` or a Claude `can_use_tool` control request)
-/// should be auto-approved without prompting: the user chose `[a] Always` for
-/// that tool in this channel, the writer is in `mode: auto` and the
-/// tool/command is safe, or a read-only seat in `mode: auto`/`yolo` asks for a
-/// read-only tool or inspection command.
+/// Decides whether a tool permission request should be auto-approved without
+/// prompting. Read-only edit/plan denials are always checked first; `[a] Always`
+/// is scoped per agent and never bypasses the read-only shell allowlist.
 pub fn should_auto_allow_tool(
     can_write: bool,
     policy: PermissionPolicy,
@@ -735,8 +834,20 @@ pub fn should_auto_allow_tool(
     cwd: &str,
     always_allowed: &HashSet<String>,
 ) -> bool {
-    if always_allowed.contains(tool_name) {
+    if auto_deny_reason(can_write, false, tool_name).is_some() {
+        return false;
+    }
+    if always_allowed.contains(tool_name) && (can_write || !is_shell_tool(tool_name)) {
         return true;
+    }
+    if can_write
+        && matches!(
+            policy,
+            PermissionPolicy::AcceptEdits | PermissionPolicy::Auto | PermissionPolicy::Yolo
+        )
+        && is_edit_tool(tool_name)
+    {
+        return tool_path_in_workspace(args, cwd);
     }
     let enabled = if can_write {
         policy == PermissionPolicy::Auto
@@ -747,48 +858,9 @@ pub fn should_auto_allow_tool(
         return false;
     }
     match tool_name {
-        "edit_file"
-        | "write_file"
-        | "replace_file_content"
-        | "multi_replace_file_content"
-        | "Edit"
-        | "Write"
-            if !can_write =>
-        {
-            false
-        }
-        "edit_file"
-        | "write_file"
-        | "replace_file_content"
-        | "multi_replace_file_content"
-        | "read_file"
-        | "list_dir"
-        | "find_by_name"
-        | "grep_search"
-        | "view_file"
-        | "view_file_outline"
-        | "view_code_item"
-        | "update_steps"
-        | "Edit"
-        | "Write"
-        | "Read"
-        | "Glob"
-        | "Grep" => {
-            let path = args["Path"]
-                .as_str()
-                .or_else(|| args["path"].as_str())
-                .or_else(|| args["file_path"].as_str())
-                .or_else(|| args["TargetFile"].as_str())
-                .or_else(|| args["AbsolutePath"].as_str())
-                .or_else(|| args["DirectoryPath"].as_str());
-            match path {
-                None => true,
-                Some(p) if !p.starts_with('/') => !p.contains(".."),
-                Some(p) => {
-                    let base = cwd.trim_end_matches('/');
-                    !base.is_empty() && (p == base || p.starts_with(&format!("{base}/")))
-                }
-            }
+        "read_file" | "list_dir" | "find_by_name" | "grep_search" | "view_file"
+        | "view_file_outline" | "view_code_item" | "update_steps" | "Read" | "Glob" | "Grep" => {
+            tool_path_in_workspace(args, cwd)
         }
         "run_command" | "Bash" => {
             let cmd = args["CommandLine"]
@@ -802,6 +874,24 @@ pub fn should_auto_allow_tool(
             }
         }
         _ => false,
+    }
+}
+
+fn tool_path_in_workspace(args: &serde_json::Value, cwd: &str) -> bool {
+    let path = args["Path"]
+        .as_str()
+        .or_else(|| args["path"].as_str())
+        .or_else(|| args["file_path"].as_str())
+        .or_else(|| args["TargetFile"].as_str())
+        .or_else(|| args["AbsolutePath"].as_str())
+        .or_else(|| args["DirectoryPath"].as_str());
+    match path {
+        None | Some("") => true,
+        Some(p) if !p.starts_with('/') => !p.contains(".."),
+        Some(p) => {
+            let base = cwd.trim_end_matches('/');
+            !base.is_empty() && (p == base || p.starts_with(&format!("{base}/")))
+        }
     }
 }
 
@@ -845,10 +935,15 @@ pub fn build_command(spec: &TurnSpec) -> Vec<String> {
             ]);
             if !spec.can_write || spec.thread_root.is_some() {
                 // Read-only seats and side threads stay conversational (no
-                // `--permission-mode plan` plan-file ceremony), while
-                // `auto_deny_reason` strictly blocks file edits and
-                // `ExitPlanMode`/`EnterPlanMode` over stdio permissions.
-                argv.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+                // `--permission-mode plan` plan-file ceremony), disable edit
+                // tools in Claude itself (so user settings cannot allow writes),
+                // and enforce `evaluate_permission` over stdio permissions.
+                argv.extend([
+                    "--permission-prompt-tool".into(),
+                    "stdio".into(),
+                    "--disallowedTools".into(),
+                    "Edit,Write,NotebookEdit".into(),
+                ]);
             } else {
                 match spec.permission_policy {
                     PermissionPolicy::AcceptEdits => {
@@ -884,7 +979,7 @@ pub fn build_command(spec: &TurnSpec) -> Vec<String> {
             argv.extend(options::plan_launch(spec.kind, &spec.command, false, &spec.options).flags);
             argv.extend(spec.extra_args.iter().cloned());
         }
-        MemberKind::Agy => {
+        MemberKind::Gemini => {
             if uses_agy_acp(spec) {
                 argv.push("acp".into());
                 argv.extend(
@@ -924,6 +1019,10 @@ pub fn build_command(spec: &TurnSpec) -> Vec<String> {
                 // In `agy`, `-p` takes the prompt as its value.
                 argv.extend(["-p".into(), spec.prompt.clone()]);
             }
+        }
+        MemberKind::Chatgpt => {
+            argv.extend(["app-server".into(), "--stdio".into()]);
+            argv.extend(spec.extra_args.iter().cloned());
         }
     }
     argv
@@ -1115,7 +1214,8 @@ pub fn parse_stream_line(kind: MemberKind, line: &str) -> ParsedLine {
     };
     match kind {
         MemberKind::Claude => parse_claude(&v),
-        MemberKind::Agy => parse_agy(&v),
+        MemberKind::Gemini => parse_agy(&v),
+        MemberKind::Chatgpt => ParsedLine::Ignore,
     }
 }
 
@@ -1911,7 +2011,8 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
     if argv.is_empty() {
         anyhow::bail!("member `{}` has an empty command", spec.member);
     }
-    let needs_stdin = spec.kind == MemberKind::Claude || uses_agy_acp(&spec);
+    let needs_stdin =
+        spec.kind == MemberKind::Claude || uses_agy_acp(&spec) || uses_codex_app_server(&spec);
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .stdin(if needs_stdin {
@@ -1939,8 +2040,9 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let is_claude_stream = spec.kind == MemberKind::Claude && !uses_agy_acp(&spec);
-    let (steer_tx, steer_rx) = if is_claude_stream {
+    let supports_steer =
+        (spec.kind == MemberKind::Claude && !uses_agy_acp(&spec)) || uses_codex_app_server(&spec);
+    let (steer_tx, steer_rx) = if supports_steer {
         let (tx_s, rx_s) = mpsc::channel::<String>();
         (Some(tx_s), Some(rx_s))
     } else {
@@ -1956,6 +2058,10 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
         });
         if uses_agy_acp(&spec) {
             run_agy_acp_loop(spec, child, stdin, stdout, err_handle, tx);
+            return;
+        }
+        if uses_codex_app_server(&spec) {
+            run_codex_app_server_loop(spec, child, stdin, stdout, steer_rx, err_handle, tx);
             return;
         }
         let shared_stdin = Arc::new(Mutex::new(stdin));
@@ -2190,62 +2296,63 @@ pub fn spawn_turn(spec: TurnSpec, tx: Sender<RunnerEvent>) -> Result<TurnHandle>
                                     }
                                     continue;
                                 }
-                                if let Some(msg) = auto_deny_reason(
-                                    spec.can_write,
-                                    spec.thread_root.is_some(),
-                                    &tool_name,
-                                ) {
-                                    denied_tool = Some(format!("{tool_name} ({msg})"));
-                                    if let Ok(mut guard) = shared_stdin.lock()
-                                        && let Some(sin) = guard.as_mut()
-                                    {
-                                        let resp = serde_json::json!({
-                                            "type": "control_response",
-                                            "response": {
-                                                "subtype": "success",
-                                                "request_id": request_id,
-                                                "response": {
-                                                    "behavior": "deny",
-                                                    "message": msg,
-                                                },
-                                            }
-                                        });
-                                        let _ = write_json_line(sin, &resp);
-                                    }
-                                    continue;
-                                }
-                                // `mode: auto` safe tools/commands (and read-only
-                                // inspection for plan-mode seats) skip the prompt.
+                                // Unified permission evaluation: hard read-only
+                                // denials first, then safe auto-allow, else prompt.
                                 // `[a] Always` stays with Claude's own permission
                                 // rules, so the channel's tool-name set isn't used.
-                                if should_auto_allow_tool(
+                                match evaluate_permission(
                                     spec.can_write,
+                                    spec.thread_root.is_some(),
                                     spec.permission_policy,
                                     &tool_name,
                                     &input,
                                     &claude_cwd,
                                     &HashSet::new(),
                                 ) {
-                                    if let Ok(mut guard) = shared_stdin.lock()
-                                        && let Some(sin) = guard.as_mut()
-                                    {
-                                        let resp = serde_json::json!({
-                                            "type": "control_response",
-                                            "response": {
-                                                "subtype": "success",
-                                                "request_id": request_id,
+                                    PermissionOutcome::Deny(msg) => {
+                                        denied_tool = Some(format!("{tool_name} ({msg})"));
+                                        if let Ok(mut guard) = shared_stdin.lock()
+                                            && let Some(sin) = guard.as_mut()
+                                        {
+                                            let resp = serde_json::json!({
+                                                "type": "control_response",
                                                 "response": {
-                                                    "behavior": "allow",
-                                                    "updatedInput": input,
-                                                },
-                                            }
-                                        });
-                                        let _ = write_json_line(sin, &resp);
+                                                    "subtype": "success",
+                                                    "request_id": request_id,
+                                                    "response": {
+                                                        "behavior": "deny",
+                                                        "message": msg,
+                                                    },
+                                                }
+                                            });
+                                            let _ = write_json_line(sin, &resp);
+                                        }
+                                        continue;
                                     }
-                                    continue;
+                                    PermissionOutcome::Allow => {
+                                        if let Ok(mut guard) = shared_stdin.lock()
+                                            && let Some(sin) = guard.as_mut()
+                                        {
+                                            let resp = serde_json::json!({
+                                                "type": "control_response",
+                                                "response": {
+                                                    "subtype": "success",
+                                                    "request_id": request_id,
+                                                    "response": {
+                                                        "behavior": "allow",
+                                                        "updatedInput": input,
+                                                    },
+                                                }
+                                            });
+                                            let _ = write_json_line(sin, &resp);
+                                        }
+                                        continue;
+                                    }
+                                    PermissionOutcome::Prompt => {}
                                 }
                                 let (dec_tx, dec_rx) = mpsc::channel();
-                                let can_always = suggestions.is_some();
+                                let can_always = suggestions.is_some()
+                                    && (spec.can_write || !is_shell_tool(&tool_name));
                                 let _ =
                                     tx.send(RunnerEvent::PermissionRequest(PermissionRequest {
                                         member: spec.member.clone(),
@@ -2570,43 +2677,48 @@ fn run_agy_acp_loop(
                             .unwrap_or("deny")
                             .to_string();
 
-                        let chosen = if let Some(why) =
-                            auto_deny_reason(spec.can_write, spec.thread_root.is_some(), &tool_name)
-                        {
-                            denied_tool = Some(format!("{tool_name} ({why})"));
-                            deny_id
-                        } else if should_auto_allow_tool(
+                        let chosen = match evaluate_permission(
                             spec.can_write,
+                            spec.thread_root.is_some(),
                             spec.permission_policy,
                             &tool_name,
                             tc_args,
                             &cwd,
                             &always_allowed,
                         ) {
-                            allow_id
-                        } else {
-                            let (dec_tx, dec_rx) = mpsc::channel();
-                            let _ = tx.send(RunnerEvent::PermissionRequest(PermissionRequest {
-                                member: spec.member.clone(),
-                                thread_root: spec.thread_root,
-                                tool_name: tool_name.clone(),
-                                summary,
-                                reason,
-                                can_always: always_id.is_some(),
-                                reply: dec_tx,
-                            }));
-                            let decision = dec_rx.recv().unwrap_or(PermissionDecision::Deny);
-                            match decision {
-                                PermissionDecision::Allow => allow_id,
-                                PermissionDecision::Always => {
-                                    // Takes effect for the rest of this turn too,
-                                    // not just from the next turn's spec.
-                                    always_allowed.insert(tool_name);
-                                    always_id.unwrap_or(allow_id)
-                                }
-                                PermissionDecision::Deny => {
-                                    denied_tool = Some(tool_name);
-                                    deny_id
+                            PermissionOutcome::Deny(why) => {
+                                denied_tool = Some(format!("{tool_name} ({why})"));
+                                deny_id
+                            }
+                            PermissionOutcome::Allow => allow_id,
+                            PermissionOutcome::Prompt => {
+                                let (dec_tx, dec_rx) = mpsc::channel();
+                                let allow_always = always_id.is_some()
+                                    && (spec.can_write || !is_shell_tool(&tool_name));
+                                let _ =
+                                    tx.send(RunnerEvent::PermissionRequest(PermissionRequest {
+                                        member: spec.member.clone(),
+                                        thread_root: spec.thread_root,
+                                        tool_name: tool_name.clone(),
+                                        summary,
+                                        reason,
+                                        can_always: allow_always,
+                                        reply: dec_tx,
+                                    }));
+                                let decision = dec_rx.recv().unwrap_or(PermissionDecision::Deny);
+                                match decision {
+                                    PermissionDecision::Allow => allow_id,
+                                    PermissionDecision::Always if allow_always => {
+                                        // Takes effect for the rest of this turn too,
+                                        // not just from the next turn's spec.
+                                        always_allowed.insert(tool_name);
+                                        always_id.unwrap_or(allow_id)
+                                    }
+                                    PermissionDecision::Always => allow_id,
+                                    PermissionDecision::Deny => {
+                                        denied_tool = Some(tool_name);
+                                        deny_id
+                                    }
                                 }
                             }
                         };
@@ -2981,6 +3093,968 @@ fn run_agy_acp_loop(
     });
 }
 
+fn codex_command_string(v: &serde_json::Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    String::new()
+}
+
+struct CodexToolItem {
+    name: String,
+    summary: String,
+    input: Option<String>,
+    output: Option<String>,
+    is_error: bool,
+    duration_ms: Option<u64>,
+}
+
+/// Maps a Codex `ThreadItem` (from `item/started` or `item/completed`) into a
+/// normalized tool start/done payload.
+fn parse_codex_tool_item(item: &serde_json::Value) -> Option<CodexToolItem> {
+    let kind = item["type"].as_str().unwrap_or("");
+    let status = item["status"].as_str().unwrap_or("");
+    let failed = matches!(status, "failed" | "declined" | "error");
+    match kind {
+        "commandExecution" => {
+            let cmd = codex_command_string(&item["command"]);
+            let summary = crate::util::quote(&cmd, 52);
+            let input = (!cmd.trim().is_empty()).then(|| format!("command: {cmd}"));
+            let output = item["aggregatedOutput"].as_str().and_then(cap_tool_output);
+            let exit_err = item["exitCode"].as_i64().is_some_and(|c| c != 0);
+            let duration_ms = item["durationMs"].as_u64();
+            Some(CodexToolItem {
+                name: "Bash".into(),
+                summary,
+                input,
+                output,
+                is_error: failed || exit_err,
+                duration_ms,
+            })
+        }
+        "fileChange" => {
+            let paths: Vec<String> = item["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    c["path"]
+                        .as_str()
+                        .or_else(|| c["file"].as_str())
+                        .map(shorten_path)
+                })
+                .collect();
+            let summary = match paths.as_slice() {
+                [] => String::new(),
+                [one] => one.clone(),
+                [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
+            };
+            let input = (!paths.is_empty()).then(|| paths.join("\n"));
+            Some(CodexToolItem {
+                name: "Edit".into(),
+                summary,
+                input,
+                output: None,
+                is_error: failed,
+                duration_ms: None,
+            })
+        }
+        "mcpToolCall" => {
+            let name = item["tool"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mcp")
+                .to_string();
+            let summary = summarize_params(&item["arguments"]);
+            let input = format_tool_input(&item["arguments"]);
+            let output = item["error"]["message"]
+                .as_str()
+                .or_else(|| item["result"]["text"].as_str())
+                .or_else(|| item["result"].as_str())
+                .and_then(cap_tool_output);
+            let is_error = failed || !item["error"].is_null();
+            let duration_ms = item["durationMs"].as_u64();
+            Some(CodexToolItem {
+                name,
+                summary,
+                input,
+                output,
+                is_error,
+                duration_ms,
+            })
+        }
+        "webSearch" => {
+            let q = item["query"].as_str().unwrap_or("");
+            let summary = crate::util::quote(q, 52);
+            let input = (!q.is_empty()).then(|| format!("query: {q}"));
+            Some(CodexToolItem {
+                name: "WebSearch".into(),
+                summary,
+                input,
+                output: None,
+                is_error: failed,
+                duration_ms: None,
+            })
+        }
+        "collabAgentToolCall" => {
+            let prompt = item["prompt"].as_str().unwrap_or("");
+            let summary = crate::util::quote(prompt, 52);
+            let input = (!prompt.is_empty()).then(|| format!("prompt: {prompt}"));
+            Some(CodexToolItem {
+                name: "Agent".into(),
+                summary,
+                input,
+                output: None,
+                is_error: failed,
+                duration_ms: None,
+            })
+        }
+        "imageView" => {
+            let path = item["path"].as_str().unwrap_or("");
+            Some(CodexToolItem {
+                name: "Read".into(),
+                summary: shorten_path(path),
+                input: (!path.is_empty()).then(|| format!("path: {path}")),
+                output: None,
+                is_error: failed,
+                duration_ms: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Runs one ChatGPT / Codex turn over `codex app-server --stdio`, supporting
+/// session start/resume/fork, live mid-turn steering (`turn/steer`), streaming
+/// deltas/reasoning/tools/plans, interactive permission & question cards, and
+/// live context-usage updates.
+fn run_codex_app_server_loop(
+    spec: TurnSpec,
+    mut child: std::process::Child,
+    stdin: Option<ChildStdin>,
+    stdout: Option<std::process::ChildStdout>,
+    steer_rx: Option<mpsc::Receiver<String>>,
+    err_handle: std::thread::JoinHandle<String>,
+    tx: Sender<RunnerEvent>,
+) {
+    let started = Instant::now();
+    let cwd = spec_cwd(&spec);
+    let mut always_allowed = spec.always_allowed_tools.clone();
+    let mut session_id = spec.session_id.clone();
+    let mut final_stats: Option<TurnStats> = None;
+    let mut error: Option<String> = None;
+    let is_compact_turn = spec.prompt.trim() == "/compact";
+
+    if stdin.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = tx.send(RunnerEvent::Finished {
+            member: spec.member,
+            msg_id: spec.msg_id,
+            thread_root: spec.thread_root,
+            auto_hops: spec.auto_hops,
+            session_id,
+            final_text: None,
+            stats: None,
+            error: Some("missing stdin pipe for codex app-server".into()),
+        });
+        return;
+    }
+
+    let shared_stdin = Arc::new(Mutex::new(stdin));
+    #[derive(Default)]
+    struct CodexSteerState {
+        active: Option<(String, String)>,
+        queued: Vec<String>,
+        next_id: u64,
+    }
+    let steer_state = Arc::new(Mutex::new(CodexSteerState {
+        active: None,
+        queued: Vec::new(),
+        next_id: 1000,
+    }));
+    let send_codex_steer = |stdin_arc: &Arc<Mutex<Option<ChildStdin>>>,
+                            tid: &str,
+                            turn_id: &str,
+                            rpc_id: u64,
+                            text: &str|
+     -> bool {
+        let Ok(mut guard) = stdin_arc.lock() else {
+            return false;
+        };
+        let Some(sin) = guard.as_mut() else {
+            return false;
+        };
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "turn/steer",
+            "params": {
+                "threadId": tid,
+                "expectedTurnId": turn_id,
+                "input": [{ "type": "text", "text": text }]
+            }
+        });
+        write_json_line(sin, &req)
+    };
+    if let Some(rx_s) = steer_rx {
+        let steer_stdin = Arc::clone(&shared_stdin);
+        let steer_st = Arc::clone(&steer_state);
+        std::thread::spawn(move || {
+            while let Ok(text) = rx_s.recv() {
+                let target = {
+                    let Ok(mut g) = steer_st.lock() else {
+                        break;
+                    };
+                    if let Some((tid, turn_id)) = g.active.clone() {
+                        let id = g.next_id;
+                        g.next_id += 1;
+                        Some((tid, turn_id, id))
+                    } else {
+                        g.queued.push(text);
+                        continue;
+                    }
+                };
+                if let Some((tid, turn_id, id)) = target
+                    && !send_codex_steer(&steer_stdin, &tid, &turn_id, id, &text)
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    let write_req = |val: &serde_json::Value| {
+        if let Ok(mut guard) = shared_stdin.lock()
+            && let Some(sin) = guard.as_mut()
+        {
+            let _ = write_json_line(sin, val);
+        }
+    };
+
+    let sandbox = if !spec.can_write {
+        "read-only"
+    } else if spec.permission_policy == PermissionPolicy::Yolo {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
+    let approval_policy = if !spec.can_write || spec.permission_policy == PermissionPolicy::Yolo {
+        "never"
+    } else {
+        "on-request"
+    };
+
+    let build_thread_params = |tid: Option<&str>| -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        if let Some(t) = tid {
+            obj.insert("threadId".into(), serde_json::json!(t));
+        }
+        obj.insert("cwd".into(), serde_json::json!(cwd));
+        obj.insert("sandbox".into(), serde_json::json!(sandbox));
+        obj.insert("approvalPolicy".into(), serde_json::json!(approval_policy));
+        if !spec.model.is_empty() {
+            obj.insert("model".into(), serde_json::json!(spec.model));
+        }
+        serde_json::Value::Object(obj)
+    };
+
+    write_req(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "clientInfo": { "name": "tangent", "version": env!("CARGO_PKG_VERSION") } }
+    }));
+
+    let mut prompt_sent = false;
+    let mut turn_active = false;
+    let mut tried_resume = false;
+    let mut resume_fell_back = false;
+    let mut denied_tool: Option<String> = None;
+    let mut stop_reason: Option<String> = None;
+    let mut emitted_text = false;
+    let mut last_context_usage: Option<(u64, u64)> = None;
+    let mut prev_codex_total: Option<(u64, u64, u64, u64)> = None;
+    let mut turn_codex_totals: (u64, u64, u64, u64) = (0, 0, 0, 0);
+
+    if let Some(out) = stdout {
+        let mut reader = BufReader::new(out);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                        continue;
+                    };
+                    let method = v.get("method").and_then(|m| m.as_str());
+                    let rpc_id = v.get("id").cloned();
+
+                    // 1. Server-to-client requests (approvals & user questions).
+                    if let (Some(meth), Some(id_val)) = (method, rpc_id.as_ref()) {
+                        match meth {
+                            "item/commandExecution/requestApproval" => {
+                                let params = &v["params"];
+                                let cmd_str = codex_command_string(&params["command"]);
+                                let reason = params["reason"].as_str().unwrap_or("").to_string();
+                                let input_val = serde_json::json!({ "command": cmd_str });
+                                let decision = match evaluate_permission(
+                                    spec.can_write,
+                                    spec.thread_root.is_some(),
+                                    spec.permission_policy,
+                                    "Bash",
+                                    &input_val,
+                                    &cwd,
+                                    &always_allowed,
+                                ) {
+                                    PermissionOutcome::Deny(why) => {
+                                        denied_tool = Some(format!("Bash ({why})"));
+                                        "decline"
+                                    }
+                                    PermissionOutcome::Allow => "accept",
+                                    PermissionOutcome::Prompt => {
+                                        let (dec_tx, dec_rx) = mpsc::channel();
+                                        let allow_always = spec.can_write;
+                                        let _ = tx.send(RunnerEvent::PermissionRequest(
+                                            PermissionRequest {
+                                                member: spec.member.clone(),
+                                                thread_root: spec.thread_root,
+                                                tool_name: "Bash".into(),
+                                                summary: permission_detail(&input_val),
+                                                reason,
+                                                can_always: allow_always,
+                                                reply: dec_tx,
+                                            },
+                                        ));
+                                        match dec_rx.recv().unwrap_or(PermissionDecision::Deny) {
+                                            PermissionDecision::Allow => "accept",
+                                            PermissionDecision::Always if allow_always => {
+                                                always_allowed.insert("Bash".into());
+                                                "acceptForSession"
+                                            }
+                                            PermissionDecision::Always => "accept",
+                                            PermissionDecision::Deny => {
+                                                denied_tool = Some("Bash".into());
+                                                "decline"
+                                            }
+                                        }
+                                    }
+                                };
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_val,
+                                    "result": { "decision": decision }
+                                }));
+                                continue;
+                            }
+                            "item/fileChange/requestApproval" => {
+                                let params = &v["params"];
+                                let grant_root =
+                                    params["grantRoot"].as_str().unwrap_or("").to_string();
+                                let reason = params["reason"].as_str().unwrap_or("").to_string();
+                                let input_val = serde_json::json!({ "path": grant_root });
+                                let decision = match evaluate_permission(
+                                    spec.can_write,
+                                    spec.thread_root.is_some(),
+                                    spec.permission_policy,
+                                    "Edit",
+                                    &input_val,
+                                    &cwd,
+                                    &always_allowed,
+                                ) {
+                                    PermissionOutcome::Deny(why) => {
+                                        denied_tool = Some(format!("Edit ({why})"));
+                                        "decline"
+                                    }
+                                    PermissionOutcome::Allow => "accept",
+                                    PermissionOutcome::Prompt => {
+                                        let (dec_tx, dec_rx) = mpsc::channel();
+                                        let _ = tx.send(RunnerEvent::PermissionRequest(
+                                            PermissionRequest {
+                                                member: spec.member.clone(),
+                                                thread_root: spec.thread_root,
+                                                tool_name: "Edit".into(),
+                                                summary: grant_root,
+                                                reason,
+                                                can_always: spec.can_write,
+                                                reply: dec_tx,
+                                            },
+                                        ));
+                                        match dec_rx.recv().unwrap_or(PermissionDecision::Deny) {
+                                            PermissionDecision::Allow => "accept",
+                                            PermissionDecision::Always if spec.can_write => {
+                                                always_allowed.insert("Edit".into());
+                                                "acceptForSession"
+                                            }
+                                            PermissionDecision::Always => "accept",
+                                            PermissionDecision::Deny => {
+                                                denied_tool = Some("Edit".into());
+                                                "decline"
+                                            }
+                                        }
+                                    }
+                                };
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_val,
+                                    "result": { "decision": decision }
+                                }));
+                                continue;
+                            }
+                            "item/tool/requestUserInput" => {
+                                let params = &v["params"];
+                                let mut id_by_q: Vec<(String, String)> = Vec::new();
+                                let mut questions: Vec<QuestionItem> = Vec::new();
+                                for qv in params["questions"].as_array().into_iter().flatten() {
+                                    let qid = qv["id"].as_str().unwrap_or("").to_string();
+                                    let qtext = qv["question"].as_str().unwrap_or("").to_string();
+                                    if qtext.is_empty() {
+                                        continue;
+                                    }
+                                    let header = qv["header"].as_str().unwrap_or("").to_string();
+                                    let opts: Vec<QuestionOption> = qv["options"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|o| {
+                                            let label = o["label"].as_str()?.trim().to_string();
+                                            if label.is_empty() {
+                                                return None;
+                                            }
+                                            Some(QuestionOption {
+                                                label,
+                                                description: o["description"]
+                                                    .as_str()
+                                                    .unwrap_or("")
+                                                    .to_string(),
+                                            })
+                                        })
+                                        .collect();
+                                    id_by_q.push((qid, qtext.clone()));
+                                    questions.push(QuestionItem {
+                                        header,
+                                        question: qtext,
+                                        multi_select: false,
+                                        options: opts,
+                                    });
+                                }
+                                let mut answers_obj = serde_json::Map::new();
+                                if !questions.is_empty() {
+                                    let (q_tx, q_rx) = mpsc::channel();
+                                    let _ =
+                                        tx.send(RunnerEvent::QuestionRequest(QuestionRequest {
+                                            member: spec.member.clone(),
+                                            thread_root: spec.thread_root,
+                                            questions,
+                                            reply: q_tx,
+                                            handoff: None,
+                                        }));
+                                    if let QuestionReply::Answers(ans_map) =
+                                        q_rx.recv().unwrap_or(QuestionReply::Dismiss)
+                                    {
+                                        for (qid, qtext) in id_by_q {
+                                            if let Some(ans) = ans_map.get(&qtext) {
+                                                answers_obj.insert(
+                                                    qid,
+                                                    serde_json::json!({ "answers": [ans] }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_val,
+                                    "result": { "answers": answers_obj }
+                                }));
+                                continue;
+                            }
+                            _ => {
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_val,
+                                    "error": { "code": -32601, "message": format!("unsupported method {meth}") }
+                                }));
+                                continue;
+                            }
+                        }
+                    }
+
+                    // 2. Streaming server notifications.
+                    if let Some(meth) = method {
+                        let p = &v["params"];
+                        match meth {
+                            "item/agentMessage/delta" => {
+                                if let Some(d) = p["delta"].as_str()
+                                    && !d.is_empty()
+                                {
+                                    if !d.trim().is_empty() {
+                                        emitted_text = true;
+                                    }
+                                    let _ = tx.send(RunnerEvent::Chunk {
+                                        msg_id: spec.msg_id,
+                                        text: d.to_string(),
+                                    });
+                                }
+                            }
+                            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                                if let Some(d) = p["delta"].as_str()
+                                    && !d.is_empty()
+                                {
+                                    let _ = tx.send(RunnerEvent::Thinking {
+                                        member: spec.member.clone(),
+                                        msg_id: spec.msg_id,
+                                        text: Some(d.to_string()),
+                                        tokens: None,
+                                    });
+                                }
+                            }
+                            "item/started" => {
+                                let item = &p["item"];
+                                let id = item["id"].as_str().unwrap_or("").to_string();
+                                if let Some(t) = parse_codex_tool_item(item) {
+                                    let _ = tx.send(RunnerEvent::ToolStart {
+                                        member: spec.member.clone(),
+                                        msg_id: spec.msg_id,
+                                        id,
+                                        parent_id: None,
+                                        name: t.name,
+                                        summary: t.summary,
+                                        input: t.input,
+                                    });
+                                }
+                            }
+                            "item/completed" => {
+                                let item = &p["item"];
+                                let id = item["id"].as_str().unwrap_or("").to_string();
+                                if item["type"].as_str() == Some("agentMessage") {
+                                    if !emitted_text
+                                        && let Some(t) = item["text"].as_str()
+                                        && !t.trim().is_empty()
+                                    {
+                                        emitted_text = true;
+                                        let _ = tx.send(RunnerEvent::Chunk {
+                                            msg_id: spec.msg_id,
+                                            text: t.to_string(),
+                                        });
+                                    }
+                                } else if let Some(t) = parse_codex_tool_item(item) {
+                                    let _ = tx.send(RunnerEvent::ToolDone {
+                                        member: spec.member.clone(),
+                                        msg_id: spec.msg_id,
+                                        id,
+                                        parent_id: None,
+                                        name: t.name,
+                                        summary: t.summary,
+                                        output: t.output,
+                                        is_error: t.is_error,
+                                        duration_ms: t.duration_ms,
+                                    });
+                                }
+                            }
+                            "turn/plan/updated" => {
+                                let entries: Vec<PlanEntry> = p["plan"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|s| {
+                                        let title = s["step"].as_str()?.trim().to_string();
+                                        if title.is_empty() {
+                                            return None;
+                                        }
+                                        let status = match s["status"].as_str().unwrap_or("pending")
+                                        {
+                                            "inProgress" => PlanStatus::InProgress,
+                                            "completed" => PlanStatus::Done,
+                                            other => PlanStatus::parse(other),
+                                        };
+                                        Some(PlanEntry {
+                                            id: None,
+                                            title,
+                                            status,
+                                        })
+                                    })
+                                    .collect();
+                                if !entries.is_empty() {
+                                    let _ = tx.send(RunnerEvent::Plan {
+                                        member: spec.member.clone(),
+                                        msg_id: spec.msg_id,
+                                        replace: true,
+                                        entries,
+                                    });
+                                }
+                            }
+                            "thread/tokenUsage/updated" => {
+                                let tu = &p["tokenUsage"];
+                                let window = tu["modelContextWindow"].as_u64().unwrap_or(0);
+                                let last = &tu["last"];
+                                let used = last["totalTokens"].as_u64().unwrap_or_else(|| {
+                                    last["inputTokens"].as_u64().unwrap_or(0)
+                                        + last["cachedInputTokens"].as_u64().unwrap_or(0)
+                                        + last["outputTokens"].as_u64().unwrap_or(0)
+                                });
+                                if window > 0 && used > 0 {
+                                    last_context_usage = Some((used, window));
+                                    let _ = tx.send(RunnerEvent::ContextUsage {
+                                        member: spec.member.clone(),
+                                        thread_root: spec.thread_root,
+                                        used,
+                                        limit: (window.saturating_mul(4) / 5).max(1),
+                                    });
+                                }
+                                let tot = &tu["total"];
+                                if tot.is_object() {
+                                    let cur = (
+                                        tot["inputTokens"].as_u64().unwrap_or(0),
+                                        tot["outputTokens"].as_u64().unwrap_or(0),
+                                        tot["cachedInputTokens"].as_u64().unwrap_or(0),
+                                        tot["reasoningOutputTokens"].as_u64().unwrap_or(0),
+                                    );
+                                    if !turn_active {
+                                        // Baseline emitted during thread/start or thread/resume before our turn.
+                                        prev_codex_total = Some(cur);
+                                    } else if prev_codex_total != Some(cur) {
+                                        let step_delta = if let Some(prev) = prev_codex_total {
+                                            (
+                                                cur.0.saturating_sub(prev.0),
+                                                cur.1.saturating_sub(prev.1),
+                                                cur.2.saturating_sub(prev.2),
+                                                cur.3.saturating_sub(prev.3),
+                                            )
+                                        } else if last.is_object()
+                                            && (last["inputTokens"].as_u64().unwrap_or(0) > 0
+                                                || last["outputTokens"].as_u64().unwrap_or(0) > 0)
+                                        {
+                                            (
+                                                last["inputTokens"].as_u64().unwrap_or(0),
+                                                last["outputTokens"].as_u64().unwrap_or(0),
+                                                last["cachedInputTokens"].as_u64().unwrap_or(0),
+                                                last["reasoningOutputTokens"].as_u64().unwrap_or(0),
+                                            )
+                                        } else {
+                                            cur
+                                        };
+                                        prev_codex_total = Some(cur);
+                                        turn_codex_totals = (
+                                            turn_codex_totals.0.saturating_add(step_delta.0),
+                                            turn_codex_totals.1.saturating_add(step_delta.1),
+                                            turn_codex_totals.2.saturating_add(step_delta.2),
+                                            turn_codex_totals.3.saturating_add(step_delta.3),
+                                        );
+                                        final_stats = Some(TurnStats {
+                                            duration_ms: started.elapsed().as_millis() as u64,
+                                            input_tokens: turn_codex_totals.0,
+                                            output_tokens: turn_codex_totals.1,
+                                            cache_read_tokens: turn_codex_totals.2,
+                                            thinking_tokens: turn_codex_totals.3,
+                                            cost_usd: None,
+                                        });
+                                    }
+                                }
+                            }
+                            "turn/started" => {
+                                turn_active = true;
+                                if let (Some(tid), Some(turn_id)) = (
+                                    session_id.as_ref(),
+                                    p["turn"]["id"].as_str().filter(|s| !s.is_empty()),
+                                ) {
+                                    let to_flush: Vec<(u64, String)> =
+                                        if let Ok(mut g) = steer_state.lock() {
+                                            g.active = Some((tid.clone(), turn_id.to_string()));
+                                            std::mem::take(&mut g.queued)
+                                                .into_iter()
+                                                .map(|text| {
+                                                    let id = g.next_id;
+                                                    g.next_id += 1;
+                                                    (id, text)
+                                                })
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                    for (id, text) in to_flush {
+                                        let _ = send_codex_steer(
+                                            &shared_stdin,
+                                            tid,
+                                            turn_id,
+                                            id,
+                                            &text,
+                                        );
+                                    }
+                                }
+                            }
+                            "thread/compacted" => {
+                                if is_compact_turn {
+                                    break;
+                                }
+                            }
+                            "turn/completed" => {
+                                let turn = &p["turn"];
+                                let st = turn["status"].as_str().unwrap_or("completed");
+                                if st == "failed" {
+                                    error = Some(
+                                        turn["error"]["message"]
+                                            .as_str()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or("codex turn failed")
+                                            .to_string(),
+                                    );
+                                } else if st != "completed" {
+                                    stop_reason = Some(st.to_string());
+                                }
+                                if let Some(ms) = turn["durationMs"].as_u64()
+                                    && let Some(ref mut stats) = final_stats
+                                {
+                                    stats.duration_ms = ms;
+                                }
+                                break;
+                            }
+                            "error" if p["willRetry"].as_bool() != Some(true) => {
+                                error = Some(
+                                    p["error"]["message"]
+                                        .as_str()
+                                        .or_else(|| p["message"].as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or("codex app-server error")
+                                        .to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // 3. Responses to our client RPCs.
+                    match rpc_id.and_then(|x| x.as_u64()) {
+                        Some(1) => {
+                            if let Some(err) = v.get("error") {
+                                error = Some(
+                                    err["message"]
+                                        .as_str()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or("codex initialize failed")
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                            write_req(&serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "initialized"
+                            }));
+                            if let Some(ref sid) = session_id {
+                                tried_resume = true;
+                                let meth = if spec.fork_session {
+                                    "thread/fork"
+                                } else {
+                                    "thread/resume"
+                                };
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2,
+                                    "method": meth,
+                                    "params": build_thread_params(Some(sid))
+                                }));
+                            } else {
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2,
+                                    "method": "thread/start",
+                                    "params": build_thread_params(None)
+                                }));
+                            }
+                        }
+                        Some(2) => {
+                            if v.get("error").is_some() && tried_resume {
+                                tried_resume = false;
+                                resume_fell_back = true;
+                                session_id = None;
+                                let _ = tx.send(RunnerEvent::Notice {
+                                    text: format!(
+                                        "@{} session could not resume — started fresh with full channel briefing",
+                                        spec.member
+                                    ),
+                                });
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2,
+                                    "method": "thread/start",
+                                    "params": build_thread_params(None)
+                                }));
+                                continue;
+                            }
+                            if let Some(err) = v.get("error") {
+                                error = Some(
+                                    err["message"]
+                                        .as_str()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or("codex thread start failed")
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                            if let Some(tid) = v["result"]["thread"]["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                            {
+                                session_id = Some(tid.to_string());
+                                let _ = tx.send(RunnerEvent::Session {
+                                    member: spec.member.clone(),
+                                    thread_root: spec.thread_root,
+                                    session_id: tid.to_string(),
+                                });
+                            }
+                            let Some(ref tid) = session_id else {
+                                error = Some("codex returned no thread id".into());
+                                break;
+                            };
+                            prompt_sent = true;
+                            if is_compact_turn {
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 3,
+                                    "method": "thread/compact/start",
+                                    "params": { "threadId": tid }
+                                }));
+                            } else {
+                                let turn_prompt = if resume_fell_back {
+                                    spec.fresh_prompt.as_deref().unwrap_or(&spec.prompt)
+                                } else {
+                                    &spec.prompt
+                                };
+                                let mut tp = serde_json::Map::new();
+                                tp.insert("threadId".into(), serde_json::json!(tid));
+                                tp.insert(
+                                    "input".into(),
+                                    serde_json::json!([{ "type": "text", "text": turn_prompt }]),
+                                );
+                                if !spec.model.is_empty() {
+                                    tp.insert("model".into(), serde_json::json!(spec.model));
+                                }
+                                if let Some(eff) =
+                                    options::effort_value(MemberKind::Chatgpt, &spec.options)
+                                {
+                                    tp.insert("effort".into(), serde_json::json!(eff));
+                                }
+                                if let Some(sum) = spec.options.get("reasoning-summary") {
+                                    tp.insert("summary".into(), serde_json::json!(sum));
+                                }
+                                if let Some(tier) = spec.options.get("service-tier") {
+                                    tp.insert("serviceTier".into(), serde_json::json!(tier));
+                                }
+                                write_req(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 3,
+                                    "method": "turn/start",
+                                    "params": serde_json::Value::Object(tp)
+                                }));
+                            }
+                        }
+                        Some(3) => {
+                            if let Some(err) = v.get("error") {
+                                error = Some(
+                                    err["message"]
+                                        .as_str()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or("codex turn start failed")
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                            turn_active = true;
+                            if let (Some(tid), Some(turn_id)) = (
+                                session_id.as_ref(),
+                                v["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty()),
+                            ) {
+                                let to_flush: Vec<(u64, String)> =
+                                    if let Ok(mut g) = steer_state.lock() {
+                                        g.active = Some((tid.clone(), turn_id.to_string()));
+                                        std::mem::take(&mut g.queued)
+                                            .into_iter()
+                                            .map(|text| {
+                                                let id = g.next_id;
+                                                g.next_id += 1;
+                                                (id, text)
+                                            })
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                for (id, text) in to_flush {
+                                    let _ =
+                                        send_codex_steer(&shared_stdin, tid, turn_id, id, &text);
+                                }
+                            }
+                        }
+                        Some(id) if id >= 1000 => {
+                            if let Some(err) = v.get("error") {
+                                let msg = err["message"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("steer rejected");
+                                let _ = tx.send(RunnerEvent::Notice {
+                                    text: format!("@{} steer failed: {msg}", spec.member),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = shared_stdin.lock() {
+        guard.take();
+    }
+    let _ = child.kill();
+    let status = child.wait();
+    let err_out = err_handle.join().unwrap_or_default();
+    if error.is_none() && !prompt_sent {
+        let first = err_out
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        error = Some(if first.is_empty() {
+            match status {
+                Ok(st) => format!("codex app-server exited early ({st})"),
+                Err(e) => e.to_string(),
+            }
+        } else {
+            first.to_string()
+        });
+    }
+    let final_text = if error.is_some() {
+        None
+    } else if let Some(ref tool) = denied_tool {
+        Some(format!("[stopped: permission denied for {tool}]"))
+    } else if let Some(ref reason) = stop_reason {
+        Some(format!("[stopped: {reason}]"))
+    } else if !emitted_text && let Some(cmd) = native_slash_command_name(&spec.prompt) {
+        Some(format_silent_slash_result(cmd, last_context_usage))
+    } else {
+        None
+    };
+    let _ = tx.send(RunnerEvent::Finished {
+        member: spec.member,
+        msg_id: spec.msg_id,
+        thread_root: spec.thread_root,
+        auto_hops: spec.auto_hops,
+        session_id,
+        final_text,
+        stats: final_stats,
+        error,
+    });
+}
+
 #[derive(Debug)]
 pub enum TangerineEvent {
     Tool(String),
@@ -3153,6 +4227,7 @@ mod tests {
             permission_policy: PermissionPolicy::AcceptEdits,
             always_allowed_tools: HashSet::new(),
             prompt: "hi".into(),
+            fresh_prompt: None,
             thread_root: None,
             msg_id: 1,
             auto_hops: 0,
@@ -3184,7 +4259,7 @@ mod tests {
             "reserved keys are skipped"
         );
 
-        let mut agy = spec_for(MemberKind::Agy, vec!["agy".into()]);
+        let mut agy = spec_for(MemberKind::Gemini, vec!["agy".into()]);
         agy.permission_policy = PermissionPolicy::Yolo;
         agy.options = [("thought_level".to_string(), "xhigh".to_string())].into();
         agy.extra_args = vec!["--sandbox".into()];
@@ -3321,7 +4396,7 @@ for line in sys.stdin:
             "-I".into(),
             script.display().to_string(),
         ];
-        let mut spec = spec_for(MemberKind::Agy, command.clone());
+        let mut spec = spec_for(MemberKind::Gemini, command.clone());
         spec.member = "gemini".into();
         spec.options = [("effort", "low"), ("sandbox", "true"), ("bogus", "1")]
             .into_iter()
@@ -3403,6 +4478,7 @@ for line in sys.stdin:
             permission_policy: PermissionPolicy::AcceptEdits,
             always_allowed_tools: HashSet::new(),
             prompt: "hi".into(),
+            fresh_prompt: None,
             thread_root: None,
             msg_id: 1,
             auto_hops: 0,
@@ -3441,6 +4517,7 @@ for line in sys.stdin:
             permission_policy: PermissionPolicy::Yolo,
             always_allowed_tools: HashSet::new(),
             prompt: "hi".into(),
+            fresh_prompt: None,
             thread_root: None,
             msg_id: 1,
             auto_hops: 0,
@@ -3466,6 +4543,7 @@ for line in sys.stdin:
             permission_policy: PermissionPolicy::AcceptEdits,
             always_allowed_tools: HashSet::new(),
             prompt: "side q".into(),
+            fresh_prompt: None,
             thread_root: Some(4),
             msg_id: 2,
             auto_hops: 0,
@@ -3484,6 +4562,11 @@ for line in sys.stdin:
                 .windows(2)
                 .any(|w| w == ["--permission-prompt-tool", "stdio"])
         );
+        assert!(
+            claude_thread
+                .windows(2)
+                .any(|w| w == ["--disallowedTools", "Edit,Write,NotebookEdit"])
+        );
 
         let claude_ro_main = build_command(&TurnSpec {
             channel_id: String::new(),
@@ -3497,6 +4580,7 @@ for line in sys.stdin:
             permission_policy: PermissionPolicy::AcceptEdits,
             always_allowed_tools: HashSet::new(),
             prompt: "plan detach".into(),
+            fresh_prompt: None,
             thread_root: None,
             msg_id: 3,
             auto_hops: 0,
@@ -3515,11 +4599,16 @@ for line in sys.stdin:
                 .windows(2)
                 .any(|w| w == ["--permission-prompt-tool", "stdio"])
         );
+        assert!(
+            claude_ro_main
+                .windows(2)
+                .any(|w| w == ["--disallowedTools", "Edit,Write,NotebookEdit"])
+        );
 
         let agy_plan = build_command(&TurnSpec {
             channel_id: String::new(),
             member: "agy".into(),
-            kind: MemberKind::Agy,
+            kind: MemberKind::Gemini,
             command: vec!["agy".into()],
             model: "flash".into(),
             session_id: Some("c-2".into()),
@@ -3528,6 +4617,7 @@ for line in sys.stdin:
             permission_policy: PermissionPolicy::AcceptEdits,
             always_allowed_tools: HashSet::new(),
             prompt: "review".into(),
+            fresh_prompt: None,
             thread_root: None,
             msg_id: 2,
             auto_hops: 0,
@@ -3541,7 +4631,7 @@ for line in sys.stdin:
         let agy_acp = build_command(&TurnSpec {
             channel_id: String::new(),
             member: "agy".into(),
-            kind: MemberKind::Agy,
+            kind: MemberKind::Gemini,
             command: vec!["agy".into()],
             model: String::new(),
             session_id: None,
@@ -3550,6 +4640,7 @@ for line in sys.stdin:
             permission_policy: PermissionPolicy::AcceptEdits,
             always_allowed_tools: HashSet::new(),
             prompt: "edit".into(),
+            fresh_prompt: None,
             thread_root: None,
             msg_id: 3,
             auto_hops: 0,
@@ -3562,7 +4653,7 @@ for line in sys.stdin:
         let agy_auto = build_command(&TurnSpec {
             channel_id: String::new(),
             member: "agy".into(),
-            kind: MemberKind::Agy,
+            kind: MemberKind::Gemini,
             command: vec!["agy".into()],
             model: String::new(),
             session_id: None,
@@ -3571,6 +4662,7 @@ for line in sys.stdin:
             permission_policy: PermissionPolicy::Auto,
             always_allowed_tools: HashSet::new(),
             prompt: "edit".into(),
+            fresh_prompt: None,
             thread_root: None,
             msg_id: 4,
             auto_hops: 0,
@@ -3592,7 +4684,7 @@ for line in sys.stdin:
         let agy_yolo = build_command(&TurnSpec {
             channel_id: String::new(),
             member: "agy".into(),
-            kind: MemberKind::Agy,
+            kind: MemberKind::Gemini,
             command: vec!["agy".into()],
             model: String::new(),
             session_id: None,
@@ -3601,6 +4693,7 @@ for line in sys.stdin:
             permission_policy: PermissionPolicy::Yolo,
             always_allowed_tools: HashSet::new(),
             prompt: "edit".into(),
+            fresh_prompt: None,
             thread_root: None,
             msg_id: 5,
             auto_hops: 0,
@@ -3769,6 +4862,62 @@ for line in sys.stdin:
             cwd,
             &none
         ));
+
+        // Security regressions: shell escapes, subshells, newlines, single `&`,
+        // awk/sed/rg --pre/sort -o/git -c MUST NEVER be auto-approved.
+        for evil in [
+            "git status\nrm -rf src",
+            "git status\rrm -rf src",
+            "git status & rm -rf src",
+            "awk 'BEGIN { system(\"rm -rf src\") }'",
+            "sed '1e rm -rf src' Cargo.toml",
+            "rg --pre sh foo src/",
+            "sort -o src/main.rs /dev/null",
+            "git -c core.pager='rm -rf src' log",
+            "git diff --output=src/main.rs",
+            "find . -fprintf /tmp/x '%p'",
+            "(rm -rf src)",
+            "{ rm -rf src; }",
+            "echo 'unclosed",
+        ] {
+            assert!(!is_safe_auto_command(evil), "{evil:?} must be rejected");
+            assert!(
+                !is_safe_read_only_command(evil),
+                "{evil:?} must be rejected in read-only"
+            );
+        }
+
+        // Always-allowed tools NEVER bypass read-only edit denials or allow
+        // arbitrary shell commands on a read-only seat.
+        let mut always = HashSet::new();
+        always.insert("Bash".into());
+        always.insert("Edit".into());
+        assert_eq!(
+            evaluate_permission(
+                false,
+                false,
+                PermissionPolicy::Yolo,
+                "Edit",
+                &in_repo,
+                cwd,
+                &always,
+            ),
+            PermissionOutcome::Deny(
+                "Read-only seats cannot edit files; ask the writer or move the baton with /writer."
+            )
+        );
+        assert_eq!(
+            evaluate_permission(
+                false,
+                false,
+                PermissionPolicy::Auto,
+                "Bash",
+                &serde_json::json!({"command": "rm -rf src"}),
+                cwd,
+                &always,
+            ),
+            PermissionOutcome::Prompt
+        );
     }
 
     #[test]
@@ -3882,7 +5031,7 @@ for line in sys.stdin:
     fn parses_real_agy_and_claude_ndjson_lines() {
         assert_eq!(
             parse_stream_line(
-                MemberKind::Agy,
+                MemberKind::Gemini,
                 r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"system_message","state":"DONE"}}"#
             ),
             ParsedLine::Ignore
@@ -3897,21 +5046,21 @@ for line in sys.stdin:
         ));
         assert_eq!(
             parse_stream_line(
-                MemberKind::Agy,
+                MemberKind::Gemini,
                 r#"{"event":"init","conversation_id":"conv-1"}"#
             ),
             ParsedLine::Session("conv-1".into())
         );
         assert_eq!(
             parse_stream_line(
-                MemberKind::Agy,
+                MemberKind::Gemini,
                 r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"OK"}}"#
             ),
             ParsedLine::Delta("OK".into())
         );
         assert_eq!(
             parse_stream_line(
-                MemberKind::Agy,
+                MemberKind::Gemini,
                 r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","tool_name":"read_file","state":"ACTIVE","tool_info":{"name":"read_file","parameters":{"Path":"/a/b/Cargo.toml"}}}}"#
             ),
             ParsedLine::ToolStart {
@@ -3924,7 +5073,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             parse_stream_line(
-                MemberKind::Agy,
+                MemberKind::Gemini,
                 r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","tool_name":"read_file","state":"DONE","duration_seconds":0.44,"tool_info":{"name":"read_file","parameters":{"Path":"/a/b/Cargo.toml"},"output":"19 lines, 357 bytes"}}}"#
             ),
             ParsedLine::ToolDone {
@@ -3939,7 +5088,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             parse_stream_line(
-                MemberKind::Agy,
+                MemberKind::Gemini,
                 r#"{"event":"step_update","step_update":{"step_type":"thought","thought_delta":"Checking Cargo.toml first."}}"#
             ),
             ParsedLine::Thinking {
@@ -3949,7 +5098,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             parse_stream_line(
-                MemberKind::Agy,
+                MemberKind::Gemini,
                 r#"{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"OK\n","duration_seconds":2.5,"usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":500,"thinking_tokens":10}}}"#
             ),
             ParsedLine::Result {
@@ -4041,7 +5190,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             parse_stream_line(
-                MemberKind::Agy,
+                MemberKind::Gemini,
                 r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"tool","tool_name":"update_steps","state":"ACTIVE","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect","status":"done"},{"title":"Edit","status":"in_progress"}]}}}}"#
             ),
             ParsedLine::Plan {
@@ -4185,7 +5334,7 @@ for line in sys.stdin:
             "-I".into(),
             script.display().to_string(),
         ];
-        let mut spec = spec_for(MemberKind::Agy, command);
+        let mut spec = spec_for(MemberKind::Gemini, command);
         spec.member = "gemini".into();
         spec.permission_policy = PermissionPolicy::AcceptEdits;
         let (tx, rx) = mpsc::channel();
@@ -4316,7 +5465,7 @@ for line in sys.stdin:
             "-I".into(),
             script.display().to_string(),
         ];
-        let mut spec = spec_for(MemberKind::Agy, command);
+        let mut spec = spec_for(MemberKind::Gemini, command);
         spec.member = "gemini".into();
         spec.can_write = false;
         let (tx, rx) = mpsc::channel();
@@ -4416,7 +5565,7 @@ for line in sys.stdin:
             "-I".into(),
             script.display().to_string(),
         ];
-        let mut spec = spec_for(MemberKind::Agy, command.clone());
+        let mut spec = spec_for(MemberKind::Gemini, command.clone());
         spec.member = "gemini".into();
         spec.prompt = "/compact".into();
         let (tx, rx) = mpsc::channel();
@@ -4440,7 +5589,7 @@ for line in sys.stdin:
             got_final.as_deref(),
             Some("[ran /compact · 12.9k / 1.0M ctx]")
         );
-        let cached = options::cached_native_commands(MemberKind::Agy, &command)
+        let cached = options::cached_native_commands(MemberKind::Gemini, &command)
             .expect("available_commands_update cached");
         let names: Vec<&str> = cached.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["compact", "swarm"]);
@@ -4527,5 +5676,214 @@ for line in sys.stdin:
         let huge = serde_json::json!({ "command": "x".repeat(4250) });
         let detail = permission_detail(&huge);
         assert!(detail.contains("… (250 more chars truncated)"), "{detail}");
+    }
+
+    #[test]
+    fn codex_app_server_turn_streams_deltas_approves_tools_and_reports_usage() {
+        let dir = std::env::temp_dir().join(format!(
+            "tangent-codex-turn-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_codex.py");
+        let log = dir.join("codex.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, sys
+log = open({log:?}, "a")
+def send(o):
+    print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    log.write(json.dumps(req) + "\n")
+    log.flush()
+    m, rid = req.get("method"), req.get("id")
+    if m == "initialize":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"userAgent":"fake-codex"}}}})
+    elif m == "thread/start":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":"thr-1"}}}}}})
+    elif m == "turn/start":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"turn":{{"id":"turn-1"}}}}}})
+        send({{"jsonrpc":"2.0","method":"item/started","params":{{"item":{{"id":"c1","type":"commandExecution","command":"cargo build"}}}}}})
+        send({{"jsonrpc":"2.0","id":55,"method":"item/commandExecution/requestApproval","params":{{"command":"cargo build","reason":"build crate"}}}})
+        ans = json.loads(sys.stdin.readline())
+        log.write(json.dumps(ans) + "\n")
+        log.flush()
+        send({{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"c1","type":"commandExecution","command":"cargo build","status":"completed","aggregatedOutput":"ok","exitCode":0,"durationMs":42}}}}}})
+        send({{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"Built cleanly."}}}})
+        send({{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"modelContextWindow":400000,"last":{{"totalTokens":80000,"inputTokens":79000,"cachedInputTokens":0,"outputTokens":1000,"reasoningOutputTokens":0}},"total":{{"totalTokens":80000,"inputTokens":79000,"cachedInputTokens":0,"outputTokens":1000,"reasoningOutputTokens":0}}}}}}}})
+        send({{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed","durationMs":120}}}}}})
+        break
+"#
+            ),
+        )
+        .unwrap();
+        let command = vec![
+            "python3".to_string(),
+            "-I".into(),
+            script.display().to_string(),
+        ];
+        let mut spec = spec_for(MemberKind::Chatgpt, command);
+        spec.member = "chatgpt".into();
+        spec.can_write = true;
+        spec.permission_policy = PermissionPolicy::AcceptEdits;
+        spec.model = "gpt-6.3-astra".into();
+        spec.options.insert("effort".into(), "high".into());
+        spec.prompt = "Build the crate".into();
+        let (tx, rx) = mpsc::channel();
+        spawn_turn(spec, tx).unwrap();
+
+        let mut chunks = String::new();
+        let mut saw_perm = false;
+        let mut saw_ctx = None;
+        let mut got_sid = None;
+        let mut got_err = Some("missing".to_string());
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            match ev {
+                RunnerEvent::PermissionRequest(req) => {
+                    saw_perm = true;
+                    assert_eq!(req.tool_name, "Bash");
+                    assert!(req.summary.contains("cargo build"), "{}", req.summary);
+                    let _ = req.reply.send(PermissionDecision::Allow);
+                }
+                RunnerEvent::Chunk { text, .. } => chunks.push_str(&text),
+                RunnerEvent::ContextUsage { used, limit, .. } => saw_ctx = Some((used, limit)),
+                RunnerEvent::Finished {
+                    session_id, error, ..
+                } => {
+                    got_sid = session_id;
+                    got_err = error;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saw_perm, "expected interactive Bash approval");
+        assert_eq!(chunks, "Built cleanly.");
+        assert_eq!(got_sid.as_deref(), Some("thr-1"));
+        assert_eq!(saw_ctx, Some((80_000, 320_000)));
+        assert_eq!(got_err, None);
+        assert!(logged.contains("\"decision\": \"accept\""), "{logged}");
+        assert!(logged.contains("\"effort\": \"high\""), "{logged}");
+    }
+
+    #[test]
+    fn codex_failed_resume_uses_fresh_prompt_buffers_early_steer_and_reports_turn_delta() {
+        let dir = std::env::temp_dir().join(format!(
+            "tangent-codex-resume-{}-{}",
+            std::process::id(),
+            crate::util::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-codex-resume.py");
+        let log = dir.join("rpc.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, sys, time
+log = open({:?}, "w")
+def send(o):
+    print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    log.write(json.dumps(req) + "\n")
+    log.flush()
+    m, rid = req.get("method"), req.get("id")
+    if m == "initialize":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"userAgent":"fake-codex"}}}})
+    elif m == "thread/resume":
+        send({{"jsonrpc":"2.0","id":rid,"error":{{"code":-32000,"message":"thread expired"}}}})
+    elif m == "thread/start":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":"thr-new"}}}}}})
+        # Simulate pre-turn cumulative baseline emitted before turn/start.
+        send({{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"modelContextWindow":400000,"last":{{"totalTokens":50000,"inputTokens":50000,"cachedInputTokens":0,"outputTokens":0,"reasoningOutputTokens":0}},"total":{{"totalTokens":50000,"inputTokens":50000,"cachedInputTokens":0,"outputTokens":0,"reasoningOutputTokens":0}}}}}}}})
+    elif m == "turn/start":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"turn":{{"id":"turn-2"}}}}}})
+        send({{"jsonrpc":"2.0","method":"turn/started","params":{{"turn":{{"id":"turn-2"}}}}}})
+        # Wait for buffered early steer to arrive before finishing.
+        steer = json.loads(sys.stdin.readline())
+        log.write(json.dumps(steer) + "\n")
+        log.flush()
+        send({{"jsonrpc":"2.0","id":steer["id"],"result":{{}}}})
+        send({{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"Recovered."}}}})
+        send({{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"modelContextWindow":400000,"last":{{"totalTokens":12000,"inputTokens":11000,"cachedInputTokens":500,"outputTokens":1000,"reasoningOutputTokens":200}},"total":{{"totalTokens":62000,"inputTokens":61000,"cachedInputTokens":500,"outputTokens":1000,"reasoningOutputTokens":200}}}}}}}})
+        send({{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-2","status":"completed","durationMs":90}}}}}})
+        break
+"#,
+                log.display().to_string()
+            ),
+        )
+        .unwrap();
+        let command = vec![
+            "python3".to_string(),
+            "-I".into(),
+            script.display().to_string(),
+        ];
+        let mut spec = spec_for(MemberKind::Chatgpt, command);
+        spec.member = "chatgpt".into();
+        spec.can_write = false;
+        spec.session_id = Some("thr-old".into());
+        spec.prompt = "short resumed prompt".into();
+        spec.fresh_prompt = Some("[tangent channel briefing]\nfull recovery prompt".into());
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_turn(spec, tx).unwrap();
+        // Send a steer BEFORE turn/started arrives; it must be buffered and flushed.
+        handle
+            .steer
+            .as_ref()
+            .expect("codex steer channel")
+            .send("focus on safety".into())
+            .unwrap();
+
+        let mut notices = Vec::new();
+        let mut got_stats = None;
+        let mut got_sid = None;
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            match ev {
+                RunnerEvent::Notice { text } => notices.push(text),
+                RunnerEvent::Finished {
+                    session_id, stats, ..
+                } => {
+                    got_sid = session_id;
+                    got_stats = stats;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(got_sid.as_deref(), Some("thr-new"));
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("could not resume") && n.contains("full channel briefing")),
+            "expected resume fallback notice: {notices:?}"
+        );
+        assert!(
+            logged.contains("full recovery prompt"),
+            "fresh_prompt must be sent on failed resume: {logged}"
+        );
+        assert!(
+            logged.contains("\"approvalPolicy\": \"never\""),
+            "read-only Codex must use approvalPolicy never: {logged}"
+        );
+        assert!(
+            logged.contains("\"method\": \"turn/steer\"") && logged.contains("focus on safety"),
+            "early steer must be buffered and flushed: {logged}"
+        );
+        let st = got_stats.expect("turn stats");
+        assert_eq!(
+            st.input_tokens, 11_000,
+            "must report per-turn delta, not 61_000 cumulative total"
+        );
+        assert_eq!(st.output_tokens, 1_000);
     }
 }

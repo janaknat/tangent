@@ -61,6 +61,7 @@ for line in sys.stdin:
     let mut app = app();
     app.state.members.get_mut("claude").unwrap().command = py(&claude);
     app.state.members.get_mut("gemini").unwrap().command = py(&agy);
+    app.state.members.get_mut("chatgpt").unwrap().enabled = false;
 
     // Every agent shows at once, loading until its CLI has been read.
     app.run_slash("effort");
@@ -166,6 +167,7 @@ fn effort_picker_explains_agents_without_levels() {
     app.state.members.get_mut("claude").unwrap().command =
         vec!["python3".into(), "-I".into(), claude.display().to_string()];
     app.state.members.get_mut("gemini").unwrap().enabled = false;
+    app.state.members.get_mut("chatgpt").unwrap().enabled = false;
     app.run_slash("effort");
     let deadline = Instant::now() + Duration::from_secs(20);
     while !app.effort.pending.is_empty() && Instant::now() < deadline {

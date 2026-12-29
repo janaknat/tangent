@@ -2,10 +2,28 @@
 
 use super::*;
 
-pub(super) fn push_pending_coalesced(pending: &mut VecDeque<PendingTurn>, turn: PendingTurn) {
+fn turn_is_native_slash(state: &ChannelState, turn: &PendingTurn) -> bool {
+    turn.thread_root.is_none() && state.is_native_slash_msg(&turn.member, turn.up_to_msg_id)
+}
+
+pub(super) fn push_pending_coalesced(
+    state: &ChannelState,
+    pending: &mut VecDeque<PendingTurn>,
+    turn: PendingTurn,
+) {
+    // Native CLI slash commands (`//compact`, `//usage`, …) must run in order
+    // as standalone turns and never coalesce with adjacent commands or prose.
+    if turn_is_native_slash(state, &turn) {
+        pending.push_back(turn);
+        return;
+    }
+    // Only coalesce into the latest matching entry if it is NOT a native slash
+    // command, so prose queued after a `//cmd` still runs after that command.
     if let Some(p) = pending
         .iter_mut()
+        .rev()
         .find(|p| p.member == turn.member && p.thread_root == turn.thread_root)
+        && !turn_is_native_slash(state, p)
     {
         p.up_to_msg_id = p.up_to_msg_id.max(turn.up_to_msg_id);
         p.auto_hops = p.auto_hops.min(turn.auto_hops);
@@ -49,6 +67,7 @@ pub(super) fn flush_ready_queued_inputs(
                 state.push_message("you", "", &q.text, q.thread_root, q.also_in_main, false);
             for t in q.targets {
                 push_pending_coalesced(
+                    state,
                     pending,
                     PendingTurn {
                         member: t,
@@ -102,6 +121,7 @@ pub(super) fn queue_main_turns_parts(
 ) {
     for member in state.resolve_user_targets("") {
         push_pending_coalesced(
+            state,
             pending,
             PendingTurn {
                 member,
@@ -119,7 +139,7 @@ pub(super) fn start_turn_in(
     running: &mut BTreeMap<String, RunningTurn>,
     turn: PendingTurn,
     editor_ctx: &str,
-    always_allowed_tools: &HashSet<String>,
+    always_allowed_tools: &HashMap<String, HashSet<String>>,
     tx: Sender<(String, RunnerEvent)>,
 ) -> std::result::Result<(), String> {
     let Some(member) = state.members.get(&turn.member).cloned() else {
@@ -129,7 +149,8 @@ pub(super) fn start_turn_in(
     let can_write = !is_thread && state.can_write(&turn.member);
     let provider = match member.kind {
         crate::config::MemberKind::Claude => "claude",
-        crate::config::MemberKind::Agy => "gemini",
+        crate::config::MemberKind::Gemini => "gemini",
+        crate::config::MemberKind::Chatgpt => "chatgpt",
     };
     let role_tag = if member.name == provider {
         if can_write {
@@ -163,6 +184,19 @@ pub(super) fn start_turn_in(
         }
         None => (member.session_id.clone(), false),
     };
+    let fresh_prompt = if member.kind == crate::config::MemberKind::Chatgpt
+        && session_id.is_some()
+        && !prompt.starts_with('/')
+    {
+        let mut fp =
+            state.build_turn_prompt_fresh(&turn.member, turn.thread_root, turn.up_to_msg_id);
+        if !editor_ctx.is_empty() && !fp.starts_with('/') {
+            fp = format!("{editor_ctx}{fp}");
+        }
+        (!fp.trim().is_empty()).then_some(fp)
+    } else {
+        None
+    };
     let also_main = is_thread && turn.also_main;
     let msg_id = state.push_message(
         member.name.clone(),
@@ -176,6 +210,10 @@ pub(super) fn start_turn_in(
         state.mark_briefed(&turn.member, turn.up_to_msg_id);
     }
     let cwd = (!state.cwd.trim().is_empty()).then(|| PathBuf::from(&state.cwd));
+    let member_always = always_allowed_tools
+        .get(&member.name)
+        .cloned()
+        .unwrap_or_default();
     let spec = TurnSpec {
         channel_id: state.id.clone(),
         member: member.name.clone(),
@@ -188,8 +226,9 @@ pub(super) fn start_turn_in(
         fork_session,
         can_write,
         permission_policy: state.permission_policy,
-        always_allowed_tools: always_allowed_tools.clone(),
+        always_allowed_tools: member_always,
         prompt,
+        fresh_prompt,
         thread_root: turn.thread_root,
         msg_id,
         auto_hops: turn.auto_hops,
@@ -224,16 +263,25 @@ pub(super) fn start_turn_in(
     }
 }
 
-/// Pops the front turn and merges any other queued turns for the same
-/// `(member, thread_root)` in place without allocating an extra queue.
-fn pop_coalesced(pending: &mut VecDeque<PendingTurn>) -> Option<PendingTurn> {
+/// Pops the front turn and merges subsequent non-slash turns for the same
+/// `(member, thread_root)` up to (but never across) any native `//` command.
+fn pop_coalesced(state: &ChannelState, pending: &mut VecDeque<PendingTurn>) -> Option<PendingTurn> {
     let mut turn = pending.pop_front()?;
+    if turn_is_native_slash(state, &turn) {
+        return Some(turn);
+    }
+    let mut hit_slash_barrier = false;
     pending.retain(|other| {
         if other.member == turn.member && other.thread_root == turn.thread_root {
-            turn.up_to_msg_id = turn.up_to_msg_id.max(other.up_to_msg_id);
-            turn.auto_hops = turn.auto_hops.min(other.auto_hops);
-            turn.also_main |= other.also_main;
-            false
+            if hit_slash_barrier || turn_is_native_slash(state, other) {
+                hit_slash_barrier = true;
+                true
+            } else {
+                turn.up_to_msg_id = turn.up_to_msg_id.max(other.up_to_msg_id);
+                turn.auto_hops = turn.auto_hops.min(other.auto_hops);
+                turn.also_main |= other.also_main;
+                false
+            }
         } else {
             true
         }
@@ -314,7 +362,7 @@ impl ChannelApp {
             self.save();
         }
         let mut deferred = VecDeque::new();
-        while let Some(turn) = pop_coalesced(&mut self.pending) {
+        while let Some(turn) = pop_coalesced(&self.state, &mut self.pending) {
             if !self
                 .state
                 .members
@@ -328,7 +376,7 @@ impl ChannelApp {
             if self.running.contains_key(&turn.member)
                 || (can_write && self.active_writer_busy_for_cwd(&cwd))
             {
-                push_pending_coalesced(&mut deferred, turn);
+                push_pending_coalesced(&self.state, &mut deferred, turn);
                 continue;
             }
             self.start_turn(turn);
@@ -357,7 +405,7 @@ impl ChannelApp {
             }
             let mut deferred = VecDeque::new();
             let mut local_writer_started = false;
-            while let Some(turn) = pop_coalesced(&mut slot.pending) {
+            while let Some(turn) = pop_coalesced(&slot.state, &mut slot.pending) {
                 if !slot
                     .state
                     .members
@@ -370,7 +418,7 @@ impl ChannelApp {
                 if slot.running.contains_key(&turn.member)
                     || (can_write && (writer_busy || local_writer_started))
                 {
-                    push_pending_coalesced(&mut deferred, turn);
+                    push_pending_coalesced(&slot.state, &mut deferred, turn);
                     continue;
                 }
                 if can_write {

@@ -341,7 +341,7 @@ impl ChannelApp {
                     && let Some(sp) = self.slash_popup()
                     && let Some(item) = sp.items.get(i).cloned()
                 {
-                    return self.accept_slash(&item, true);
+                    return self.accept_slash(&item);
                 }
                 if let Some(&(_, i)) = self.mention_hits.iter().find(|(r, _)| r.contains(pos))
                     && let Some(p) = self.mention_popup()
@@ -362,17 +362,6 @@ impl ChannelApp {
                     } else {
                         self.focus = Focus::Main;
                         self.main_scroll_up = 0;
-                    }
-                    return;
-                }
-                if self.threads_btn_hit.is_some_and(|r| r.contains(pos)) {
-                    self.header_flash = Some(("__threads__".into(), Instant::now()));
-                    if !self.threads_blocked_by_vim() {
-                        if self.thread_switcher.open {
-                            self.thread_switcher.close();
-                        } else {
-                            self.thread_switcher.open_fresh();
-                        }
                     }
                     return;
                 }
