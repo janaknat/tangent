@@ -1,6 +1,6 @@
 [package]
 name = "tangent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A Rust TUI for working with multiple agents in channels"
@@ -23,3 +23,27 @@ unicode-width = "0.2"
 
 [profile.release]
 strip = true
+
+[package.metadata.deb]
+maintainer = "Janakarajan Natarajan <janakarajan@duck.com>"
+copyright = "2026, Janakarajan Natarajan"
+license-file = ["LICENSE-MIT", "0"]
+extended-description = """\
+A Slack-style terminal channel where you and multiple coding agents \
+(Claude Code, Gemini, and ChatGPT) collaborate in one shared timeline \
+with single-writer edit safety, side threads, and native detach/reattach."""
+depends = "libc6"
+section = "devel"
+priority = "optional"
+assets = [
+    ["target/release/tangent", "usr/bin/tangent", "755"],
+    ["README.md", "usr/share/doc/tangent/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/tangent", dest = "/usr/bin/tangent", mode = "755" },
+    { source = "README.md", dest = "/usr/share/doc/tangent/README.md", mode = "644", doc = true },
+    { source = "LICENSE-MIT", dest = "/usr/share/licenses/tangent/LICENSE-MIT", mode = "644", doc = true },
+    { source = "LICENSE-APACHE", dest = "/usr/share/licenses/tangent/LICENSE-APACHE", mode = "644", doc = true },
+]

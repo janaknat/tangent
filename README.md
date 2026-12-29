@@ -16,10 +16,13 @@ Status: early release; expect rough edges.
 
 ## Install
 
-Needs a Rust toolchain plus whichever agent CLIs you want on `PATH`:
-Claude Code (`claude`), Antigravity (`agy`), and/or Codex (`codex`). Missing
-CLIs are skipped automatically so single-CLI or two-CLI setups work out of the
-box.
+Download a prebuilt tarball, `.deb`, or `.rpm` from
+[GitHub Releases](https://github.com/janaknat/tangent/releases), or build from
+source with Cargo.
+
+Needs whichever agent CLIs you want on `PATH`: Claude Code (`claude`),
+Antigravity (`agy`), and/or Codex (`codex`). Missing CLIs are skipped
+automatically so single-CLI or two-CLI setups work out of the box.
 
 ```sh
 cargo install --path .
@@ -147,8 +150,9 @@ options = { thought_level = "xhigh", sandbox = true }  # sandbox → `agy acp --
 
 ## Limitations
 
-- Unix only (Linux tested): uses Unix signals (`SIGTERM`) to stop running agent
-  subprocesses and POSIX file permissions (`0700`/`0600`) for saved channel state.
+- Unix only (Linux and macOS): uses Unix domain sockets, `flock`, Unix signals
+  (`SIGTERM`/`SIGHUP`), and POSIX file permissions (`0700`/`0600`) for saved
+  channel state.
 
 ## Testing
 

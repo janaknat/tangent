@@ -5,7 +5,7 @@ set -uo pipefail
 
 BIN="$PWD/target/release/tangent"
 [ -x "$BIN" ] || { echo "build first: cargo build --release" >&2; exit 1; }
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/tangent-ch-smoke.XXXXXX")
+WORK=$(mktemp -d "/tmp/tg-smoke.XXXXXX")
 SOCK_BASE="tangent-ch-smoke-$$"
 RUN_N=0
 SOCK=""
@@ -566,7 +566,11 @@ fi
 
 # Abrupt client hangup mid-turn does not interrupt the daemon's running turn,
 # and the disconnected client process exits cleanly instead of spinning on POLLHUP.
-CLIENT_PID=$(tmux -L "$SOCK" list-panes -t s -F '#{pane_pid}' | xargs -r pgrep -P | head -n 1 || true)
+PANE_PID=$(tmux -L "$SOCK" list-panes -t s -F '#{pane_pid}' | head -n 1 || true)
+CLIENT_PID=""
+if [ -n "$PANE_PID" ]; then
+    CLIENT_PID=$(pgrep -P "$PANE_PID" | head -n 1 || true)
+fi
 key '@worker DELAY_TURN survive sigkill' Enter
 sleep 0.4
 T kill-server 2>/dev/null || true
