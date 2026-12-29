@@ -73,7 +73,7 @@ fn markdown_renders_aligned_tables_links_headings_rules_and_bold_code() {
     let md = "\
 ### Shortcuts
 
-See [mod.rs](file:///home/visor/source/tangent/src/channel/mod.rs#L10) for *details*.
+See [mod.rs](file:///workspace/tangent/src/channel/mod.rs#L10) for *details*.
 
 | Action | Key |
 |---|---|

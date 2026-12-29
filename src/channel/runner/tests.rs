@@ -516,7 +516,7 @@ fn auto_mode_allowlist_and_persistent_always_approvals() {
         PermissionPolicy::Auto,
         "run_command",
         &serde_json::json!({"CommandLine": "cargo test && cargo install --path ."}),
-        "/home/visor/source/tangent",
+        "/workspace/tangent",
         &empty,
     ));
     assert!(!should_auto_allow_tool(
@@ -524,15 +524,15 @@ fn auto_mode_allowlist_and_persistent_always_approvals() {
         PermissionPolicy::Auto,
         "run_command",
         &serde_json::json!({"CommandLine": "rm -rf foo"}),
-        "/home/visor/source/tangent",
+        "/workspace/tangent",
         &empty,
     ));
     assert!(should_auto_allow_tool(
         true,
         PermissionPolicy::Auto,
         "write_file",
-        &serde_json::json!({"Path": "/home/visor/source/tangent/src/main.rs"}),
-        "/home/visor/source/tangent",
+        &serde_json::json!({"Path": "/workspace/tangent/src/main.rs"}),
+        "/workspace/tangent",
         &empty,
     ));
     // Out-of-workspace file reads still prompt even in auto mode.
@@ -540,8 +540,8 @@ fn auto_mode_allowlist_and_persistent_always_approvals() {
         true,
         PermissionPolicy::Auto,
         "read_file",
-        &serde_json::json!({"Path": "/home/visor/.claude/plans/foo.md"}),
-        "/home/visor/source/tangent",
+        &serde_json::json!({"Path": "/home/user/.claude/plans/foo.md"}),
+        "/workspace/tangent",
         &empty,
     ));
     // Persistent [a] Always overrides accept-edits prompts across turns.
@@ -552,7 +552,7 @@ fn auto_mode_allowlist_and_persistent_always_approvals() {
         PermissionPolicy::AcceptEdits,
         "run_command",
         &serde_json::json!({"CommandLine": "anything"}),
-        "/home/visor/source/tangent",
+        "/workspace/tangent",
         &always,
     ));
 }
@@ -589,7 +589,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
     }
     assert!(is_safe_auto_command("cargo install --path ."));
 
-    let cwd = "/home/visor/source/tangent";
+    let cwd = "/workspace/tangent";
     let none = HashSet::new();
     let grep = serde_json::json!({"CommandLine": "grep -rn foo src"});
     assert!(should_auto_allow_tool(

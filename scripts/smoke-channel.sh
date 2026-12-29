@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end smoke test for the tangent channel UI
-# using tiny fake claude & agy streaming NDJSON scripts in a private tmux server.
+# using tiny fake claude, agy, and codex streaming scripts in a private tmux server.
 set -uo pipefail
 
 BIN="$PWD/target/release/tangent"
@@ -247,12 +247,67 @@ print(json.dumps({"event": "step_update", "step_update": {"conversation_id": cid
 print(json.dumps({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": reply}}), flush=True)
 print(json.dumps({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": reply, "duration_seconds": 2.1, "usage": {"input_tokens": 100, "output_tokens": 88, "cache_read_tokens": 5000, "thinking_tokens": 30}}}), flush=True)
 PY
-chmod +x "$WORK/bin/fake-claude" "$WORK/bin/fake-agy"
+cat > "$WORK/bin/fake-codex" <<'PY'
+#!/usr/bin/env python3
+import json, sys, uuid
+tid = str(uuid.uuid4())
+sandbox = "read-only"
+approval = "never"
+model = ""
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    obj = json.loads(line)
+    m = obj.get("method")
+    rid = obj.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"serverInfo": {"name": "fake-codex"}}}), flush=True)
+    elif m in ("thread/start", "thread/resume"):
+        params = obj.get("params", {})
+        if params.get("threadId"):
+            tid = params["threadId"]
+        sandbox = params.get("sandbox", sandbox)
+        approval = params.get("approvalPolicy", approval)
+        model = params.get("model", model)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": tid}}}), flush=True)
+    elif m == "turn/start":
+        params = obj.get("params", {})
+        parts = params.get("input", [])
+        prompt = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict))
+        last_line = [l for l in prompt.splitlines() if l.strip()][-1] if prompt.strip() else ""
+        turn_id = "turn-" + str(uuid.uuid4())[:8]
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": turn_id}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/started", "params": {"turn": {"id": turn_id}}}), flush=True)
+        perm_res = ""
+        if "NEED_PERM" in last_line and approval == "on-request":
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "item/commandExecution/requestApproval",
+                "params": {"command": "cargo check", "reason": "Verify crate"}
+            }), flush=True)
+            resp_line = sys.stdin.readline()
+            if resp_line:
+                resp = json.loads(resp_line)
+                perm_res = " perm=" + resp.get("result", {}).get("decision", "none")
+        mtag = f":{model}" if model else ""
+        reply = f"codex[{sandbox}:{approval}{mtag}]{perm_res} heard: {last_line}"
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/reasoning/summaryTextDelta", "params": {"delta": "Reviewing workspace state."}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/started", "params": {"item": {"id": "ci-1", "type": "commandExecution", "command": "cargo check", "status": "inProgress"}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"id": "ci-1", "type": "commandExecution", "command": "cargo check", "status": "completed", "exitCode": 0, "aggregatedOutput": "ok"}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": reply}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"modelContextWindow": 200000, "last": {"inputTokens": 4000, "outputTokens": 55, "cachedInputTokens": 1000, "reasoningOutputTokens": 12, "totalTokens": 5055}, "total": {"inputTokens": 4000, "outputTokens": 55, "cachedInputTokens": 1000, "reasoningOutputTokens": 12}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": turn_id, "status": "completed", "durationMs": 600}}}), flush=True)
+    elif rid is not None:
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+PY
+chmod +x "$WORK/bin/fake-claude" "$WORK/bin/fake-agy" "$WORK/bin/fake-codex"
 # Members added at runtime (`/add worker claude`) fall back to the default
-# `claude`/`agy` commands; shadow those on PATH so no real CLI (and no real
-# API spend or repo edits) is ever reached.
+# `claude`/`agy`/`codex` commands; shadow those on PATH so no real CLI (and no
+# real API spend or repo edits) is ever reached.
 ln -s fake-claude "$WORK/bin/claude"
 ln -s fake-agy "$WORK/bin/agy"
+ln -s fake-codex "$WORK/bin/codex"
 
 cat > "$WORK/cfg/tangent/config.toml" <<EOF
 [channel]
@@ -266,6 +321,10 @@ command = ["$WORK/bin/fake-claude"]
 [channel.members.agy]
 kind = "gemini"
 command = ["$WORK/bin/fake-agy"]
+
+[channel.members.chatgpt]
+kind = "chatgpt"
+command = ["$WORK/bin/fake-codex"]
 EOF
 
 start() {
@@ -294,12 +353,14 @@ key() { T send-keys -t s "$@"; sleep 0.6; }
 start ""
 expect "claude ✎" "channel starts with claude as writer"
 expect "agy" "channel starts with agy active"
+expect "chatgpt" "channel starts with chatgpt active"
 expect "→ claude >" "input prompt shows default target"
 
 key '@'
 expect "@ mention" "typing @ opens mention help popup"
 expect "@claude" "mention popup lists @claude"
 expect "@agy" "mention popup lists @agy"
+expect "@chatgpt" "mention popup lists @chatgpt"
 expect "@all" "mention popup lists @all"
 key Escape
 key C-u
@@ -395,6 +456,18 @@ expect "agy[accept-edits:flash] perm=allow saw_claude=False heard: [you]: run au
 
 key '/permissions accept-edits' Enter
 expect "Writer permissions: accept-edits" "/permissions restores accept-edits policy"
+
+key '@chatgpt inspect codex' Enter
+expect "codex[read-only:never] heard: [you]: @chatgpt inspect codex" "chatgpt runs read-only with approvalPolicy=never"
+expect "55 out" "chatgpt turn usage stats render in header"
+
+key '/writer chatgpt' Enter
+expect "Write baton handed to chatgpt" "/writer hands write baton to chatgpt"
+key '@chatgpt run check NEED_PERM' Enter
+expect "Do you want to proceed?" "chatgpt inline permission selector appears when holding baton"
+expect "Bash(cargo check)" "chatgpt inline selector shows requested command"
+key Enter
+expect "codex[workspace-write:on-request] perm=accept heard: [you]: @chatgpt run check NEED_PERM" "confirming unblocks chatgpt writer turn"
 
 key '/add worker claude --model sonnet' Enter
 expect "Added @worker" "/add activates a 3rd worker agent"
