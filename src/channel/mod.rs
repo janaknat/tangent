@@ -84,7 +84,6 @@ const RECENT_DONE_FOR: Duration = Duration::from_secs(10);
 
 pub struct Options {
     pub resume: Option<String>,
-    pub continue_latest: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,19 +330,6 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
             let active = all_open.remove(active_idx);
             loaded_bg = all_open;
             active
-        }
-    } else if opts.continue_latest {
-        match store.as_ref().and_then(|s| s.latest().ok().flatten()) {
-            Some(id) => {
-                let mut ch = store.as_ref().unwrap().load(&id)?;
-                ch.sync_installed_defaults(&cfg.channel);
-                ch
-            }
-            None => {
-                let mut fresh = ChannelState::from_config(&cfg.channel);
-                pruned_seats = fresh.prune_missing_clis();
-                fresh
-            }
         }
     } else {
         let mut fresh = ChannelState::from_config(&cfg.channel);

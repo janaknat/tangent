@@ -7,16 +7,17 @@ use config::Config;
 use std::path::PathBuf;
 
 const USAGE: &str = "\
-tangent: Slack-style multi-agent channel for coding agents
+tangent: A Rust TUI for working with multiple agents in channels
 
 USAGE
-  tangent [-c | --resume ID] [--writer NAME] [--default TARGET]
-      Open the Slack-like multi-agent channel (you + Claude + Gemini) with
-      @mention routing, forked side threads, and single-writer safety.
+  tangent [--resume ID]
+      Open tangent, restoring your open channels and agent sessions (or
+      starting a fresh channel on first run). Pass --resume ID to open a
+      specific saved or archived channel directly.
 
   tangent read-thread [--channel ID] N
-      Print side thread #N of a channel (the one named by --channel, else
-      $TANGENT_CHANNEL, else the most recent). N may be any message in it.
+      Print side thread #N of a channel (used by agents via $TANGENT_CHANNEL
+      when a cross-posted message references a side thread).
 
   tangent --help | --version
 
@@ -77,11 +78,8 @@ fn dispatch(args: &[String]) -> Result<i32> {
 }
 
 fn run_channel(args: &[String]) -> Result<i32> {
-    let mut cfg = Config::load_default_paths()?;
-    let mut opts = channel::Options {
-        resume: None,
-        continue_latest: false,
-    };
+    let cfg = Config::load_default_paths()?;
+    let mut opts = channel::Options { resume: None };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -91,24 +89,6 @@ fn run_channel(args: &[String]) -> Result<i32> {
                         .cloned()
                         .ok_or_else(|| anyhow!("--resume needs a channel ID"))?,
                 );
-                i += 2;
-            }
-            "-c" | "--continue" => {
-                opts.continue_latest = true;
-                i += 1;
-            }
-            "--writer" => {
-                cfg.channel.writer = args
-                    .get(i + 1)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("--writer needs a member name"))?;
-                i += 2;
-            }
-            "--default" => {
-                cfg.channel.default = args
-                    .get(i + 1)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("--default needs a target"))?;
                 i += 2;
             }
             other => bail!("unknown argument `{other}` (see `tangent --help`)"),

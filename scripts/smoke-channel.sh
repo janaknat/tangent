@@ -490,9 +490,9 @@ expect "Auto-handoff limit → 5 hops" "/hops updates auto-handoff limit live"
 key 'C-q'
 sleep 0.6
 
-start "-c"
-expect "worker ✎" "tangent -c restores added member and writer"
-expect "Auto-handoff limit → 5 hops" "tangent -c resumes previous channel history"
+start ""
+expect "worker ✎" "restarting tangent restores added member and writer"
+expect "Auto-handoff limit → 5 hops" "restarting tangent resumes previous channel history"
 key 'C-q'
 sleep 0.5
 exit $fail

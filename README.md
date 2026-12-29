@@ -28,20 +28,14 @@ cargo install --path .
 ## Use
 
 ```sh
-tangent                      # open a channel with every installed default agent
-tangent -c                   # resume the most recent channel and its agent sessions
-tangent --resume <id>        # resume a specific channel by ID
-tangent --writer gemini      # start with Gemini holding the write baton
-tangent --default all        # route unmentioned messages to all agents
-tangent read-thread N        # print side thread #N of the current channel
+tangent                      # open tangent (automatically restores open channels & sessions)
+tangent --resume <id>        # open a specific saved or archived channel by ID
 ```
 
-A message posted to main from a side thread shows `thread #N` in its header,
-and agents see it tagged `from side thread #N`. Like Slack's "Also send to
-channel", it carries no thread history. In the UI, click the message or type
-`/thread N` to open the thread. Agents are told to run `tangent read-thread N`
-when the message refers to something only the thread has. Each agent turn
-sets `TANGENT_CHANNEL`, so the command reads the right channel.
+Everything else — switching the writer (`/writer`), default routing
+(`/default`), models (`/model`), permissions (`Shift-Tab` / `/permissions`),
+and opening parallel channels (`/new`) — is handled inside the TUI or in
+`config.toml`.
 
 ## Features
 
@@ -77,6 +71,7 @@ sets `TANGENT_CHANNEL`, so the command reads the right channel.
   `C-\ Enter` in main) to open a side-by-side read-only thread on that message, with its
   own `[ ] Send to main channel also` checkbox (`<< <text>` / `Ctrl-S` / `Ctrl+Enter` /
   `C-\ Enter`), `/post` (`C-\ p`) to post the thread's outcome back to main, `/threads` (`Ctrl-L` / `C-\ l`) to list threads, and top-right `x` close button.
+  Cross-posted messages keep main's context lean (tagged `from side thread #N` without dumping the whole thread); each agent turn gets `TANGENT_CHANNEL` so agents can run `tangent read-thread N` automatically if they need the full thread transcript.
 
 Type `/help` (or `C-\ ?`) in tangent for the full list of commands and keys.
 
