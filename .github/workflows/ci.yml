@@ -67,6 +67,11 @@ jobs:
           bash scripts/render-homebrew-formula.sh "$TAG" "$STAGE/SHA256SUMS.txt" > "$STAGE/Formula/tangent.rb"
           ruby -c "$STAGE/Formula/tangent.rb"
           sed -i '' "s|https://github.com/janaknat/tangent/releases/download/${TAG}/|file://${STAGE}/|g" "$STAGE/Formula/tangent.rb"
-          brew install --formula "$STAGE/Formula/tangent.rb"
-          brew test "$STAGE/Formula/tangent.rb"
+          brew tap-new --no-git janaknat/local-test
+          TAP_DIR="$(brew --repository)/Library/Taps/janaknat/homebrew-local-test"
+          mkdir -p "$TAP_DIR/Formula"
+          cp "$STAGE/Formula/tangent.rb" "$TAP_DIR/Formula/tangent.rb"
+          brew install janaknat/local-test/tangent
+          brew test janaknat/local-test/tangent
           brew uninstall tangent
+          brew untap janaknat/local-test
