@@ -41,9 +41,17 @@ fi
 
 PASS_FILE="$(mktemp)"
 REL_TMP="$(mktemp)"
-trap 'rm -f "$PASS_FILE" "$REL_TMP"' EXIT
+GPG_WRAPPER="$(mktemp)"
+trap 'rm -f "$PASS_FILE" "$REL_TMP" "$GPG_WRAPPER"' EXIT
 chmod 600 "$PASS_FILE"
 printf '%s' "${GPG_PASSPHRASE:-}" > "$PASS_FILE"
+
+GPG_BIN="$(command -v gpg)"
+cat > "$GPG_WRAPPER" <<EOF
+#!/usr/bin/env bash
+exec "${GPG_BIN}" --batch --yes --pinentry-mode loopback --passphrase-file "${PASS_FILE}" "\$@"
+EOF
+chmod 700 "$GPG_WRAPPER"
 
 gpg_sign() {
     gpg --batch --yes --pinentry-mode loopback \
@@ -108,7 +116,6 @@ done
 )
 
 # --- RPM repository ---
-GPG_BIN="$(command -v gpg)"
 GPG_HOME_DIR="${GNUPGHOME:-$HOME/.gnupg}"
 
 for rpm_src in "${RPMS[@]}"; do
@@ -127,8 +134,7 @@ for rpm_src in "${RPMS[@]}"; do
         --define "%_gpg_path ${GPG_HOME_DIR}" \
         --define "%_gpg_name ${KEY_ID}" \
         --define "%_gpg_digest_algo sha256" \
-        --define "%__gpg ${GPG_BIN}" \
-        --define "%__gpg_sign_cmd %{__gpg} --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file ${PASS_FILE} --no-secmem-warning -u \"%{_gpg_name}\" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}" \
+        --define "%__gpg ${GPG_WRAPPER}" \
         --addsign "$dst"
 done
 
