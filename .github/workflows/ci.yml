@@ -28,6 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: ${{ runner.os == 'Linux' && 'x86_64-unknown-linux-musl' || '' }}
       - uses: Swatinem/rust-cache@v2
       - name: Format
         if: runner.os == 'Linux'
@@ -36,9 +37,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
-      - name: Install tmux (Linux)
+      - name: Install Linux test & packaging tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y tmux python3
+        run: sudo apt-get update && sudo apt-get install -y tmux python3 dpkg-dev apt-utils rpm createrepo-c gnupg
       - name: Install tmux (macOS)
         if: runner.os == 'macOS'
         run: brew install tmux
@@ -46,6 +47,85 @@ jobs:
         run: |
           cargo build --release
           bash scripts/smoke-channel.sh
+      - name: Verify static musl & signed APT/RPM repo (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          BIN="target/x86_64-unknown-linux-musl/release/tangent"
+          file "$BIN"
+          file "$BIN" | grep -q "statically linked"
+          VER=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          "$BIN" --version | grep -q "$VER"
+
+          STAGE="$(mktemp -d /tmp/tg-repo.XXXXXX)"
+          chmod 755 "$STAGE"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/pkgs" "$STAGE/deb/DEBIAN" "$STAGE/deb/usr/bin" "$STAGE/rpmbuild"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+
+          # Build a test .deb containing the static musl binary.
+          install -m 755 "$BIN" "$STAGE/deb/usr/bin/tangent"
+          cat > "$STAGE/deb/DEBIAN/control" <<EOF
+          Package: tangent
+          Version: ${VER}-1
+          Architecture: amd64
+          Maintainer: Tangent CI <ci@example.com>
+          Description: Tangent test package
+          EOF
+          dpkg-deb --root-owner-group --build "$STAGE/deb" "$STAGE/pkgs/tangent_${VER}-1_amd64.deb"
+
+          # Build a test .rpm containing the static musl binary.
+          cat > "$STAGE/rpmbuild/SPECS/tangent.spec" <<EOF
+          Name: tangent
+          Version: ${VER}
+          Release: 1
+          Summary: Tangent test package
+          License: MIT OR Apache-2.0
+          AutoReqProv: no
+          %description
+          Tangent test package
+          %install
+          install -Dm755 ${PWD}/${BIN} %{buildroot}/usr/bin/tangent
+          %files
+          /usr/bin/tangent
+          EOF
+          rpmbuild --define "_topdir $STAGE/rpmbuild" -bb "$STAGE/rpmbuild/SPECS/tangent.spec"
+          cp "$STAGE/rpmbuild/RPMS/x86_64/"*.rpm "$STAGE/pkgs/"
+
+          # Generate an ephemeral passphrase-protected GPG key and build the repo.
+          export GNUPGHOME="$STAGE/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          export GPG_PASSPHRASE="ci-test-passphrase"
+          gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --quick-generate-key "Tangent CI <ci@example.com>" rsa3072 sign never
+
+          bash scripts/build-pkg-repo.sh "$STAGE/pkgs" "$STAGE/site"
+          chmod -R a+rX "$STAGE/site"
+
+          # Verify real signed APT install.
+          gpg --dearmor -o "$STAGE/tangent.gpg" "$STAGE/site/gpg.asc"
+          chmod 644 "$STAGE/tangent.gpg"
+          echo "deb [signed-by=$STAGE/tangent.gpg] file://$STAGE/site/apt stable main" > "$STAGE/tangent.list"
+          chmod 644 "$STAGE/tangent.list"
+          sudo apt-get update \
+            -o "Dir::Etc::sourcelist=$STAGE/tangent.list" \
+            -o "Dir::Etc::sourceparts=-" \
+            -o "APT::Get::List-Cleanup=0"
+          sudo apt-get install -y \
+            -o "Dir::Etc::sourcelist=$STAGE/tangent.list" \
+            -o "Dir::Etc::sourceparts=-" \
+            tangent
+          /usr/bin/tangent --version | grep -q "$VER"
+          sudo apt-get remove -y tangent
+
+          # Verify real signed RPM package & repodata signatures.
+          mkdir -p "$STAGE/rpmdb"
+          rpm --dbpath "$STAGE/rpmdb" --initdb
+          rpm --dbpath "$STAGE/rpmdb" --import "$STAGE/site/gpg.asc"
+          rpm --dbpath "$STAGE/rpmdb" --checksig "$STAGE/site/rpm/x86_64/"*.rpm | grep -q "digests signatures OK"
+          gpg --verify "$STAGE/site/rpm/x86_64/repodata/repomd.xml.asc" "$STAGE/site/rpm/x86_64/repodata/repomd.xml"
+          grep -q 'baseurl=https://janaknat.github.io/tangent/rpm/\$basearch' "$STAGE/site/rpm/tangent.repo"
+          test -s "$STAGE/site/index.html"
       - name: Verify Homebrew formula (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -61,8 +141,8 @@ jobs:
           cat > "$STAGE/SHA256SUMS.txt" <<EOF
           ${SHA}  tangent-${TAG}-aarch64-apple-darwin.tar.gz
           ${SHA}  tangent-${TAG}-x86_64-apple-darwin.tar.gz
-          ${SHA}  tangent-${TAG}-aarch64-unknown-linux-gnu.tar.gz
-          ${SHA}  tangent-${TAG}-x86_64-unknown-linux-gnu.tar.gz
+          ${SHA}  tangent-${TAG}-aarch64-unknown-linux-musl.tar.gz
+          ${SHA}  tangent-${TAG}-x86_64-unknown-linux-musl.tar.gz
           EOF
           bash scripts/render-homebrew-formula.sh "$TAG" "$STAGE/SHA256SUMS.txt" > "$STAGE/Formula/tangent.rb"
           ruby -c "$STAGE/Formula/tangent.rb"

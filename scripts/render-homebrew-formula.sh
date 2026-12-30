@@ -25,8 +25,8 @@ sha_for() {
 
 SHA_MAC_ARM=$(sha_for "tangent-${TAG}-aarch64-apple-darwin.tar.gz")
 SHA_MAC_X64=$(sha_for "tangent-${TAG}-x86_64-apple-darwin.tar.gz")
-SHA_LIN_ARM=$(sha_for "tangent-${TAG}-aarch64-unknown-linux-gnu.tar.gz")
-SHA_LIN_X64=$(sha_for "tangent-${TAG}-x86_64-unknown-linux-gnu.tar.gz")
+SHA_LIN_ARM=$(sha_for "tangent-${TAG}-aarch64-unknown-linux-musl.tar.gz")
+SHA_LIN_X64=$(sha_for "tangent-${TAG}-x86_64-unknown-linux-musl.tar.gz")
 
 cat <<EOF
 class Tangent < Formula
@@ -48,11 +48,11 @@ class Tangent < Formula
 
   on_linux do
     on_arm do
-      url "https://github.com/${REPO}/releases/download/${TAG}/tangent-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/${REPO}/releases/download/${TAG}/tangent-${TAG}-aarch64-unknown-linux-musl.tar.gz"
       sha256 "${SHA_LIN_ARM}"
     end
     on_intel do
-      url "https://github.com/${REPO}/releases/download/${TAG}/tangent-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/${REPO}/releases/download/${TAG}/tangent-${TAG}-x86_64-unknown-linux-musl.tar.gz"
       sha256 "${SHA_LIN_X64}"
     end
   end

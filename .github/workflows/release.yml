@@ -19,11 +19,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             deb_arch: amd64
             rpm_arch: x86_64
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             cross_linux_arm64: true
             deb_arch: arm64
@@ -48,8 +48,13 @@ jobs:
 
       - name: Build release binary
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --locked --target ${{ matrix.target }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            file "target/${{ matrix.target }}/release/tangent"
+            file "target/${{ matrix.target }}/release/tangent" | grep -q "statically linked"
+          fi
 
       - name: Package tarball
         shell: bash
@@ -140,3 +145,75 @@ jobs:
             git commit -m "tangent ${TAG}"
             git push origin main
           fi
+
+  pkg-repo:
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.build.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Build signed APT and RPM repository
+        id: build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "GPG_PRIVATE_KEY secret not configured; skipping APT/RPM Pages deployment."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils rpm createrepo-c gnupg
+
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+
+          mkdir -p pkgs
+          cp artifacts/*.deb artifacts/*.rpm pkgs/
+
+          # Include up to 4 recent prior releases in the repo pool if present.
+          for rel in $(gh release list -R "${{ github.repository }}" --exclude-drafts --exclude-pre-releases --limit 5 --json tagName --jq '.[].tagName'); do
+            if [ "$rel" = "${GITHUB_REF_NAME}" ]; then
+              continue
+            fi
+            gh release download "$rel" -R "${{ github.repository }}" -p '*.deb' -p '*.rpm' -D pkgs --skip-existing || true
+          done
+
+          BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}" \
+            TANGENT_REPO="${{ github.repository }}" \
+            bash scripts/build-pkg-repo.sh pkgs site
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Upload GitHub Pages artifact
+        if: steps.build.outputs.ready == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy-pages:
+    needs: pkg-repo
+    if: needs.pkg-repo.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy APT and RPM repository to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

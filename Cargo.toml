@@ -32,7 +32,7 @@ extended-description = """\
 A Slack-style terminal channel where you and multiple coding agents \
 (Claude Code, Gemini, and ChatGPT) collaborate in one shared timeline \
 with single-writer edit safety, side threads, and native detach/reattach."""
-depends = "libc6"
+depends = ""
 section = "devel"
 priority = "optional"
 assets = [
