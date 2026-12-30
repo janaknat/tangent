@@ -16,16 +16,39 @@ Status: early release; expect rough edges.
 
 ## Install
 
-Download a prebuilt tarball, `.deb`, or `.rpm` from
-[GitHub Releases](https://github.com/janaknat/tangent/releases), or build from
-source with Cargo.
-
 Needs whichever agent CLIs you want on `PATH`: Claude Code (`claude`),
 Antigravity (`agy`), and/or Codex (`codex`). Missing CLIs are skipped
 automatically so single-CLI or two-CLI setups work out of the box.
 
+### Homebrew (macOS & Linux)
+
 ```sh
-cargo install --path .
+brew install janaknat/tap/tangent
+```
+
+### Debian / Ubuntu (APT)
+
+```sh
+curl -fsSL https://janaknat.github.io/tangent/gpg.asc | sudo gpg --dearmor -o /usr/share/keyrings/tangent.gpg
+echo "deb [signed-by=/usr/share/keyrings/tangent.gpg] https://janaknat.github.io/tangent/apt stable main" | sudo tee /etc/apt/sources.list.d/tangent.list
+sudo apt update && sudo apt install tangent
+```
+
+### Fedora / RHEL / Rocky / Alma (DNF)
+
+```sh
+sudo curl -fsSL https://janaknat.github.io/tangent/rpm/tangent.repo -o /etc/yum.repos.d/tangent.repo
+sudo dnf install tangent
+```
+
+### Prebuilt binaries & Cargo
+
+Static Linux (`musl`) and macOS tarballs, `.deb`, and `.rpm` packages are also
+published on [GitHub Releases](https://github.com/janaknat/tangent/releases).
+To build from source with Cargo:
+
+```sh
+cargo install --locked --git https://github.com/janaknat/tangent
 ```
 
 ## Use
@@ -165,11 +188,6 @@ cargo build --release && scripts/smoke-channel.sh
 The smoke script uses its own tmux socket, temp directories and tiny fake
 agent scripts, so it touches neither your tmux sessions, your channel state nor
 any account.
-
-## Next steps
-
-- **Packaging:** `dist` release builds and installers, a Homebrew tap,
-  `cargo binstall`.
 
 ## License
 

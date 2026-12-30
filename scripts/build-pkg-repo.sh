@@ -166,8 +166,22 @@ cat > "$OUT_DIR/index.html" <<EOF
   <style>
     :root { color-scheme: light dark; }
     body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 2.5rem auto; padding: 0 1.25rem; line-height: 1.55; }
-    pre { overflow-x: auto; padding: 0.85rem 1rem; border-radius: 6px; background: rgba(127, 127, 127, 0.14); }
+    .code-box { position: relative; margin: 0.75rem 0 1.25rem; }
+    pre { overflow-x: auto; margin: 0; padding: 0.85rem 3rem 0.85rem 1rem; border-radius: 6px; background: rgba(127, 127, 127, 0.14); }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+    .copy-btn {
+      position: absolute; top: 0.45rem; right: 0.45rem;
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 2rem; height: 2rem; padding: 0;
+      border: 1px solid rgba(127, 127, 127, 0.3); border-radius: 5px;
+      background: rgba(127, 127, 127, 0.12); color: inherit; cursor: pointer;
+      opacity: 0.75; transition: opacity 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .copy-btn:hover, .copy-btn:focus-visible { opacity: 1; border-color: rgba(127, 127, 127, 0.6); }
+    .copy-btn.copied { opacity: 1; color: #22c55e; border-color: #22c55e; }
+    .copy-btn .icon-check { display: none; }
+    .copy-btn.copied .icon-copy { display: none; }
+    .copy-btn.copied .icon-check { display: block; }
     h1 { margin-bottom: 0.25rem; }
     .sub { opacity: 0.75; margin-top: 0; }
   </style>
@@ -177,18 +191,73 @@ cat > "$OUT_DIR/index.html" <<EOF
   <p class="sub">Official APT &amp; RPM package repository for <a href="https://github.com/${REPO}">${REPO}</a>.</p>
 
   <h2>Debian / Ubuntu (APT)</h2>
-  <pre><code>curl -fsSL ${BASE_URL}/gpg.asc | sudo gpg --dearmor -o /usr/share/keyrings/tangent.gpg
+  <div class="code-box">
+    <pre><code>curl -fsSL ${BASE_URL}/gpg.asc | sudo gpg --dearmor -o /usr/share/keyrings/tangent.gpg
 echo "deb [signed-by=/usr/share/keyrings/tangent.gpg] ${BASE_URL}/apt stable main" | sudo tee /etc/apt/sources.list.d/tangent.list
 sudo apt update &amp;&amp; sudo apt install tangent</code></pre>
+    <button type="button" class="copy-btn" aria-label="Copy APT install commands" title="Copy">
+      <svg class="icon-copy" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+      <svg class="icon-check" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>
+    </button>
+  </div>
 
   <h2>Fedora / RHEL / Rocky / Alma (DNF)</h2>
-  <pre><code>sudo curl -fsSL ${BASE_URL}/rpm/tangent.repo -o /etc/yum.repos.d/tangent.repo
+  <div class="code-box">
+    <pre><code>sudo curl -fsSL ${BASE_URL}/rpm/tangent.repo -o /etc/yum.repos.d/tangent.repo
 sudo dnf install tangent</code></pre>
+    <button type="button" class="copy-btn" aria-label="Copy DNF install commands" title="Copy">
+      <svg class="icon-copy" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+      <svg class="icon-check" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>
+    </button>
+  </div>
 
   <h2>macOS / Linux (Homebrew)</h2>
-  <pre><code>brew install janaknat/tap/tangent</code></pre>
+  <div class="code-box">
+    <pre><code>brew install janaknat/tap/tangent</code></pre>
+    <button type="button" class="copy-btn" aria-label="Copy Homebrew install command" title="Copy">
+      <svg class="icon-copy" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+      <svg class="icon-check" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>
+    </button>
+  </div>
+
+  <h2>From source (Cargo)</h2>
+  <div class="code-box">
+    <pre><code>cargo install --locked --git https://github.com/${REPO}</code></pre>
+    <button type="button" class="copy-btn" aria-label="Copy Cargo install command" title="Copy">
+      <svg class="icon-copy" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+      <svg class="icon-check" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>
+    </button>
+  </div>
 
   <p>Public GPG key: <a href="${BASE_URL}/gpg.asc"><code>gpg.asc</code></a> · RPM repo file: <a href="${BASE_URL}/rpm/tangent.repo"><code>rpm/tangent.repo</code></a></p>
+
+  <script>
+    document.querySelectorAll('.copy-btn').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var code = btn.parentElement.querySelector('code').textContent;
+        var done = function () {
+          btn.classList.add('copied');
+          btn.setAttribute('title', 'Copied!');
+          clearTimeout(btn._t);
+          btn._t = setTimeout(function () {
+            btn.classList.remove('copied');
+            btn.setAttribute('title', 'Copy');
+          }, 1500);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(code).then(done);
+        } else {
+          var ta = document.createElement('textarea');
+          ta.value = code;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          done();
+        }
+      });
+    });
+  </script>
 </body>
 </html>
 EOF
