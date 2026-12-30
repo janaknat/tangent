@@ -53,7 +53,7 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }}
           if [ "${{ runner.os }}" = "Linux" ]; then
             file "target/${{ matrix.target }}/release/tangent"
-            file "target/${{ matrix.target }}/release/tangent" | grep -q "statically linked"
+            file "target/${{ matrix.target }}/release/tangent" | grep -qE "statically linked|static-pie linked"
           fi
 
       - name: Package tarball

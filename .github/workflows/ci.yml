@@ -54,7 +54,7 @@ jobs:
           cargo build --release --locked --target x86_64-unknown-linux-musl
           BIN="target/x86_64-unknown-linux-musl/release/tangent"
           file "$BIN"
-          file "$BIN" | grep -q "statically linked"
+          file "$BIN" | grep -qE "statically linked|static-pie linked"
           VER=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
           "$BIN" --version | grep -q "$VER"
 
