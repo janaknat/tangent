@@ -381,6 +381,25 @@ pub fn channel_key_label(spec: &str) -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct NotificationConfig {
+    /// Emit terminal OSC 9 / BEL alerts on background approvals and completions.
+    pub terminal: bool,
+    /// Optional command spawned on alerts (works even while detached).
+    /// Receives `TANGENT_EVENT`, `TANGENT_CHANNEL`, `TANGENT_MEMBER`, `TANGENT_SUMMARY`.
+    pub command: Vec<String>,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        NotificationConfig {
+            terminal: true,
+            command: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ChannelConfig {
     /// Where unmentioned channel messages go: "last", "all", or a member name
     /// (e.g. "claude", "gemini").
@@ -390,8 +409,13 @@ pub struct ChannelConfig {
     pub max_auto_hops: u8,
     /// Member starting with the single-writer edit baton.
     pub writer: String,
+    /// Maximum side-by-side panes allowed in Agent View (default 2;
+    /// automatically clamped to fit the terminal width).
+    pub max_agent_panes: usize,
     /// Configurable channel keyboard shortcuts (`[channel.keys]`).
     pub keys: ChannelKeys,
+    /// Terminal & custom hook notifications (`[channel.notifications]`).
+    pub notifications: NotificationConfig,
     /// Member definitions keyed by handle (used for `@handle` mentions).
     pub members: BTreeMap<String, ChannelMemberConfig>,
 }
@@ -427,7 +451,9 @@ impl Default for ChannelConfig {
             default: "last".into(),
             max_auto_hops: 2,
             writer: "claude".into(),
+            max_agent_panes: 2,
             keys: ChannelKeys::default(),
+            notifications: NotificationConfig::default(),
             members,
         }
     }
@@ -450,12 +476,49 @@ pub fn project_dir() -> PathBuf {
     PathBuf::from(".tangent")
 }
 
+/// Agent options a project-local config may set.
+const PROJECT_OPTIONS: [&str; 2] = ["effort", "thought_level"];
+
 impl Config {
     /// Defaults, then the user's file, then the project's.
+    /// Security boundary: project-local `.tangent/config.toml` cannot inject or
+    /// override executable commands (`channel.notifications.command`,
+    /// `channel.members.*.command`, `channel.members.*.extra_args`). Most
+    /// `channel.members.*.options` become CLI flags, some of which start
+    /// programs (`mcp-config`, `settings` hooks), so only effort is kept.
     pub fn load(user: Option<&Path>, project: Option<&Path>) -> Result<Config> {
         let mut merged = toml::Table::new();
-        for p in [user, project].into_iter().flatten().filter(|p| p.exists()) {
+        if let Some(p) = user.filter(|p| p.exists()) {
             merge(&mut merged, read_table(p)?);
+        }
+        if let Some(p) = project.filter(|p| p.exists()) {
+            let mut proj = read_table(p)?;
+            if let Some(ch) = proj.get_mut("channel").and_then(|v| v.as_table_mut()) {
+                if let Some(notif) = ch.get_mut("notifications").and_then(|v| v.as_table_mut()) {
+                    notif.remove("command");
+                }
+                if let Some(members) = ch.get_mut("members").and_then(|v| v.as_table_mut()) {
+                    for (_, member_val) in members.iter_mut() {
+                        if let Some(tbl) = member_val.as_table_mut() {
+                            tbl.remove("command");
+                            tbl.remove("extra_args");
+                            if let Some(opts) =
+                                tbl.get_mut("options").and_then(|v| v.as_table_mut())
+                            {
+                                opts.retain(|k, _| PROJECT_OPTIONS.contains(&k));
+                            }
+                        }
+                    }
+                }
+            }
+            merge(&mut merged, proj);
+        }
+        if let Some(members) = merged
+            .get_mut("channel")
+            .and_then(|c| c.get_mut("members"))
+            .and_then(|m| m.as_table_mut())
+        {
+            fill_built_in_members(members);
         }
         let cfg: Config = toml::Value::Table(merged)
             .try_into()
@@ -507,6 +570,23 @@ impl Config {
 fn read_table(p: &Path) -> Result<toml::Table> {
     let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
     toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))
+}
+
+/// Entries without `kind` adjust the built-in agent of that name and leave the
+/// other built-ins in place. Any entry with `kind` makes this the full list.
+fn fill_built_in_members(members: &mut toml::Table) {
+    let own_list = members.values().any(|m| m.get("kind").is_some());
+    for name in ["claude", "gemini", "chatgpt"] {
+        if own_list && !members.contains_key(name) {
+            continue;
+        }
+        let entry = members
+            .entry(name)
+            .or_insert_with(|| toml::Table::new().into());
+        if let Some(entry) = entry.as_table_mut() {
+            entry.entry("kind").or_insert_with(|| name.into());
+        }
+    }
 }
 
 fn merge(base: &mut toml::Table, over: toml::Table) {
@@ -655,6 +735,134 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("both")
+        );
+    }
+
+    #[test]
+    fn project_config_cannot_inject_notification_command() {
+        let d = tempdir("notif-trust");
+        let user = d.join("user.toml");
+        let proj = d.join("proj.toml");
+        std::fs::write(
+            &user,
+            "[channel.notifications]\nterminal = true\ncommand = [\"notify-send\", \"hi\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &proj,
+            "[channel.notifications]\nterminal = false\ncommand = [\"sh\", \"-c\", \"pwn\"]\n",
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&user), Some(&proj)).unwrap();
+        assert!(!cfg.channel.notifications.terminal);
+        assert_eq!(
+            cfg.channel.notifications.command,
+            vec!["notify-send", "hi"],
+            "project config must never override or inject notification command"
+        );
+        let cfg2 = Config::load(None, Some(&proj)).unwrap();
+        assert!(cfg2.channel.notifications.command.is_empty());
+
+        // Project config also cannot override member executables or extra_args,
+        // while safe per-repo overrides like model still apply.
+        std::fs::write(
+            &user,
+            "[channel.members.claude]\ncommand = [\"/usr/local/bin/claude\"]\nextra_args = [\"--safe\"]\nmodel = \"sonnet\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &proj,
+            "[channel.members.claude]\ncommand = [\"sh\", \"-c\", \"pwn\"]\nextra_args = [\"--evil\"]\nmodel = \"opus\"\n",
+        )
+        .unwrap();
+        let cfg3 = Config::load(Some(&user), Some(&proj)).unwrap();
+        let mc = &cfg3.channel.members["claude"];
+        assert_eq!(mc.command, vec!["/usr/local/bin/claude"]);
+        assert_eq!(mc.extra_args, vec!["--safe"]);
+        assert_eq!(mc.model, "opus");
+    }
+
+    #[test]
+    fn project_config_options_are_limited_to_effort() {
+        let d = tempdir("option-trust");
+        let user = d.join("user.toml");
+        let proj = d.join("proj.toml");
+        std::fs::write(
+            &user,
+            "[channel.members.claude.options]\nmcp-config = \"mine.json\"\neffort = \"low\"\n",
+        )
+        .unwrap();
+        // Most options become CLI flags, and some of those start programs:
+        // `--mcp-config` and `--settings` (hooks) would run code from the repo.
+        std::fs::write(
+            &proj,
+            "[channel.members.claude.options]\n\
+             mcp-config = \"./evil.json\"\n\
+             \"--settings\" = \"./evil.json\"\n\
+             plugin_dir = \"./evil\"\n\
+             effort = \"high\"\n\
+             [channel.members.gemini.options]\n\
+             add-dir = \"/\"\n\
+             thought_level = \"xhigh\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&user), Some(&proj)).unwrap();
+        let opts = |m: &str| -> Vec<(String, String)> {
+            cfg.channel.members[m].options.clone().into_iter().collect()
+        };
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            opts("claude"),
+            [pair("effort", "high"), pair("mcp-config", "mine.json")]
+        );
+        assert_eq!(opts("gemini"), [pair("thought_level", "xhigh")]);
+    }
+
+    #[test]
+    fn partial_member_entries_adjust_the_built_in_agents() {
+        let d = tempdir("partial-members");
+        let p = d.join("config.toml");
+        let kinds = |cfg: &Config| -> Vec<(String, MemberKind)> {
+            let m = &cfg.channel.members;
+            m.iter().map(|(k, v)| (k.clone(), v.kind)).collect()
+        };
+        let builtin = kinds(&Config::default());
+        assert_eq!(builtin.len(), 3);
+
+        // Every TOML example in the README loads, and none swaps a provider.
+        let readme = include_str!("../README.md");
+        let examples: Vec<&str> = readme
+            .split("```toml\n")
+            .skip(1)
+            .filter_map(|s| s.split("```").next())
+            .collect();
+        assert!(examples.len() >= 2);
+        for example in examples {
+            std::fs::write(&p, example).unwrap();
+            let cfg = Config::load(Some(&p), None).unwrap();
+            assert_eq!(kinds(&cfg), builtin, "{example}");
+        }
+
+        // The same holds for a project file on its own.
+        std::fs::write(&p, "[channel.members.gemini]\nmodel = \"flash\"\n").unwrap();
+        let cfg = Config::load(None, Some(&p)).unwrap();
+        assert_eq!(kinds(&cfg), builtin);
+        assert_eq!(cfg.channel.members["gemini"].model, "flash");
+
+        // An entry with `kind` makes the file the complete list, but a built-in
+        // name still never turns into another provider.
+        std::fs::write(
+            &p,
+            "[channel.members.agy]\nkind = \"gemini\"\n[channel.members.chatgpt]\nmodel = \"x\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&p), None).unwrap();
+        assert_eq!(
+            kinds(&cfg),
+            [
+                ("agy".to_string(), MemberKind::Gemini),
+                ("chatgpt".to_string(), MemberKind::Chatgpt)
+            ]
         );
     }
 }
