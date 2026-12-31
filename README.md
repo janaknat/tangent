@@ -134,7 +134,7 @@ to stop it.
 | **Settings** | `/permissions` `/model <member> <model>` `/effort` `/opt <member>` |
 | **Turns** | `/steer <text>` `/stop [member\|all]` `/assign` `/review [focus]` |
 | **Messages** | `/copy [id] [code]` `/diff [base]` `/pin` `/pins` `/unpin` |
-| **Threads** | `/threads` `/thread <N>` `/post` |
+| **Threads** | `/threads [N]` `/post` |
 | **View** | `/view` `/trace` `/usage` `/doctor` `/help` |
 | **Session** | `/open <member>` `/dnd` `/detach` `/quit` |
 

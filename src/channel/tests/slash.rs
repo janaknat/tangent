@@ -44,7 +44,7 @@ fn slash_exit_closes_thread_or_channel_and_quit_exits_app() {
 }
 
 #[test]
-fn slash_thread_opens_a_thread_by_number() {
+fn slash_threads_opens_the_switcher_or_a_thread_by_number() {
     let mut app = app();
     let root = app
         .state
@@ -56,26 +56,47 @@ fn slash_thread_opens_a_thread_by_number() {
         .state
         .push_message("you", "", "no thread here", None, false, false);
 
-    app.run_slash(&format!("thread #{reply}"));
+    app.run_slash(&format!("threads #{reply}"));
     assert_eq!(app.open_thread, Some(root), "a reply opens its thread");
     assert_eq!(app.focus, Focus::Thread);
 
     app.open_thread = None;
     app.focus = Focus::Main;
+    // The singular spelling still works.
     app.run_slash(&format!("thread {root}"));
     assert_eq!(app.open_thread, Some(root));
 
     app.open_thread = None;
     for bad in [
-        format!("thread {lone}"),
-        "thread 999".into(),
-        "thread".into(),
-        "thread x".into(),
+        format!("threads {lone}"),
+        "threads 999".into(),
+        "threads x".into(),
     ] {
         app.run_slash(&bad);
         assert_eq!(app.open_thread, None, "{bad}");
         assert!(app.notice.is_some(), "{bad} explains itself");
     }
+
+    // Without a number it opens the switcher; after a space it offers threads.
+    app.focus = Focus::Main;
+    assert!(!app.thread_switcher.open);
+    app.run_slash("threads");
+    assert!(app.thread_switcher.open);
+    app.thread_switcher.close();
+    app.main_input.insert_str("/threads ");
+    let popup = app.slash_popup().expect("thread numbers");
+    assert_eq!(popup.items[0].insert, format!("/threads {root}"));
+}
+
+#[test]
+fn autocomplete_lists_each_command_once_and_aliases_still_run() {
+    let listed = |name: &str| SLASH_COMMANDS.iter().any(|c| c.name == name);
+    assert!(listed("trace") && listed("threads"));
+    assert!(!listed("tools") && !listed("thread"));
+
+    let mut app = app();
+    app.run_slash("tools on");
+    assert!(app.tools_expanded, "/tools is still an alias of /trace");
 }
 
 #[test]

@@ -1199,7 +1199,7 @@ impl ChannelState {
     }
 
     /// The side thread containing message `id` (its root or any reply), as
-    /// plain text for `tangent read-thread` and `/thread`.
+    /// plain text for `tangent read-thread`.
     pub fn thread_transcript(&self, id: u64) -> Result<String> {
         let root_id = self.thread_root_of(id)?;
         let root = self

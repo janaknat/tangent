@@ -442,19 +442,9 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
         takes_args: false,
     },
     SlashOption {
-        name: "tools",
-        desc: "toggle full thinking & tool trace (alias of /trace)",
-        takes_args: false,
-    },
-    SlashOption {
         name: "threads",
-        desc: "open searchable threads switcher (Ctrl-L / C-\\ l)",
+        desc: "open searchable threads switcher, or thread #N directly [N]",
         takes_args: false,
-    },
-    SlashOption {
-        name: "thread",
-        desc: "open side thread by number <N>",
-        takes_args: true,
     },
     SlashOption {
         name: "post",
@@ -1354,7 +1344,7 @@ fn slash_arg_popup(
             }
             (" /unpin — remove pinned decision ".into(), items)
         }
-        ("thread", []) => {
+        ("threads" | "thread", []) => {
             let items: Vec<SlashItem> = state
                 .threaded_roots()
                 .into_iter()
@@ -1373,7 +1363,7 @@ fn slash_arg_popup(
             if items.is_empty() {
                 return None;
             }
-            (" /thread — open side thread ".into(), items)
+            (" /threads — open side thread ".into(), items)
         }
         _ => return None,
     };

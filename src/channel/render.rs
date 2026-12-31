@@ -1061,7 +1061,9 @@ impl ChannelApp {
             Line::from(format!(
                 " {th_sw:<27} searchable threads switcher (j/k, / search)"
             )),
-            Line::from(" /thread N                   open thread #N (also any reply in it)"),
+            Line::from(
+                " /threads [N]                same, or open thread #N (any reply in it works)",
+            ),
             Line::from(format!(
                 " {pfx} p / /post{:<16} post thread's latest answer to main",
                 ""

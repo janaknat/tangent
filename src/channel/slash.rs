@@ -612,12 +612,12 @@ impl ChannelApp {
                 }
                 return;
             }
-            "threads" => {
-                self.thread_switcher.open_fresh();
-                return;
-            }
-            "thread" => {
+            "threads" | "thread" => {
                 let n = arg.trim_start_matches('#');
+                if n.is_empty() {
+                    self.thread_switcher.open_fresh();
+                    return;
+                }
                 match n.parse::<u64>() {
                     Ok(n) => match self.state.thread_root_of(n) {
                         Ok(root) => {
@@ -625,7 +625,7 @@ impl ChannelApp {
                         }
                         Err(e) => self.say(format!("{e:#}")),
                     },
-                    Err(_) => self.say("usage: /thread N (the N in “thread #N”)"),
+                    Err(_) => self.say("usage: /threads [N] (the N in “thread #N”)"),
                 }
                 return;
             }
@@ -660,7 +660,7 @@ impl ChannelApp {
                 return;
             }
             other => Err(anyhow::anyhow!(
-                "unknown command `/{other}` — try /add, /remove, /writer, /default, /hops, /steer, /stop, /permissions, /model, /opt, /effort, /tools, /open, /copy, /doctor, /thread, /help (or `//{other}` to send to the agent)"
+                "unknown command `/{other}` — try /add, /remove, /writer, /default, /hops, /steer, /stop, /permissions, /model, /opt, /effort, /trace, /open, /copy, /doctor, /threads, /help (or `//{other}` to send to the agent)"
             )),
         };
         match result {
