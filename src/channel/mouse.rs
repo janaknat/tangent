@@ -4,14 +4,85 @@ use super::*;
 
 impl ChannelApp {
     pub(super) fn on_mouse(&mut self, m: MouseEvent) {
-        if self.leave_prompt.is_some() {
+        if self.leave_prompt.is_some() || self.away_summary.is_some() {
             return;
         }
         let pos = Position::new(m.column, m.row);
         self.hover = Some(pos);
+        if self.help {
+            match m.kind {
+                MouseEventKind::ScrollUp => self.scroll_help(-3),
+                MouseEventKind::ScrollDown => self.scroll_help(3),
+                MouseEventKind::Down(MouseButton::Left) => self.close_help(),
+                _ => {}
+            }
+            return;
+        }
+        if self.mode_picker.is_some() {
+            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if let Some((_, policy)) = self
+                    .mode_picker_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .copied()
+                {
+                    self.select_permission_mode(policy);
+                } else {
+                    self.mode_picker = None;
+                }
+            }
+            return;
+        }
+        if self.target_picker.is_some() {
+            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if let Some((_, action)) = self
+                    .target_picker_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .cloned()
+                {
+                    self.apply_target_picker_action(action);
+                } else {
+                    self.target_picker = None;
+                }
+            }
+            return;
+        }
+        if let Some((pane_idx, _)) = self.pane_filter_picker {
+            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if let Some((_, filter)) = self
+                    .pane_filter_picker_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .cloned()
+                {
+                    self.set_agent_pane_filter(pane_idx, filter);
+                } else {
+                    self.pane_filter_picker = None;
+                }
+            }
+            return;
+        }
+        if self.msg_action_menu.is_some() {
+            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if let Some((_, action)) = self
+                    .msg_action_menu_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .cloned()
+                {
+                    self.apply_msg_action(action);
+                } else {
+                    self.msg_action_menu = None;
+                }
+            }
+            return;
+        }
         match m.kind {
             MouseEventKind::ScrollUp => {
-                if self.switcher.open {
+                if self.usage.open {
+                    self.usage.scroll = self.usage.scroll.saturating_sub(3);
+                } else if self.switcher.open {
                     self.switcher.sel = self.switcher.sel.saturating_sub(1);
                 } else if self.thread_switcher.open {
                     self.thread_switcher.sel = self.thread_switcher.sel.saturating_sub(1);
@@ -37,12 +108,24 @@ impl ChannelApp {
                     self.question_ui.manual_scroll = true;
                 } else if self.areas.thread_msgs.is_some_and(|r| r.contains(pos)) {
                     self.thread_scroll_up = self.thread_scroll_up.saturating_add(3);
+                } else if !self.agent_panes.is_empty() {
+                    if let Some(p) = self
+                        .agent_panes
+                        .iter_mut()
+                        .find(|p| p.msgs_rect.contains(pos) || p.header_rect.contains(pos))
+                    {
+                        p.scroll_up = p.scroll_up.saturating_add(3);
+                    } else if let Some(p) = self.agent_panes.get_mut(self.active_agent_pane) {
+                        p.scroll_up = p.scroll_up.saturating_add(3);
+                    }
                 } else {
                     self.main_scroll_up = self.main_scroll_up.saturating_add(3);
                 }
             }
             MouseEventKind::ScrollDown => {
-                if self.switcher.open {
+                if self.usage.open {
+                    self.usage.scroll = self.usage.scroll.saturating_add(3);
+                } else if self.switcher.open {
                     self.ensure_switcher_archived();
                     let last = self.switcher_candidates().len().saturating_sub(1);
                     self.switcher.sel = (self.switcher.sel + 1).min(last);
@@ -71,6 +154,16 @@ impl ChannelApp {
                     self.question_ui.manual_scroll = true;
                 } else if self.areas.thread_msgs.is_some_and(|r| r.contains(pos)) {
                     self.thread_scroll_up = self.thread_scroll_up.saturating_sub(3);
+                } else if !self.agent_panes.is_empty() {
+                    if let Some(p) = self
+                        .agent_panes
+                        .iter_mut()
+                        .find(|p| p.msgs_rect.contains(pos) || p.header_rect.contains(pos))
+                    {
+                        p.scroll_up = p.scroll_up.saturating_sub(3);
+                    } else if let Some(p) = self.agent_panes.get_mut(self.active_agent_pane) {
+                        p.scroll_up = p.scroll_up.saturating_sub(3);
+                    }
                 } else {
                     self.main_scroll_up = self.main_scroll_up.saturating_sub(3);
                 }
@@ -78,6 +171,10 @@ impl ChannelApp {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.effort.open {
                     self.on_click_effort(pos);
+                    return;
+                }
+                if self.usage.open {
+                    self.on_click_usage(pos);
                     return;
                 }
                 if self.switcher.open {
@@ -223,10 +320,6 @@ impl ChannelApp {
                     self.open_dispatch_modal();
                     return;
                 }
-                if self.sidebar_new_hit.is_some_and(|r| r.contains(pos)) {
-                    self.create_new_channel("");
-                    return;
-                }
                 if let Some((_, cid)) = self
                     .sidebar_chan_hits
                     .iter()
@@ -241,10 +334,72 @@ impl ChannelApp {
                     .iter()
                     .find(|(r, _)| r.contains(pos))
                 {
-                    self.open_thread = Some(root_id);
-                    self.focus = Focus::Thread;
-                    self.thread_scroll_up = 0;
+                    self.open_thread_pane(root_id);
                     return;
+                }
+                if self.main_jump_bottom_hit.is_some_and(|r| r.contains(pos)) {
+                    self.focus = Focus::Main;
+                    self.jump_to_latest(false);
+                    return;
+                }
+                if self.thread_jump_bottom_hit.is_some_and(|r| r.contains(pos)) {
+                    self.focus = Focus::Thread;
+                    self.jump_to_latest(true);
+                    return;
+                }
+                if let Some((_, name)) = self
+                    .header_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .cloned()
+                {
+                    self.header_flash = Some((name.clone(), Instant::now()));
+                    self.open_or_toggle_agent_pane(&name);
+                    return;
+                }
+                if !self.agent_panes.is_empty() {
+                    for idx in 0..self.agent_panes.len() {
+                        if self.agent_panes[idx]
+                            .close_hit
+                            .is_some_and(|r| r.contains(pos))
+                        {
+                            self.close_agent_pane(idx);
+                            return;
+                        }
+                        if self.agent_panes[idx]
+                            .filter_hit
+                            .is_some_and(|r| r.contains(pos))
+                        {
+                            self.active_agent_pane = idx;
+                            let choices = self.pane_filter_choices(idx);
+                            let sel = choices
+                                .iter()
+                                .position(|c| *c == self.agent_panes[idx].filter)
+                                .unwrap_or(0);
+                            self.mode_picker = None;
+                            self.target_picker = None;
+                            self.msg_action_menu = None;
+                            self.pane_filter_picker = Some((idx, sel));
+                            return;
+                        }
+                        if self.agent_panes[idx]
+                            .jump_bottom_hit
+                            .is_some_and(|r| r.contains(pos))
+                        {
+                            self.focus = Focus::Main;
+                            self.active_agent_pane = idx;
+                            self.jump_agent_pane_to_latest(idx);
+                            return;
+                        }
+                        if self.agent_panes[idx].header_rect.contains(pos) {
+                            self.focus = Focus::Main;
+                            self.active_agent_pane = idx;
+                            return;
+                        }
+                        if self.agent_panes[idx].msgs_rect.contains(pos) {
+                            self.active_agent_pane = idx;
+                        }
+                    }
                 }
                 if !self.perm_queue.is_empty() {
                     if self.perm_inspect_hit.is_some_and(|r| r.contains(pos)) {
@@ -323,9 +478,7 @@ impl ChannelApp {
                         .map(|(_, id)| *id);
                     self.thread_switcher.close();
                     if let Some(id) = hit {
-                        self.open_thread = Some(id);
-                        self.focus = Focus::Thread;
-                        self.thread_scroll_up = 0;
+                        self.open_thread_pane(id);
                     }
                     return;
                 }
@@ -341,16 +494,29 @@ impl ChannelApp {
                 {
                     return self.accept_mention(p.at, &opt.handle);
                 }
-                if let Some(&(_, maybe_root)) =
-                    self.live_strip_hits.iter().find(|(r, _)| r.contains(pos))
+                if self.prompt_target_hit.is_some_and(|r| r.contains(pos)) {
+                    self.focus = Focus::Main;
+                    self.open_target_picker();
+                    return;
+                }
+                if self.prompt_effort_hit.is_some_and(|r| r.contains(pos)) {
+                    self.mode_picker = None;
+                    self.target_picker = None;
+                    self.pane_filter_picker = None;
+                    self.msg_action_menu = None;
+                    self.open_effort_picker(None);
+                    return;
+                }
+                if let Some((_, maybe_root, name)) = self
+                    .live_strip_hits
+                    .iter()
+                    .find(|(r, ..)| r.contains(pos))
+                    .cloned()
                 {
                     if let Some(root_id) = maybe_root {
-                        self.open_thread = Some(root_id);
-                        self.focus = Focus::Thread;
-                        self.thread_scroll_up = 0;
+                        self.open_thread_pane(root_id);
                     } else {
-                        self.focus = Focus::Main;
-                        self.main_scroll_up = 0;
+                        self.focus_and_jump_agent(&name);
                     }
                     return;
                 }
@@ -369,41 +535,35 @@ impl ChannelApp {
                     self.thread_also_main = !self.thread_also_main;
                     return;
                 }
-                if let Some((_, name)) = self
-                    .header_hits
-                    .iter()
-                    .find(|(r, _)| r.contains(pos))
-                    .cloned()
-                {
-                    let msg = if matches!(self.state.default_target, state::DefaultTarget::Last)
-                        && self.state.members.get(&name).is_some_and(|m| m.enabled)
-                    {
-                        self.state.last_addressed = Some(name.clone());
-                        Ok(format!("Default target → {}", self.state.default_label()))
-                    } else {
-                        self.state.set_default(&name)
-                    };
-                    if let Ok(msg) = msg {
-                        self.header_flash = Some((name, Instant::now()));
-                        self.say(msg);
-                        self.save();
-                    }
-                    return;
-                }
-                if let Some((_, id, anchor)) = self
+                // Priority order on timeline rows:
+                // 1) Sticky trace collapse bar (paints over the full top row),
+                // 2) Message hover action pills (`⋯ Actions ▾` / `↳ Thread`),
+                // 3) Regular inline trace rows.
+                if let Some((_, id, target, reanchor)) = self
                     .trace_hits
                     .iter()
-                    .find(|(r, _, _)| r.contains(pos))
+                    .find(|(r, _, _, sticky)| *sticky && r.contains(pos))
                     .copied()
                 {
-                    self.toggle_trace(id, anchor);
+                    self.toggle_trace(id, target, reanchor);
                     return;
                 }
-                if let Some((_, id)) = self.msg_hits.iter().find(|(r, _)| r.contains(pos)).copied()
+                if let Some(hit) = self
+                    .msg_action_hits
+                    .iter()
+                    .find(|h| h.rect.contains(pos))
+                    .cloned()
                 {
-                    self.open_thread = Some(id);
-                    self.focus = Focus::Thread;
-                    self.thread_scroll_up = 0;
+                    self.open_msg_action_menu(hit);
+                    return;
+                }
+                if let Some((_, id, target, reanchor)) = self
+                    .trace_hits
+                    .iter()
+                    .find(|(r, _, _, _)| r.contains(pos))
+                    .copied()
+                {
+                    self.toggle_trace(id, target, reanchor);
                     return;
                 }
                 if self.areas.thread_input.is_some_and(|r| r.contains(pos))

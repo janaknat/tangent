@@ -17,13 +17,85 @@ impl TextInput {
     }
 
     pub(super) fn insert_str(&mut self, s: &str) {
-        for ch in s.chars() {
-            if ch == '\r' || ch == '\n' {
-                self.insert(' ');
-            } else if !ch.is_control() {
-                self.insert(ch);
+        if s.is_empty() {
+            return;
+        }
+        let mut clean = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    clean.push('\n');
+                }
+                '\n' => clean.push('\n'),
+                '\t' => clean.push_str("  "),
+                c if !c.is_control() => clean.push(c),
+                _ => {}
             }
         }
+        if clean.is_empty() {
+            return;
+        }
+        let added = clean.chars().count();
+        let byte = self.byte_index(self.cursor);
+        self.text.insert_str(byte, &clean);
+        self.cursor += added;
+    }
+
+    pub(super) fn move_up(&mut self) -> bool {
+        if !self.text.contains('\n') {
+            return false;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let cur = self.cursor.min(chars.len());
+        let mut line_start = cur;
+        while line_start > 0 && chars[line_start - 1] != '\n' {
+            line_start -= 1;
+        }
+        if line_start == 0 {
+            return false;
+        }
+        let col = cur - line_start;
+        let prev_end = line_start - 1;
+        let mut prev_start = prev_end;
+        while prev_start > 0 && chars[prev_start - 1] != '\n' {
+            prev_start -= 1;
+        }
+        let prev_len = prev_end - prev_start;
+        self.cursor = prev_start + col.min(prev_len);
+        true
+    }
+
+    pub(super) fn move_down(&mut self) -> bool {
+        if !self.text.contains('\n') {
+            return false;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        let cur = self.cursor.min(len);
+        let mut line_start = cur;
+        while line_start > 0 && chars[line_start - 1] != '\n' {
+            line_start -= 1;
+        }
+        let mut line_end = cur;
+        while line_end < len && chars[line_end] != '\n' {
+            line_end += 1;
+        }
+        if line_end >= len {
+            return false;
+        }
+        let col = cur - line_start;
+        let next_start = line_end + 1;
+        let mut next_end = next_start;
+        while next_end < len && chars[next_end] != '\n' {
+            next_end += 1;
+        }
+        let next_len = next_end - next_start;
+        self.cursor = next_start + col.min(next_len);
+        true
     }
 
     pub(super) fn backspace(&mut self) {
@@ -125,11 +197,30 @@ impl TextInput {
     }
 
     pub(super) fn home(&mut self) {
-        self.cursor = 0;
+        if !self.text.contains('\n') {
+            self.cursor = 0;
+            return;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i > 0 && chars[i - 1] != '\n' {
+            i -= 1;
+        }
+        self.cursor = i;
     }
 
     pub(super) fn end(&mut self) {
-        self.cursor = self.text.chars().count();
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        if !self.text.contains('\n') {
+            self.cursor = len;
+            return;
+        }
+        let mut i = self.cursor.min(len);
+        while i < len && chars[i] != '\n' {
+            i += 1;
+        }
+        self.cursor = i;
     }
 
     pub(super) fn byte_index(&self, char_idx: usize) -> usize {
@@ -241,8 +332,48 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
         takes_args: false,
     },
     SlashOption {
+        name: "copy",
+        desc: "copy latest reply, #id, or last code block to clipboard (OSC 52)",
+        takes_args: true,
+    },
+    SlashOption {
+        name: "doctor",
+        desc: "check installed CLIs, versions, and environment health",
+        takes_args: false,
+    },
+    SlashOption {
+        name: "review",
+        desc: "have read-only agents review current diff & writer consolidate [focus]",
+        takes_args: true,
+    },
+    SlashOption {
+        name: "diff",
+        desc: "post git status & diff summary [base]",
+        takes_args: true,
+    },
+    SlashOption {
+        name: "assign",
+        desc: "assign per-agent tasks in parallel (<member>: <task>; ...)",
+        takes_args: true,
+    },
+    SlashOption {
+        name: "pin",
+        desc: "pin a channel decision or message ([#id | decision text])",
+        takes_args: true,
+    },
+    SlashOption {
+        name: "pins",
+        desc: "list pinned channel decisions",
+        takes_args: false,
+    },
+    SlashOption {
+        name: "unpin",
+        desc: "remove a pinned decision <id>",
+        takes_args: true,
+    },
+    SlashOption {
         name: "add",
-        desc: "add extra agent instance <claude|gemini|chatgpt> or <name> [provider] [--model M]",
+        desc: "add extra agent instance [--fresh] <claude|gemini|chatgpt> or <name> [provider] [--model M]",
         takes_args: true,
     },
     SlashOption {
@@ -271,13 +402,18 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
         takes_args: true,
     },
     SlashOption {
+        name: "view",
+        desc: "split Agent View by agent ([agent1 agent2 | off])",
+        takes_args: true,
+    },
+    SlashOption {
         name: "hops",
         desc: "set agent-to-agent auto-handoff limit [N|default]",
         takes_args: true,
     },
     SlashOption {
         name: "permissions",
-        desc: "set writer approval mode <accept-edits|auto|yolo>",
+        desc: "set tool approval mode <accept-edits|auto|yolo|yolo-all (not in threads)>",
         takes_args: true,
     },
     SlashOption {
@@ -292,8 +428,13 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
     },
     SlashOption {
         name: "effort",
-        desc: "pick each agent's reasoning effort [member] [level|default]",
-        takes_args: true,
+        desc: "open 1-modal effort picker for all agents (or /effort <member> <level>)",
+        takes_args: false,
+    },
+    SlashOption {
+        name: "usage",
+        desc: "view remaining subscription quotas across all agents [refresh]",
+        takes_args: false,
     },
     SlashOption {
         name: "trace",
@@ -751,6 +892,12 @@ fn slash_arg_popup(
                         state::PermissionPolicy::Yolo,
                         Color::Red,
                     ),
+                    mk(
+                        "yolo-all",
+                        "auto-approve non-edit tools for writer & read-only seats",
+                        state::PermissionPolicy::YoloAll,
+                        Color::LightRed,
+                    ),
                 ],
             )
         }
@@ -1189,6 +1336,24 @@ fn slash_arg_popup(
                 },
             ],
         ),
+        ("unpin", []) => {
+            let items: Vec<SlashItem> = state
+                .pins
+                .iter()
+                .map(|p| SlashItem {
+                    label: format!("#{}", p.id),
+                    insert: format!("{prefix} {}", p.id),
+                    desc: crate::util::quote(&p.text, 48),
+                    color: Color::Yellow,
+                    add_space: false,
+                    probe_member: None,
+                })
+                .collect();
+            if items.is_empty() {
+                return None;
+            }
+            (" /unpin — remove pinned decision ".into(), items)
+        }
         ("thread", []) => {
             let items: Vec<SlashItem> = state
                 .threaded_roots()
@@ -1244,6 +1409,14 @@ pub(super) fn wrap_input_lines(
     let mut cur_pos: Option<(usize, usize)> = None;
 
     for (idx, ch) in text.chars().enumerate() {
+        if ch == '\n' {
+            if idx == cursor_chars {
+                cur_pos = Some((rows.len() - 1, col));
+            }
+            rows.push(String::new());
+            col = cont_indent;
+            continue;
+        }
         let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
         if col + cw > w && !rows.last().unwrap().is_empty() {
             rows.push(String::new());
@@ -1446,6 +1619,15 @@ impl ChannelApp {
 
     pub(super) fn on_paste(&mut self, s: &str) {
         self.mention_sel = 0;
+        if self.away_summary.is_some()
+            || self.leave_prompt.is_some()
+            || self.mode_picker.is_some()
+            || self.target_picker.is_some()
+            || self.pane_filter_picker.is_some()
+            || self.msg_action_menu.is_some()
+        {
+            return;
+        }
         if self.switcher.open {
             if self.switcher.renaming.is_some() {
                 for ch in s.chars() {
@@ -1488,58 +1670,89 @@ impl ChannelApp {
         }
     }
 
+    pub(super) fn close_help(&mut self) {
+        self.help = false;
+        self.help_scroll = 0;
+    }
+
+    pub(super) fn scroll_help(&mut self, lines: isize) {
+        self.help_scroll = self.help_scroll.saturating_add_signed(lines);
+    }
+
     pub(super) fn on_key(&mut self, k: KeyEvent) {
         if self.help {
-            if matches!(
-                k.code,
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?')
-            ) {
-                self.help = false;
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => self.close_help(),
+                KeyCode::Up | KeyCode::Char('k') => self.scroll_help(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll_help(1),
+                KeyCode::PageUp => self.scroll_help(-10),
+                KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_help(10),
+                KeyCode::Home => self.help_scroll = 0,
+                KeyCode::End => self.help_scroll = usize::MAX,
+                _ => {}
             }
             return;
         }
         if let Some(prompt) = self.leave_prompt {
             let is_ctrl_q =
                 k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q');
+            let has_mod = k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
             match prompt {
-                LeavePrompt::QuitOrDetach => match k.code {
-                    KeyCode::Esc => self.leave_prompt = None,
-                    KeyCode::Char('d' | 'D') if self.daemon_mode => {
-                        self.leave_prompt = None;
-                        self.detach = true;
-                    }
-                    KeyCode::Char('q' | 'Q') => {
+                LeavePrompt::QuitOrDetach => {
+                    if is_ctrl_q {
                         self.leave_prompt = None;
                         self.quit = true;
+                        return;
                     }
-                    _ if is_ctrl_q => {
-                        self.leave_prompt = None;
-                        self.quit = true;
+                    if has_mod {
+                        return;
                     }
-                    _ => {}
-                },
-                LeavePrompt::DoneLastChannel => match k.code {
-                    KeyCode::Esc => self.leave_prompt = None,
-                    KeyCode::Char('n' | 'N') => {
-                        self.leave_prompt = None;
-                        self.archive_active_channel();
+                    match k.code {
+                        KeyCode::Esc => self.leave_prompt = None,
+                        KeyCode::Char('d' | 'D') if self.daemon_mode => {
+                            self.leave_prompt = None;
+                            self.detach = true;
+                        }
+                        KeyCode::Char('q' | 'Q') => {
+                            self.leave_prompt = None;
+                            self.quit = true;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('d' | 'D') if self.daemon_mode => {
-                        self.leave_prompt = None;
-                        self.detach = true;
+                }
+                LeavePrompt::DoneLastChannel => {
+                    if has_mod {
+                        return;
                     }
-                    KeyCode::Char('q' | 'Q') => {
-                        self.leave_prompt = None;
-                        self.archive_active_channel_for_quit();
-                        self.quit = true;
+                    match k.code {
+                        KeyCode::Esc => self.leave_prompt = None,
+                        KeyCode::Char('n' | 'N') => {
+                            self.leave_prompt = None;
+                            self.archive_active_channel();
+                        }
+                        KeyCode::Char('d' | 'D') if self.daemon_mode => {
+                            self.leave_prompt = None;
+                            self.detach = true;
+                        }
+                        KeyCode::Char('q' | 'Q') => {
+                            self.leave_prompt = None;
+                            self.archive_active_channel_for_quit();
+                            self.quit = true;
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
             }
             return;
         }
         if self.effort.open {
             self.on_key_effort(k);
+            return;
+        }
+        if self.usage.open {
+            self.on_key_usage(k);
             return;
         }
         if self.stop_picker {
@@ -1552,6 +1765,168 @@ impl ChannelApp {
         }
         if self.switcher.open {
             self.on_key_switcher(k);
+            return;
+        }
+        if let Some(sel) = self.mode_picker {
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+                self.mode_picker = None;
+                self.request_ctrl_q();
+                return;
+            }
+            let n = PermissionPolicy::ALL.len();
+            if key_matches(self.keys.cycle_mode, k) {
+                self.mode_picker = Some((sel + 1) % n);
+                return;
+            }
+            if k.modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.mode_picker = None,
+                KeyCode::Char('1') => self.select_permission_mode(PermissionPolicy::AcceptEdits),
+                KeyCode::Char('2') => self.select_permission_mode(PermissionPolicy::Auto),
+                KeyCode::Char('3') => self.select_permission_mode(PermissionPolicy::Yolo),
+                KeyCode::Char('4') => self.select_permission_mode(PermissionPolicy::YoloAll),
+                KeyCode::Up | KeyCode::Char('k') => self.mode_picker = Some((sel + n - 1) % n),
+                KeyCode::Down | KeyCode::Char('j') => self.mode_picker = Some((sel + 1) % n),
+                KeyCode::Enter => {
+                    let chosen = PermissionPolicy::ALL[sel.min(n - 1)];
+                    self.select_permission_mode(chosen);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(sel) = self.target_picker {
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+                self.target_picker = None;
+                self.request_ctrl_q();
+                return;
+            }
+            let rows = self.target_picker_rows();
+            let n = rows.len().max(1);
+            if k.modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.target_picker = None,
+                KeyCode::Up | KeyCode::Char('k') => self.target_picker = Some((sel + n - 1) % n),
+                KeyCode::Down | KeyCode::Char('j') => self.target_picker = Some((sel + 1) % n),
+                KeyCode::Char('l' | 'L') => {
+                    self.apply_target_picker_action(TargetPickerAction::ModeLast);
+                }
+                KeyCode::Char('a' | 'A') => {
+                    self.apply_target_picker_action(TargetPickerAction::ModeAlways);
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if let Some(act) = rows.get(idx)
+                        && !matches!(
+                            act,
+                            TargetPickerAction::ModeLast | TargetPickerAction::ModeAlways
+                        )
+                    {
+                        self.apply_target_picker_action(act.clone());
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(act) = rows.get(sel.min(n - 1)).cloned() {
+                        self.apply_target_picker_action(act);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some((pane_idx, sel)) = self.pane_filter_picker {
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+                self.pane_filter_picker = None;
+                self.request_ctrl_q();
+                return;
+            }
+            let choices = self.pane_filter_choices(pane_idx);
+            let n = choices.len().max(1);
+            if k.modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.pane_filter_picker = None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.pane_filter_picker = Some((pane_idx, (sel + n - 1) % n));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.pane_filter_picker = Some((pane_idx, (sel + 1) % n));
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if let Some(choice) = choices.get(idx).cloned() {
+                        self.set_agent_pane_filter(pane_idx, choice);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(choice) = choices.get(sel.min(n - 1)).cloned() {
+                        self.set_agent_pane_filter(pane_idx, choice);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(menu) = self.msg_action_menu.as_mut() {
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+                self.msg_action_menu = None;
+                self.request_ctrl_q();
+                return;
+            }
+            let n = menu.actions.len().max(1);
+            let sel = menu.sel.min(n - 1);
+            if k.modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.msg_action_menu = None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    menu.sel = (sel + n - 1) % n;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    menu.sel = (sel + 1) % n;
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if let Some((_, act)) = menu.actions.get(idx).cloned() {
+                        self.apply_msg_action(act);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some((_, act)) = menu.actions.get(sel).cloned() {
+                        self.apply_msg_action(act);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.away_summary.is_some() {
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+                self.away_summary = None;
+                self.request_ctrl_q();
+                return;
+            }
+            match k.code {
+                KeyCode::Enter => self.dismiss_away_summary(true),
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.dismiss_away_summary(false);
+                }
+                _ => {}
+            }
             return;
         }
         if self.focus == Focus::Dispatch {
@@ -1572,7 +1947,15 @@ impl ChannelApp {
                 return;
             }
             if key_matches(self.keys.cycle_mode, k) {
-                self.cycle_permissions();
+                self.open_mode_picker();
+                return;
+            }
+            if (k.code == KeyCode::Down
+                && k.modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+                || (k.code == KeyCode::End && k.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                self.jump_to_latest(self.focus == Focus::Thread);
                 return;
             }
             let can_always = self.perm_queue.front().is_some_and(|r| r.can_always);
@@ -1587,6 +1970,13 @@ impl ChannelApp {
             };
             let n = choices.len();
             let sel = self.perm_sel.min(n - 1);
+            // Ignore Ctrl/Alt chords (e.g. Ctrl-A) so they never accidentally
+            // trigger single-key approval shortcuts like `[a] Always allow`.
+            if k.modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
             match k.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.perm_sel = (sel + n - 1) % n;
@@ -1595,10 +1985,26 @@ impl ChannelApp {
                     self.perm_sel = (sel + 1) % n;
                 }
                 KeyCode::PageUp => {
-                    self.perm_scroll = self.perm_scroll.saturating_sub(4);
+                    if self.perm_expanded {
+                        self.perm_scroll = self.perm_scroll.saturating_sub(4);
+                    } else if self.focus == Focus::Thread {
+                        self.thread_scroll_up = self.thread_scroll_up.saturating_add(8);
+                    } else if let Some(p) = self.agent_panes.get_mut(self.active_agent_pane) {
+                        p.scroll_up = p.scroll_up.saturating_add(8);
+                    } else {
+                        self.main_scroll_up = self.main_scroll_up.saturating_add(8);
+                    }
                 }
                 KeyCode::PageDown => {
-                    self.perm_scroll = self.perm_scroll.saturating_add(4);
+                    if self.perm_expanded {
+                        self.perm_scroll = self.perm_scroll.saturating_add(4);
+                    } else if self.focus == Focus::Thread {
+                        self.thread_scroll_up = self.thread_scroll_up.saturating_sub(8);
+                    } else if let Some(p) = self.agent_panes.get_mut(self.active_agent_pane) {
+                        p.scroll_up = p.scroll_up.saturating_sub(8);
+                    } else {
+                        self.main_scroll_up = self.main_scroll_up.saturating_sub(8);
+                    }
                 }
                 KeyCode::Char('i') | KeyCode::Char('I') => {
                     self.perm_expanded = !self.perm_expanded;
@@ -1637,7 +2043,15 @@ impl ChannelApp {
                 return;
             }
             if key_matches(self.keys.cycle_mode, k) {
-                self.cycle_permissions();
+                self.open_mode_picker();
+                return;
+            }
+            if (k.code == KeyCode::Down
+                && k.modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+                || (k.code == KeyCode::End && k.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                self.jump_to_latest(self.focus == Focus::Thread);
                 return;
             }
             let action = if let Some(req) = self.question_queue.front() {
@@ -1686,7 +2100,23 @@ impl ChannelApp {
                             Focus::Thread => Focus::Main,
                             Focus::Dispatch => Focus::Main,
                         };
+                    } else if self.agent_panes.len() >= 2 {
+                        let vis = self
+                            .agent_panes
+                            .len()
+                            .min(self.max_agent_panes_allowed().max(1));
+                        if vis >= 2 {
+                            self.active_agent_pane = (self.active_agent_pane + 1) % vis;
+                        }
                     }
+                    return;
+                }
+                KeyCode::Char('t') => {
+                    self.open_target_picker();
+                    return;
+                }
+                KeyCode::Char('e') => {
+                    self.open_effort_picker(None);
                     return;
                 }
                 KeyCode::Char('a') => {
@@ -1722,8 +2152,17 @@ impl ChannelApp {
                     return;
                 }
                 KeyCode::Char('x') | KeyCode::Char('h') => {
-                    self.open_thread = None;
-                    self.focus = Focus::Main;
+                    if !self.agent_panes.is_empty() {
+                        self.close_agent_view();
+                        self.say("Closed Agent View");
+                    } else {
+                        self.open_thread = None;
+                        self.focus = Focus::Main;
+                    }
+                    return;
+                }
+                KeyCode::Char('g' | 'G') => {
+                    self.jump_to_latest(self.focus == Focus::Thread);
                     return;
                 }
                 _ => return,
@@ -1796,6 +2235,9 @@ impl ChannelApp {
         if key_matches(self.keys.trace, k) {
             self.tools_expanded = !self.tools_expanded;
             self.expanded_traces.clear();
+            for p in &mut self.agent_panes {
+                p.expanded_traces.clear();
+            }
             let key_hint = if self.keys.trace_label.is_empty() {
                 String::new()
             } else if self.tools_expanded {
@@ -1812,9 +2254,9 @@ impl ChannelApp {
         }
         if k.code == KeyCode::Char('s')
             && k.modifiers.contains(KeyModifiers::CONTROL)
-            && self.focus == Focus::Thread
+            && !k.modifiers.contains(KeyModifiers::ALT)
         {
-            self.thread_also_main = !self.thread_also_main;
+            self.toggle_agent_view_split();
             return;
         }
         if let Some(sp) = self.slash_popup() {
@@ -1836,7 +2278,11 @@ impl ChannelApp {
                     }
                     return;
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter
+                    if !k
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                {
                     let item = sp.items[sel].clone();
                     if item.insert.is_empty() {
                         if sp.query.is_empty() {
@@ -1867,9 +2313,16 @@ impl ChannelApp {
                     self.mention_sel = (sel + 1) % n;
                     return;
                 }
-                // Enter picks the highlighted entry even when the handle is
-                // already typed out in full; the next Enter sends.
-                KeyCode::Tab | KeyCode::Enter => {
+                // Plain Enter or Tab picks the highlighted entry; Shift/Alt-Enter
+                // falls through to insert a newline cleanly.
+                KeyCode::Tab => {
+                    return self.accept_mention(p.at, &p.options[sel].handle);
+                }
+                KeyCode::Enter
+                    if !k
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                {
                     return self.accept_mention(p.at, &p.options[sel].handle);
                 }
                 KeyCode::Esc => {
@@ -1881,7 +2334,7 @@ impl ChannelApp {
         }
         self.mention_sel = 0;
         if key_matches(self.keys.cycle_mode, k) {
-            self.cycle_permissions();
+            self.open_mode_picker();
             return;
         }
         if key_matches(self.keys.send_immediately, k) {
@@ -1908,23 +2361,85 @@ impl ChannelApp {
                     Focus::Dispatch => Focus::Main,
                 };
             }
+            KeyCode::Tab if self.agent_panes.len() >= 2 && self.focus == Focus::Main => {
+                let vis = self
+                    .agent_panes
+                    .len()
+                    .min(self.max_agent_panes_allowed().max(1));
+                if vis >= 2 {
+                    self.active_agent_pane = (self.active_agent_pane + 1) % vis;
+                }
+            }
             KeyCode::PageUp => match self.focus {
-                Focus::Main => self.main_scroll_up = self.main_scroll_up.saturating_add(8),
+                Focus::Main => {
+                    if let Some(p) = self.agent_panes.get_mut(self.active_agent_pane) {
+                        p.scroll_up = p.scroll_up.saturating_add(8);
+                    } else {
+                        self.main_scroll_up = self.main_scroll_up.saturating_add(8);
+                    }
+                }
                 Focus::Thread => self.thread_scroll_up = self.thread_scroll_up.saturating_add(8),
                 Focus::Dispatch => {}
             },
             KeyCode::PageDown => match self.focus {
-                Focus::Main => self.main_scroll_up = self.main_scroll_up.saturating_sub(8),
+                Focus::Main => {
+                    if let Some(p) = self.agent_panes.get_mut(self.active_agent_pane) {
+                        p.scroll_up = p.scroll_up.saturating_sub(8);
+                    } else {
+                        self.main_scroll_up = self.main_scroll_up.saturating_sub(8);
+                    }
+                }
                 Focus::Thread => self.thread_scroll_up = self.thread_scroll_up.saturating_sub(8),
                 Focus::Dispatch => {}
             },
             KeyCode::Up if matches!(self.focus, Focus::Main | Focus::Thread) => {
                 self.on_up_arrow();
             }
+            KeyCode::Down
+                if k.modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && matches!(self.focus, Focus::Main | Focus::Thread) =>
+            {
+                self.jump_to_latest(self.focus == Focus::Thread);
+            }
+            KeyCode::End
+                if k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(self.focus, Focus::Main | Focus::Thread) =>
+            {
+                self.jump_to_latest(self.focus == Focus::Thread);
+            }
             KeyCode::Down if matches!(self.focus, Focus::Main | Focus::Thread) => {
                 self.on_down_arrow();
             }
-            KeyCode::Enter => self.submit_current(false),
+            KeyCode::Enter
+                if k.modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.history_idx = None;
+                self.active_input().insert('\n');
+            }
+            KeyCode::Enter => {
+                // Trailing `\` before cursor inserts a newline in every terminal
+                // (works even on terminals without Shift-Enter / Kitty protocol).
+                let trailing_backslash = {
+                    let inp = self.active_input();
+                    inp.cursor > 0 && inp.text.chars().nth(inp.cursor - 1) == Some('\\')
+                };
+                if trailing_backslash {
+                    self.history_idx = None;
+                    let inp = self.active_input();
+                    inp.backspace();
+                    inp.insert('\n');
+                } else {
+                    self.submit_current(false);
+                }
+            }
+            KeyCode::Char('g')
+                if k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(self.focus, Focus::Main | Focus::Thread) =>
+            {
+                self.request_external_editor();
+            }
             KeyCode::Backspace
                 if k.modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -2039,24 +2554,128 @@ impl ChannelApp {
         self.maybe_discover_native_commands();
     }
 
-    pub(super) fn cycle_permissions(&mut self) {
-        let next = self.state.permission_policy.next();
-        let approved = self.apply_permission_policy(next);
-        if approved > 0 {
+    pub(super) fn open_mode_picker(&mut self) {
+        self.target_picker = None;
+        self.pane_filter_picker = None;
+        self.msg_action_menu = None;
+        self.mode_picker = Some(self.state.permission_policy.as_u8() as usize);
+    }
+
+    pub(super) fn target_picker_rows(&self) -> Vec<TargetPickerAction> {
+        let mut rows: Vec<TargetPickerAction> = self
+            .state
+            .active_members()
+            .into_iter()
+            .map(|m| TargetPickerAction::Member(m.name.clone()))
+            .collect();
+        rows.push(TargetPickerAction::All);
+        rows.push(TargetPickerAction::ModeLast);
+        rows.push(TargetPickerAction::ModeAlways);
+        rows
+    }
+
+    pub(super) fn open_target_picker(&mut self) {
+        self.mode_picker = None;
+        self.pane_filter_picker = None;
+        self.msg_action_menu = None;
+        let rows = self.target_picker_rows();
+        let initial = match &self.state.default_target {
+            state::DefaultTarget::All => rows
+                .iter()
+                .position(|r| matches!(r, TargetPickerAction::All))
+                .unwrap_or(0),
+            _ => {
+                let concrete = self.state.default_concrete_member();
+                concrete
+                    .as_deref()
+                    .and_then(|name| {
+                        rows.iter()
+                            .position(|r| matches!(r, TargetPickerAction::Member(m) if m == name))
+                    })
+                    .unwrap_or(0)
+            }
+        };
+        self.target_picker = Some(initial);
+    }
+
+    pub(super) fn apply_target_picker_action(&mut self, action: TargetPickerAction) {
+        match action {
+            TargetPickerAction::Member(name) => {
+                self.target_picker = None;
+                let msg = if matches!(self.state.default_target, state::DefaultTarget::Last)
+                    && self.state.members.get(&name).is_some_and(|m| m.enabled)
+                {
+                    self.state.last_addressed = Some(name);
+                    Ok(format!("Default target → {}", self.state.default_label()))
+                } else {
+                    self.state.set_default(&name)
+                };
+                if let Ok(msg) = msg {
+                    self.say(msg);
+                    self.save();
+                }
+            }
+            TargetPickerAction::All => {
+                self.target_picker = None;
+                if let Ok(msg) = self.state.set_default("all") {
+                    self.say(msg);
+                    self.save();
+                }
+            }
+            TargetPickerAction::ModeLast => {
+                if let Some(m) = self.state.default_concrete_member() {
+                    self.state.last_addressed = Some(m);
+                }
+                self.state.default_target = state::DefaultTarget::Last;
+                self.say(format!(
+                    "Mode: follow last → {} (switches on @mention)",
+                    self.state.default_label()
+                ));
+                self.save();
+            }
+            TargetPickerAction::ModeAlways => {
+                let target = self
+                    .state
+                    .default_concrete_member()
+                    .or_else(|| self.state.last_addressed.clone())
+                    .or_else(|| self.state.active_members().first().map(|m| m.name.clone()));
+                if let Some(m) = target {
+                    self.state.default_target = state::DefaultTarget::Member(m);
+                    self.say(format!(
+                        "Mode: always → {} (pinned)",
+                        self.state.default_label()
+                    ));
+                    self.save();
+                }
+            }
+        }
+    }
+
+    pub(super) fn select_permission_mode(&mut self, policy: PermissionPolicy) {
+        self.mode_picker = None;
+        let approved = self.apply_permission_policy(policy);
+        let scope = match policy {
+            PermissionPolicy::Yolo => " (writer only)",
+            PermissionPolicy::YoloAll => " (all)",
+            _ => "",
+        };
+        if let Some(warn) = self.bypass_downgrade_warning(policy) {
+            self.say(format!("Mode → {}{scope} · {warn}", policy.as_str()));
+        } else if approved > 0 {
             let plural = if approved == 1 { "" } else { "s" };
-            let scope = if next == PermissionPolicy::Yolo {
-                " (writer only)"
-            } else {
-                ""
-            };
             self.say(format!(
                 "Mode → {}{scope} · auto-approved {approved} pending prompt{plural}",
-                next.as_str()
+                policy.as_str()
             ));
+        } else if policy == PermissionPolicy::YoloAll {
+            self.say("Mode → yolo-all (all non-edit tools auto; not in threads)");
         }
     }
 
     pub(super) fn on_up_arrow(&mut self) {
+        if self.active_input().move_up() {
+            return;
+        }
         let scope = match self.focus {
             Focus::Main => None,
             Focus::Thread => self.open_thread,
@@ -2110,6 +2729,9 @@ impl ChannelApp {
     }
 
     pub(super) fn on_down_arrow(&mut self) {
+        if self.active_input().move_down() {
+            return;
+        }
         let Some(idx) = self.history_idx else {
             return;
         };
@@ -2146,16 +2768,12 @@ impl ChannelApp {
                 let text = text.trim().to_string();
                 if text.is_empty() {
                     if let Some(last) = self.state.main_messages().last().map(|m| m.id) {
-                        self.open_thread = Some(last);
-                        self.focus = Focus::Thread;
-                        self.thread_scroll_up = 0;
+                        self.open_thread_pane(last);
                     }
                     return;
                 }
                 if let Some(root_id) = self.state.main_messages().last().map(|m| m.id) {
-                    self.open_thread = Some(root_id);
-                    self.focus = Focus::Thread;
-                    self.thread_scroll_up = 0;
+                    self.open_thread_pane(root_id);
                     self.send_user_message(&text, Some(root_id), false);
                 } else {
                     self.send_user_message(&text, None, false);
@@ -2174,7 +2792,6 @@ impl ChannelApp {
                     return;
                 }
                 if !to_thread && let Some(native) = unwrap_native_slash(text) {
-                    self.main_scroll_up = 0;
                     self.send_user_message(&native, None, false);
                     return;
                 }
@@ -2194,9 +2811,7 @@ impl ChannelApp {
                         return;
                     }
                     if let Some(root_id) = self.state.main_messages().last().map(|m| m.id) {
-                        self.open_thread = Some(root_id);
-                        self.focus = Focus::Thread;
-                        self.thread_scroll_up = 0;
+                        self.open_thread_pane(root_id);
                         self.send_user_message(body, Some(root_id), false);
                         return;
                     }
@@ -2205,7 +2820,6 @@ impl ChannelApp {
                     .strip_prefix("\\>> ")
                     .map(|r| format!(">> {r}"))
                     .unwrap_or_else(|| text.to_string());
-                self.main_scroll_up = 0;
                 self.send_user_message(&text, None, false);
             }
             Focus::Dispatch => {}
@@ -2257,7 +2871,6 @@ impl ChannelApp {
                     return;
                 }
                 if let Some(native) = unwrap_native_slash(text) {
-                    self.main_scroll_up = 0;
                     self.steer_user_message(&native, None, false);
                     return;
                 }
@@ -2265,7 +2878,6 @@ impl ChannelApp {
                     self.run_slash(rest);
                     return;
                 }
-                self.main_scroll_up = 0;
                 self.steer_user_message(text, None, false);
             }
             Focus::Thread => {
@@ -2334,6 +2946,10 @@ impl ChannelApp {
         let msg_id = self
             .state
             .push_message("you", "", text, thread_root, also_in_main, false);
+        self.state.set_msg_targets(msg_id, targets.clone());
+        if thread_root.is_none() {
+            self.jump_panes_for_targets(&targets);
+        }
         self.state.mark_read();
         self.save();
 
@@ -2370,6 +2986,7 @@ impl ChannelApp {
                         up_to_msg_id: msg_id,
                         auto_hops: 0,
                         also_main: thread_root.is_some() && also_in_main,
+                        barrier_id: None,
                     },
                 );
             }
@@ -2445,6 +3062,7 @@ impl ChannelApp {
                     q.also_in_main,
                     false,
                 );
+                self.state.set_msg_targets(qid, q.targets.clone());
                 for t in q.targets {
                     flushed_targets.push((t, qid, q.thread_root.is_some() && q.also_in_main));
                 }
@@ -2457,6 +3075,10 @@ impl ChannelApp {
         let msg_id = self
             .state
             .push_message("you", "", text, thread_root, also_in_main, false);
+        self.state.set_msg_targets(msg_id, targets.clone());
+        if thread_root.is_none() {
+            self.jump_panes_for_targets(&targets);
+        }
         self.state.mark_read();
         self.save();
 
@@ -2470,6 +3092,7 @@ impl ChannelApp {
                     up_to_msg_id: up_to,
                     auto_hops: 0,
                     also_main,
+                    barrier_id: None,
                 },
             );
         }
@@ -2483,6 +3106,7 @@ impl ChannelApp {
                     up_to_msg_id: msg_id,
                     auto_hops: 0,
                     also_main: thread_root.is_some() && also_in_main,
+                    barrier_id: None,
                 },
             );
         }
@@ -2526,9 +3150,48 @@ impl ChannelApp {
             w += UnicodeWidthStr::width(" > ");
             return (spans, w);
         }
-        let text = format!(" → {} > ", self.state.default_prompt_label());
-        let w = UnicodeWidthStr::width(text.as_str());
-        (vec![Span::styled(text, bold)], w)
+        let hovered = self
+            .prompt_target_hit
+            .is_some_and(|r| self.hover.is_some_and(|p| r.contains(p)));
+        let label_style = if hovered {
+            bold.add_modifier(Modifier::UNDERLINED)
+        } else {
+            bold
+        };
+        let muted = if hovered {
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let mut spans = vec![Span::styled(" → ", bold)];
+        let mut w = UnicodeWidthStr::width(" → ");
+        match &self.state.default_target {
+            state::DefaultTarget::All => {
+                spans.push(Span::styled("all", label_style));
+                w += 3;
+            }
+            state::DefaultTarget::Last => {
+                let name = self
+                    .state
+                    .default_concrete_member()
+                    .unwrap_or_else(|| "last".into());
+                w += UnicodeWidthStr::width(name.as_str());
+                spans.push(Span::styled(name, label_style));
+                spans.push(Span::styled(" (last)", muted));
+                w += UnicodeWidthStr::width(" (last)");
+            }
+            state::DefaultTarget::Member(name) => {
+                w += UnicodeWidthStr::width(name.as_str());
+                spans.push(Span::styled(name.clone(), label_style));
+            }
+        }
+        spans.push(Span::styled(" ▾", muted));
+        w += UnicodeWidthStr::width(" ▾");
+        spans.push(Span::styled(" > ", bold));
+        w += UnicodeWidthStr::width(" > ");
+        (spans, w)
     }
 
     pub(super) fn color_for_targets(&self, targets: &[String]) -> Color {

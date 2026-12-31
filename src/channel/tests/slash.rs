@@ -740,3 +740,376 @@ fn leave_prompts_cover_ctrl_q_exit_done_and_detach_while_dnd_is_command_only() {
             .is_some_and(|(e, _)| e.contains("disk full"))
     );
 }
+
+#[test]
+fn copy_emits_osc52_and_extracts_code_blocks_and_doctor_posts_report() {
+    let mut app = app();
+    let m1 = app.state.push_message(
+        "claude",
+        "✎",
+        "Here is the command:\n```sh\necho hello\necho world\n```\nDone.",
+        None,
+        false,
+        false,
+    );
+
+    // `/copy` copies the latest assistant reply via OSC 52.
+    app.run_slash("copy");
+    assert_eq!(app.pending_raw_ansi.len(), 1);
+    let seq = String::from_utf8(app.pending_raw_ansi.pop().unwrap()).unwrap();
+    assert!(seq.starts_with("\x1b]52;c;") && seq.ends_with('\x07'));
+
+    // `/copy <id> code` copies only the fenced code block.
+    app.run_slash(&format!("copy #{m1} code"));
+    assert_eq!(app.pending_raw_ansi.len(), 1);
+    let code_seq = String::from_utf8(app.pending_raw_ansi.pop().unwrap()).unwrap();
+    assert_eq!(
+        code_seq,
+        String::from_utf8(crate::util::osc52_copy("echo hello\necho world")).unwrap()
+    );
+
+    // `/permissions yolo-all` updates both state and live_policy: allows
+    // non-edit shell commands for read-only seats and side threads while still
+    // denying file-edit tools on both!
+    app.run_slash("permissions yolo-all");
+    assert_eq!(app.state.permission_policy, PermissionPolicy::YoloAll);
+    assert_eq!(app.live_policy.get(), PermissionPolicy::YoloAll);
+    let empty_always = HashSet::new();
+    assert_eq!(
+        runner::evaluate_permission(
+            false,
+            false,
+            PermissionPolicy::YoloAll,
+            "Bash",
+            &serde_json::json!({ "command": "python3 -c 'print(1)'" }),
+            "/tmp",
+            &empty_always,
+        ),
+        runner::PermissionOutcome::Allow
+    );
+    assert_eq!(
+        runner::evaluate_permission(
+            false,
+            true,
+            PermissionPolicy::YoloAll,
+            "Bash",
+            &serde_json::json!({ "command": "python3 -c 'print(1)'" }),
+            "/tmp",
+            &empty_always,
+        ),
+        runner::PermissionOutcome::Prompt,
+        "side threads must stay strictly read-only even under yolo-all"
+    );
+    assert!(matches!(
+        runner::evaluate_permission(
+            false,
+            true,
+            PermissionPolicy::YoloAll,
+            "Edit",
+            &serde_json::json!({ "file_path": "/tmp/a.rs" }),
+            "/tmp",
+            &empty_always,
+        ),
+        runner::PermissionOutcome::Deny(_)
+    ));
+
+    // Nested 4-backtick fenced code blocks extract cleanly.
+    let nested = "outer:\n````md\n```rust\nfn main() {}\n```\n````\n";
+    assert_eq!(
+        super::super::slash::extract_last_fenced_code_block(nested).as_deref(),
+        Some("```rust\nfn main() {}\n```")
+    );
+
+    // `build_doctor_report` lists configured seats cleanly.
+    let report = app.build_doctor_report();
+    assert!(report.contains("Tangent Doctor"), "{report}");
+    assert!(report.contains("@claude"), "{report}");
+}
+
+#[test]
+fn pin_injects_into_briefing_and_reinjects_after_compaction_and_unpins_cleanly() {
+    let mut app = app();
+    app.run_slash("pin Support Linux and macOS only");
+    assert_eq!(app.state.pins.len(), 1);
+    let pin_id = app.state.pins[0].id;
+
+    // First turn briefing includes the pinned decision.
+    let u1 = app
+        .state
+        .push_message("you", "", "@claude hello", None, false, false);
+    let p1 = app.state.build_turn_prompt("claude", None, u1);
+    assert!(p1.contains("[Pinned channel decisions]"), "{p1}");
+    assert!(p1.contains("Support Linux and macOS only"), "{p1}");
+    app.state.mark_briefed("claude", u1);
+    app.state.members.get_mut("claude").unwrap().session_id = Some("s-1".into());
+
+    // Subsequent turn with unchanged pins does NOT duplicate the pin block.
+    let u2 = app
+        .state
+        .push_message("you", "", "@claude follow-up", None, false, false);
+    let p2 = app.state.build_turn_prompt("claude", None, u2);
+    assert!(!p2.contains("[Pinned channel decisions]"), "{p2}");
+
+    // Compaction completion resets `last_pins_rev` so pinned decisions come back!
+    let c_msg = app.state.push_message("claude", "✎", "", None, false, true);
+    app.running.insert("claude".into(), idle_turn(c_msg));
+    let _ = app.tx.send(RunnerEvent::Compacting {
+        member: "claude".into(),
+        msg_id: c_msg,
+        active: false,
+        summary: Some("367k → 24k".into()),
+    });
+    app.drain_runner();
+    let u3 = app
+        .state
+        .push_message("you", "", "@claude after compact", None, false, false);
+    let p3 = app.state.build_turn_prompt("claude", None, u3);
+    assert!(
+        p3.contains("[Pinned channel decisions]"),
+        "pins must re-inject after compaction: {p3}"
+    );
+
+    // `/unpin <id>` removes the pin and notifies previously-briefed agents once.
+    app.state.mark_briefed("claude", u3);
+    app.run_slash(&format!("unpin {pin_id}"));
+    assert!(app.state.pins.is_empty());
+    let u4 = app
+        .state
+        .push_message("you", "", "@claude after unpin", None, false, false);
+    let p4 = app.state.build_turn_prompt("claude", None, u4);
+    assert!(
+        p4.contains("[Pinned channel decisions cleared"),
+        "removing the last pin must inform briefed agents: {p4}"
+    );
+
+    // `/pin <msg_id>` (without `#`) pins that message's text rather than the digits.
+    let target_msg = app.state.push_message(
+        "you",
+        "",
+        "Prefer small auditable commits",
+        None,
+        false,
+        false,
+    );
+    app.run_slash(&format!("pin {target_msg}"));
+    assert_eq!(app.state.pins.len(), 1);
+    assert_eq!(app.state.pins[0].source_msg_id, Some(target_msg));
+    assert_eq!(app.state.pins[0].text, "Prefer small auditable commits");
+}
+
+#[test]
+fn parse_assignments_and_review_register_coordination_barriers() {
+    // Semicolons inside a task are preserved; only `<handle>:` starts a new entry.
+    let pairs = super::super::slash::parse_assignments(
+        "claude: fix the parser; then run tests; @chatgpt: check perf",
+    );
+    assert_eq!(
+        pairs,
+        vec![
+            ("claude".into(), "fix the parser; then run tests".into()),
+            ("@chatgpt".into(), "check perf".into()),
+        ]
+    );
+    // Multi-line assignments preserve nested bullet lines under each member.
+    let ml = super::super::slash::parse_assignments(
+        "gemini: implement\n  - handle edge cases\nclaude: review\n  - check safety\n",
+    );
+    assert_eq!(
+        ml,
+        vec![
+            ("gemini".into(), "implement\n  - handle edge cases".into()),
+            ("claude".into(), "review\n  - check safety".into()),
+        ]
+    );
+
+    // `/diff` posts a system summary cleanly.
+    let mut app = app();
+    let before = app.state.messages.len();
+    app.run_slash("diff");
+    assert_eq!(app.state.messages.len(), before + 1);
+
+    // `/assign` ignores ordinary colon lines (TODO:, - note:, http://), accepts
+    // member names on their own line with tasks below, rejects stray leading text
+    // or empty tasks, and restores the typed command into main_input on error.
+    let scoped = super::super::slash::parse_assignments_for_members(
+        "claude: inspect parser\nTODO: check spans\n- note: see https://example.com\nchatgpt: review perf",
+        &["claude", "gemini", "chatgpt"],
+    )
+    .unwrap();
+    assert_eq!(
+        scoped,
+        vec![
+            (
+                "claude".into(),
+                "inspect parser\nTODO: check spans\n- note: see https://example.com".into()
+            ),
+            ("chatgpt".into(), "review perf".into()),
+        ]
+    );
+    let standalone = super::super::slash::parse_assignments_for_members(
+        "claude:\n- check the facts\nchatgpt:\n- review the tone\n- check links",
+        &["claude", "gemini", "chatgpt"],
+    )
+    .unwrap();
+    assert_eq!(
+        standalone,
+        vec![
+            ("claude".into(), "- check the facts".into()),
+            ("chatgpt".into(), "- review the tone\n- check links".into()),
+        ]
+    );
+    assert!(
+        super::super::slash::parse_assignments_for_members(
+            "intro text\nclaude: check facts",
+            &["claude", "chatgpt"],
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::slash::parse_assignments_for_members(
+            "claude: check facts\nchatgpt:",
+            &["claude", "chatgpt"],
+        )
+        .is_err()
+    );
+    app.main_input.clear();
+    app.run_slash("assign intro text\nclaude: do thing");
+    assert_eq!(app.main_input.text, "/assign intro text\nclaude: do thing");
+    app.main_input.clear();
+    app.run_slash("assign @nobody: do thing");
+    assert_eq!(app.main_input.text, "/assign @nobody: do thing");
+
+    // `/add tangent` is rejected because `tangent` is reserved for the coordinator.
+    let err = app
+        .state
+        .add_member("tangent", crate::config::MemberKind::Claude, String::new())
+        .unwrap_err();
+    assert!(err.to_string().contains("reserved"), "{err:#}");
+
+    // `/add --fresh claude` adds a fresh-context seat whose `last_seen_id` starts at latest.
+    let latest_before = app.state.messages.last().map_or(0, |m| m.id);
+    app.run_slash("add --fresh freshone claude");
+    let fresh_member = app
+        .state
+        .members
+        .get("freshone")
+        .expect("freshone added via /add --fresh");
+    assert_eq!(fresh_member.last_seen_id, latest_before);
+
+    // `/add --model --fresh claude` must reject `--fresh` as a model value.
+    app.notice = None;
+    app.run_slash("add --model --fresh claude");
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|(n, _)| n.contains("--model needs a value")),
+        "{:?}",
+        app.notice
+    );
+
+    // `/assign` preserves internal blank lines within a task while trimming trailing ones.
+    let with_blank = super::super::slash::parse_assignments_for_members(
+        "claude: first paragraph\n\nsecond paragraph\n\nchatgpt: review",
+        &["claude", "chatgpt"],
+    )
+    .unwrap();
+    assert_eq!(
+        with_blank,
+        vec![
+            (
+                "claude".into(),
+                "first paragraph\n\nsecond paragraph".into()
+            ),
+            ("chatgpt".into(), "review".into()),
+        ]
+    );
+
+    // Setting ChatGPT's Codex app-server `effort` option must NOT print a bogus
+    // "not in @chatgpt's advertised options" warning even when CLI flags are cached.
+    let codex_cmd = app.state.members["chatgpt"].command.clone();
+    let codex_help = super::super::options::help_argv(MemberKind::Chatgpt, &codex_cmd, false);
+    super::super::options::seed_flags(
+        &codex_help,
+        vec![super::super::options::OptionSpec {
+            key: "sandbox".into(),
+            arg: "<mode>".into(),
+            label: String::new(),
+            description: "Sandbox mode".into(),
+            choices: vec!["read-only".into()],
+            current: None,
+            source: super::super::options::Source::Flag,
+        }],
+    );
+    super::super::options::store_codex_efforts(
+        &codex_cmd,
+        vec![super::super::options::CodexModelEffort {
+            model_id: "gpt-5.4".into(),
+            is_default: true,
+            levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            default_effort: Some("medium".into()),
+        }],
+    );
+    let msg = app.state.set_effort("chatgpt", "xhigh").unwrap();
+    assert!(
+        !msg.contains("not in @chatgpt's advertised options"),
+        "bogus warning: {msg}"
+    );
+    let listing = super::super::slash::options_listing(&app.state, "chatgpt", "");
+    assert!(listing.contains("effort"), "{listing}");
+    assert!(
+        !listing.contains("Set but not advertised: `effort=xhigh`"),
+        "{listing}"
+    );
+}
+
+#[test]
+fn review_diff_lists_untracked_safely_without_reading_secrets_or_symlinks() {
+    let dir = std::env::temp_dir().join(format!(
+        "tangent-review-safe-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("tracked.txt"), "hello\n").unwrap();
+    run_git(&["add", "tracked.txt"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // Untracked sensitive `.env`, normal file, and external symlink.
+    std::fs::write(dir.join(".env"), "SUPER_SECRET_KEY=topsecret123\n").unwrap();
+    std::fs::write(dir.join("new_mod.rs"), "pub fn new_fn() {}\n").unwrap();
+    let outside = std::env::temp_dir().join(format!("tangent-outside-{}.txt", std::process::id()));
+    std::fs::write(&outside, "OUTSIDE_LEAK_CONTENT").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, dir.join("escape.link")).unwrap();
+
+    let (label, stat, patch) = super::super::slash::capture_review_diff(dir.to_str().unwrap());
+    assert!(label.contains("uncommitted"), "{label}");
+    assert!(stat.contains(".env (untracked — omitted"), "{stat}");
+    assert!(stat.contains("new_mod.rs (untracked file"), "{stat}");
+    #[cfg(unix)]
+    assert!(stat.contains("escape.link (untracked symlink"), "{stat}");
+    assert!(
+        !patch.contains("topsecret123") && !stat.contains("topsecret123"),
+        "secret contents must never be pasted into review prompt"
+    );
+    assert!(
+        !patch.contains("OUTSIDE_LEAK_CONTENT") && !stat.contains("OUTSIDE_LEAK_CONTENT"),
+        "symlink target contents must never be read"
+    );
+
+    let _ = std::fs::remove_file(&outside);
+    let _ = std::fs::remove_dir_all(&dir);
+}

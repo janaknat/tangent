@@ -1,6 +1,7 @@
 //! Tool permission evaluation, safe-command allowlist, and interactive question codecs.
 
 use super::*;
+use std::path::{Path, PathBuf};
 
 pub fn parse_ask_user_questions(input: &serde_json::Value) -> Vec<QuestionItem> {
     let Some(arr) = input.get("questions").and_then(|v| v.as_array()) else {
@@ -268,7 +269,20 @@ pub fn evaluate_permission(
     if let Some(why) = auto_deny_reason(can_write, is_thread, tool_name) {
         return PermissionOutcome::Deny(why);
     }
-    if should_auto_allow_tool(can_write, policy, tool_name, args, cwd, always_allowed) {
+    // Side threads stay strictly read-only even under `yolo-all`.
+    let effective_policy = if is_thread && policy == PermissionPolicy::YoloAll {
+        PermissionPolicy::Yolo
+    } else {
+        policy
+    };
+    if should_auto_allow_tool(
+        can_write,
+        effective_policy,
+        tool_name,
+        args,
+        cwd,
+        always_allowed,
+    ) {
         return PermissionOutcome::Allow;
     }
     PermissionOutcome::Prompt
@@ -550,7 +564,7 @@ fn is_safe_auto_segment(seg: &str, read_only: bool) -> bool {
         ),
         "tangent" => matches!(
             words.get(1).copied().unwrap_or(""),
-            "read-thread" | "agents" | "--help" | "-h" | "--version" | "-V"
+            "read-thread" | "read-history" | "agents" | "--help" | "-h" | "--version" | "-V"
         ),
         "agy" | "claude" => matches!(
             words.get(1).copied().unwrap_or(""),
@@ -574,6 +588,9 @@ pub fn should_auto_allow_tool(
     if auto_deny_reason(can_write, false, tool_name).is_some() {
         return false;
     }
+    if policy == PermissionPolicy::YoloAll {
+        return true;
+    }
     if always_allowed.contains(tool_name) && (can_write || !is_shell_tool(tool_name)) {
         return true;
     }
@@ -587,7 +604,7 @@ pub fn should_auto_allow_tool(
         )
         && is_edit_tool(tool_name)
     {
-        return tool_path_in_workspace(args, cwd);
+        return tool_paths_in_workspace(tool_name, args, cwd);
     }
     let enabled = if can_write {
         policy == PermissionPolicy::Auto
@@ -600,7 +617,7 @@ pub fn should_auto_allow_tool(
     match tool_name {
         "read_file" | "list_dir" | "find_by_name" | "grep_search" | "view_file"
         | "view_file_outline" | "view_code_item" | "update_steps" | "Read" | "Glob" | "Grep" => {
-            tool_path_in_workspace(args, cwd)
+            tool_paths_in_workspace(tool_name, args, cwd)
         }
         "run_command" | "Bash" => {
             let cmd = args["CommandLine"]
@@ -617,20 +634,61 @@ pub fn should_auto_allow_tool(
     }
 }
 
-fn tool_path_in_workspace(args: &serde_json::Value, cwd: &str) -> bool {
-    let path = args["Path"]
-        .as_str()
-        .or_else(|| args["path"].as_str())
-        .or_else(|| args["file_path"].as_str())
-        .or_else(|| args["TargetFile"].as_str())
-        .or_else(|| args["AbsolutePath"].as_str())
-        .or_else(|| args["DirectoryPath"].as_str());
-    match path {
-        None | Some("") => true,
-        Some(p) if !p.starts_with('/') => !p.contains(".."),
-        Some(p) => {
-            let base = cwd.trim_end_matches('/');
-            !base.is_empty() && (p == base || p.starts_with(&format!("{base}/")))
+/// Argument names agents use for the file or directory a tool touches.
+const PATH_ARGS: [&str; 9] = [
+    "Path",
+    "path",
+    "file_path",
+    "notebook_path",
+    "TargetFile",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
+    "SearchDirectory",
+];
+
+/// Whether every path in `args` is inside `cwd`. A read without a path searches
+/// `cwd`; an edit without one has an unknown destination, so it must ask.
+fn tool_paths_in_workspace(tool_name: &str, args: &serde_json::Value, cwd: &str) -> bool {
+    let single = PATH_ARGS.iter().filter_map(|k| args[k].as_str());
+    let many = args["paths"].as_array().into_iter().flatten();
+    let paths: Vec<&str> = single
+        .chain(many.map(|p| p.as_str().unwrap_or("")))
+        .collect();
+    if is_edit_tool(tool_name) && (paths.is_empty() || paths.contains(&"")) {
+        return false;
+    }
+    paths
+        .iter()
+        .all(|p| p.is_empty() || path_in_workspace(p, cwd))
+}
+
+fn path_in_workspace(path: &str, cwd: &str) -> bool {
+    // `..` can climb out even after a matching prefix; `~` is the home dir.
+    if path.starts_with('~') || path.split('/').any(|part| part == "..") {
+        return false;
+    }
+    let base = Path::new(cwd);
+    if !base.is_absolute() {
+        return false;
+    }
+    match (real_destination(&base.join(path)), real_destination(base)) {
+        (Some(p), Some(base)) => p.starts_with(base),
+        _ => false,
+    }
+}
+
+/// `path` with symlinks resolved, allowing for parts that don't exist yet.
+/// `None` when a link leads somewhere that can't be checked.
+fn real_destination(path: &Path) -> Option<PathBuf> {
+    for existing in path.ancestors() {
+        if let Ok(real) = existing.canonicalize() {
+            let missing = path.strip_prefix(existing).ok()?;
+            return Some(real.join(missing));
+        }
+        if existing.symlink_metadata().is_ok() {
+            return None;
         }
     }
+    None
 }

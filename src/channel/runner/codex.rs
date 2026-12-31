@@ -1,6 +1,22 @@
 //! ChatGPT (`codex app-server --stdio`) JSON-RPC runner.
 
 use super::*;
+use std::collections::HashMap;
+
+/// Computes Codex's effective auto-compaction threshold from the reported
+/// `modelContextWindow` and an optional user `model_auto_compact_token_limit`.
+///
+/// Codex auto-compacts at 90% of the full model context window, while the
+/// `modelContextWindow` it reports is already scaled to 95% of the full window
+/// (`0.90 / 0.95 = 18/19`). For example, a reported `258,400` maps to `244,800`.
+/// If the user configured a lower `model_auto_compact_token_limit`, use that.
+pub(super) fn codex_compact_limit(window: u64, custom_limit: Option<u64>) -> u64 {
+    let default_limit = (window.saturating_mul(18) / 19).max(1);
+    match custom_limit.filter(|&n| n > 0) {
+        Some(custom) => default_limit.min(custom).max(1),
+        None => default_limit,
+    }
+}
 
 fn codex_command_string(v: &serde_json::Value) -> String {
     if let Some(s) = v.as_str() {
@@ -23,6 +39,18 @@ struct CodexToolItem {
     output: Option<String>,
     is_error: bool,
     duration_ms: Option<u64>,
+}
+
+/// Every file a Codex `fileChange` item writes, including rename targets.
+fn codex_change_paths(item: &serde_json::Value) -> Vec<String> {
+    item["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| [c["path"].as_str(), c["kind"]["move_path"].as_str()])
+        .flatten()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Maps a Codex `ThreadItem` (from `item/started` or `item/completed`) into a
@@ -49,16 +77,9 @@ fn parse_codex_tool_item(item: &serde_json::Value) -> Option<CodexToolItem> {
             })
         }
         "fileChange" => {
-            let paths: Vec<String> = item["changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| {
-                    c["path"]
-                        .as_str()
-                        .or_else(|| c["file"].as_str())
-                        .map(shorten_path)
-                })
+            let paths: Vec<String> = codex_change_paths(item)
+                .iter()
+                .map(|p| shorten_path(p))
                 .collect();
             let summary = match paths.as_slice() {
                 [] => String::new(),
@@ -248,14 +269,18 @@ pub(super) fn run_codex_app_server_loop(
         }
     };
 
+    let is_yolo = matches!(
+        spec.permission_policy,
+        PermissionPolicy::Yolo | PermissionPolicy::YoloAll
+    );
     let sandbox = if !spec.can_write {
         "read-only"
-    } else if spec.permission_policy == PermissionPolicy::Yolo {
+    } else if is_yolo {
         "danger-full-access"
     } else {
         "workspace-write"
     };
-    let approval_policy = if !spec.can_write || spec.permission_policy == PermissionPolicy::Yolo {
+    let approval_policy = if !spec.can_write || is_yolo {
         "never"
     } else {
         "on-request"
@@ -286,10 +311,13 @@ pub(super) fn run_codex_app_server_loop(
     let mut turn_active = false;
     let mut tried_resume = false;
     let mut resume_fell_back = false;
+    // Files touched by each `fileChange` item, keyed by item ID.
+    let mut file_changes: HashMap<String, Vec<String>> = HashMap::new();
     let mut denied_tool: Option<String> = None;
     let mut stop_reason: Option<String> = None;
     let mut emitted_text = false;
     let mut last_context_usage: Option<(u64, u64)> = None;
+    let mut custom_auto_compact_limit: Option<u64> = None;
     let mut prev_codex_total: Option<(u64, u64, u64, u64)> = None;
     let mut turn_codex_totals: (u64, u64, u64, u64) = (0, 0, 0, 0);
 
@@ -367,11 +395,23 @@ pub(super) fn run_codex_app_server_loop(
                                 continue;
                             }
                             "item/fileChange/requestApproval" => {
+                                // Codex writes inside the workspace without asking, so
+                                // this is an exception. The request itself names no file.
                                 let params = &v["params"];
-                                let grant_root =
-                                    params["grantRoot"].as_str().unwrap_or("").to_string();
+                                let mut paths = params["itemId"]
+                                    .as_str()
+                                    .and_then(|id| file_changes.get(id).cloned())
+                                    .unwrap_or_default();
+                                if let Some(root) = params["grantRoot"].as_str() {
+                                    paths.push(root.to_string());
+                                }
                                 let reason = params["reason"].as_str().unwrap_or("").to_string();
-                                let input_val = serde_json::json!({ "path": grant_root });
+                                let summary = if paths.is_empty() {
+                                    "files not listed by the agent".to_string()
+                                } else {
+                                    paths.join(", ")
+                                };
+                                let input_val = serde_json::json!({ "paths": paths });
                                 let decision = match evaluate_permission(
                                     spec.can_write,
                                     spec.thread_root.is_some(),
@@ -393,7 +433,7 @@ pub(super) fn run_codex_app_server_loop(
                                                 member: spec.member.clone(),
                                                 thread_root: spec.thread_root,
                                                 tool_name: "Edit".into(),
-                                                summary: grant_root,
+                                                summary,
                                                 reason,
                                                 can_always: spec.can_write,
                                                 can_write: spec.can_write,
@@ -533,7 +573,20 @@ pub(super) fn run_codex_app_server_loop(
                             "item/started" => {
                                 let item = &p["item"];
                                 let id = item["id"].as_str().unwrap_or("").to_string();
-                                if let Some(t) = parse_codex_tool_item(item) {
+                                if item["type"].as_str() == Some("fileChange") {
+                                    file_changes.insert(id.clone(), codex_change_paths(item));
+                                }
+                                if matches!(
+                                    item["type"].as_str(),
+                                    Some("contextCompaction" | "context_compaction")
+                                ) {
+                                    let _ = tx.send(RunnerEvent::Compacting {
+                                        member: spec.member.clone(),
+                                        msg_id: spec.msg_id,
+                                        active: true,
+                                        summary: None,
+                                    });
+                                } else if let Some(t) = parse_codex_tool_item(item) {
                                     let _ = tx.send(RunnerEvent::ToolStart {
                                         member: spec.member.clone(),
                                         msg_id: spec.msg_id,
@@ -548,7 +601,17 @@ pub(super) fn run_codex_app_server_loop(
                             "item/completed" => {
                                 let item = &p["item"];
                                 let id = item["id"].as_str().unwrap_or("").to_string();
-                                if item["type"].as_str() == Some("agentMessage") {
+                                if matches!(
+                                    item["type"].as_str(),
+                                    Some("contextCompaction" | "context_compaction")
+                                ) {
+                                    let _ = tx.send(RunnerEvent::Compacting {
+                                        member: spec.member.clone(),
+                                        msg_id: spec.msg_id,
+                                        active: false,
+                                        summary: None,
+                                    });
+                                } else if item["type"].as_str() == Some("agentMessage") {
                                     if !emitted_text
                                         && let Some(t) = item["text"].as_str()
                                         && !t.trim().is_empty()
@@ -620,7 +683,10 @@ pub(super) fn run_codex_app_server_loop(
                                         member: spec.member.clone(),
                                         thread_root: spec.thread_root,
                                         used,
-                                        limit: (window.saturating_mul(4) / 5).max(1),
+                                        limit: codex_compact_limit(
+                                            window,
+                                            custom_auto_compact_limit,
+                                        ),
                                     });
                                 }
                                 let tot = &tu["total"];
@@ -705,6 +771,12 @@ pub(super) fn run_codex_app_server_loop(
                                 }
                             }
                             "thread/compacted" => {
+                                let _ = tx.send(RunnerEvent::Compacting {
+                                    member: spec.member.clone(),
+                                    msg_id: spec.msg_id,
+                                    active: false,
+                                    summary: None,
+                                });
                                 if is_compact_turn {
                                     break;
                                 }
@@ -761,6 +833,17 @@ pub(super) fn run_codex_app_server_loop(
                             write_req(&serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "method": "initialized"
+                            }));
+                            let mut cfg_params = serde_json::Map::new();
+                            if let Some(ref cwd) = spec.cwd {
+                                cfg_params
+                                    .insert("cwd".into(), serde_json::json!(cwd.to_string_lossy()));
+                            }
+                            write_req(&serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 4,
+                                "method": "config/read",
+                                "params": serde_json::Value::Object(cfg_params)
                             }));
                             if let Some(ref sid) = session_id {
                                 tried_resume = true;
@@ -903,6 +986,25 @@ pub(super) fn run_codex_app_server_loop(
                                 for (id, text) in to_flush {
                                     let _ =
                                         send_codex_steer(&shared_stdin, tid, turn_id, id, &text);
+                                }
+                            }
+                        }
+                        Some(4) => {
+                            if v.get("error").is_none() {
+                                custom_auto_compact_limit =
+                                    v["result"]["config"]["model_auto_compact_token_limit"]
+                                        .as_u64()
+                                        .filter(|&n| n > 0);
+                                if let Some((used, window)) = last_context_usage {
+                                    let _ = tx.send(RunnerEvent::ContextUsage {
+                                        member: spec.member.clone(),
+                                        thread_root: spec.thread_root,
+                                        used,
+                                        limit: codex_compact_limit(
+                                            window,
+                                            custom_auto_compact_limit,
+                                        ),
+                                    });
                                 }
                             }
                         }

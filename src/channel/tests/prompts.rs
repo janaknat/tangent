@@ -422,16 +422,21 @@ fn mode_switch_applies_live_to_queued_prompts_and_labels_read_only_cards() {
         reply: ro_tx,
     });
 
-    // Shift-Tab while a permission card is open cycles AcceptEdits -> Auto (neither
-    // unsafe command auto-approves yet), then Auto -> Yolo (writer card auto-approves
-    // immediately while the read-only card stays queued!).
+    // Shift-Tab while a permission card is open opens the 1-key mode picker
+    // without silently approving anything; picking `2` selects Auto (neither
+    // unsafe command auto-approves yet), then Shift-Tab + `3` selects Yolo
+    // (writer card auto-approves immediately while the read-only card stays queued!).
     app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert!(app.mode_picker.is_some());
+    assert_eq!(app.perm_queue.len(), 2);
+    app.on_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(app.state.permission_policy, PermissionPolicy::Auto);
     assert_eq!(app.live_policy.get(), PermissionPolicy::Auto);
     assert_eq!(app.perm_queue.len(), 2);
     assert!(w_rx.try_recv().is_err());
 
     app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    app.on_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
     assert_eq!(app.state.permission_policy, PermissionPolicy::Yolo);
     assert_eq!(app.live_policy.get(), PermissionPolicy::Yolo);
     assert_eq!(w_rx.try_recv().ok(), Some(PermissionDecision::Allow));
@@ -486,4 +491,89 @@ fn mode_switch_applies_live_to_queued_prompts_and_labels_read_only_cards() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(modal.contains("@gemini (read-only)"), "{modal}");
+}
+
+#[test]
+fn ctrl_and_alt_chords_do_not_trigger_permission_or_question_hotkeys() {
+    let mut app = app();
+
+    // 1. Inline permission card: Ctrl-A, Alt-A, Ctrl-Y, Ctrl-N must be ignored.
+    let (ptx, prx) = mpsc::channel();
+    app.perm_queue.push_back(PermissionRequest {
+        member: "claude".into(),
+        thread_root: None,
+        tool_name: "Bash".into(),
+        summary: "rm -rf build".into(),
+        reason: String::new(),
+        can_always: true,
+        can_write: true,
+        input: serde_json::json!({"command": "rm -rf build"}),
+        reply: ptx,
+    });
+    for (ch, mods) in [
+        ('a', KeyModifiers::CONTROL),
+        ('a', KeyModifiers::ALT),
+        ('y', KeyModifiers::CONTROL),
+        ('n', KeyModifiers::CONTROL),
+        ('1', KeyModifiers::CONTROL),
+    ] {
+        app.on_key(KeyEvent::new(KeyCode::Char(ch), mods));
+        assert_eq!(
+            app.perm_queue.len(),
+            1,
+            "modified chord ({ch:?}, {mods:?}) must not resolve inline permission"
+        );
+        assert!(prx.try_recv().is_err());
+    }
+    // Unmodified 'n' still denies normally.
+    app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(app.perm_queue.is_empty());
+    assert_eq!(prx.try_recv().unwrap(), PermissionDecision::Deny);
+
+    // 2. Background HUD dispatch permission modal: Ctrl-A / Alt-Y must be ignored.
+    let (dtx, drx) = mpsc::channel();
+    app.push_dispatch(
+        "bg-chan".into(),
+        "bg".into(),
+        DispatchKind::Permission(PermissionRequest {
+            member: "claude".into(),
+            thread_root: None,
+            tool_name: "Bash".into(),
+            summary: "git push --force".into(),
+            reason: String::new(),
+            can_always: true,
+            can_write: true,
+            input: serde_json::json!({"command": "git push --force"}),
+            reply: dtx,
+        }),
+    );
+    app.open_dispatch_modal();
+    app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
+    assert_eq!(app.dispatches.len(), 1);
+    assert!(drx.try_recv().is_err());
+    app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(drx.try_recv().unwrap(), PermissionDecision::Deny);
+
+    // 3. Inline question card: Ctrl-A / Alt-A must not select option 1.
+    let (qtx, qrx) = mpsc::channel();
+    app.question_queue.push_back(QuestionRequest {
+        member: "claude".into(),
+        thread_root: None,
+        questions: vec![QuestionItem {
+            header: "Choice".into(),
+            question: "Pick one".into(),
+            multi_select: false,
+            options: vec![runner::QuestionOption {
+                label: "Option A".into(),
+                description: String::new(),
+            }],
+        }],
+        reply: qtx,
+        handoff: None,
+    });
+    app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+    assert_eq!(app.question_queue.len(), 1);
+    assert!(qrx.try_recv().is_err());
 }

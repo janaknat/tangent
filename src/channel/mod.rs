@@ -15,6 +15,7 @@ mod markdown;
 mod modals;
 mod mouse;
 pub mod options;
+mod persist;
 mod prompts;
 mod render;
 pub mod runner;
@@ -23,18 +24,21 @@ pub mod state;
 mod timeline;
 mod trace;
 mod turns;
+mod usage;
 
 use self::{
     events::*, input::*, keys::*, markdown::*, prompts::*, render::*, slash::*, trace::*, turns::*,
 };
 use effort::EffortPicker;
+use persist::{PersistOutcome, PersistenceWorker};
 use timeline::BodyCache;
+use usage::{ProviderUsage, UsageModal};
 
 use crate::config::{
     ChannelConfig, ChannelKeyBase, ChannelKeySpec, ChannelKeys, Config, KeyPreset, MemberKind,
     channel_key_label, parse_channel_key,
 };
-use crate::util::ago;
+use crate::util::{ago, now};
 use anyhow::{Context, Result};
 use hud::{
     ChannelSwitcher, DispatchClick, DispatchItem, DispatchKind, ThreadSwitcher, attention_rank,
@@ -61,8 +65,8 @@ use runner::{
     QuestionReply, QuestionRequest, RunnerEvent, TurnSpec,
 };
 use state::{
-    ChannelState, ChannelStore, LivePolicy, MemberState, Message, PermissionPolicy, PlanEntry,
-    PlanStatus, QueuedMessage, ToolCall, TraceStep, WorkspaceManifest,
+    ChannelState, ChannelStore, CoordinationBarrier, LivePolicy, MemberState, Message,
+    PermissionPolicy, PlanEntry, PlanStatus, QueuedMessage, ToolCall, TraceStep, WorkspaceManifest,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
@@ -78,6 +82,9 @@ const TANGERINE_COLOR: Color = Color::Indexed(208);
 const NOTICE_FOR: Duration = Duration::from_secs(8);
 const HEADER_FLASH_FOR: Duration = Duration::from_millis(220);
 const STREAM_SAVE_EVERY: Duration = Duration::from_secs(2);
+/// Periodic full-trace flush interval during long turns (runs on the background
+/// persistence worker so UI latency stays zero while bounding crash loss).
+const STREAM_TRACE_SAVE_EVERY: Duration = Duration::from_secs(30);
 const SWITCHER_NEW_ID: &str = "__new__";
 const SIDEBAR_WIDTH: u16 = 24;
 const RECENT_DONE_FOR: Duration = Duration::from_secs(10);
@@ -93,6 +100,59 @@ enum Focus {
     Dispatch,
 }
 
+#[derive(Debug, Clone)]
+enum AwayKind {
+    Finished(String),
+    Error(String),
+    NeedsAttention(String),
+}
+
+#[derive(Debug, Clone)]
+struct AwayEvent {
+    channel_id: String,
+    channel_name: String,
+    member: String,
+    kind: AwayKind,
+}
+
+#[derive(Debug, Clone)]
+struct AwaySummary {
+    elapsed_secs: u64,
+    events: Vec<AwayEvent>,
+    pending_prompts: usize,
+    unread_channels: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnchorSection {
+    Head,
+    Trace,
+    Text,
+}
+
+#[derive(Default, Clone)]
+struct ScrollPinCtx {
+    ctx_key: String,
+    /// `(msg_id, section, offset_inside_section)` of the top visible row on the
+    /// previous frame so trace folding on the anchored message keeps the exact
+    /// line of prose pinned.
+    top_anchor: Option<(u64, AnchorSection, usize)>,
+    /// Highest message ID present in this pane on the previous frame.
+    last_msg_id: u64,
+    /// Revision of that latest message (so streaming at bottom raises `new_below`).
+    last_msg_rev: u64,
+    scroll_up: usize,
+    tools_expanded: bool,
+    expanded_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScrollTarget {
+    Main,
+    Thread,
+    AgentPane(usize),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeavePrompt {
     /// From `Ctrl-Q` or `/exit` on the last channel: detach (if daemon) or quit.
@@ -101,17 +161,197 @@ enum LeavePrompt {
     DoneLastChannel,
 }
 
+/// What a pane in Agent View displays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaneFilter {
+    /// Unified main channel timeline (all messages).
+    All,
+    /// Filtered conversation involving one specific agent.
+    Member(String),
+}
+
+impl PaneFilter {
+    fn label(&self) -> String {
+        match self {
+            PaneFilter::All => "Others".into(),
+            PaneFilter::Member(m) => format!("@{m}"),
+        }
+    }
+
+    fn to_storage_key(&self) -> String {
+        match self {
+            PaneFilter::All => "all".into(),
+            PaneFilter::Member(m) => m.clone(),
+        }
+    }
+}
+
+fn restore_agent_panes_from(state: &ChannelState, raw_list: &[String]) -> Vec<AgentPane> {
+    let mut filters: Vec<PaneFilter> = Vec::new();
+    for raw in raw_list {
+        let key = raw.trim().trim_start_matches('@');
+        if key.is_empty() {
+            continue;
+        }
+        let filter = if key.eq_ignore_ascii_case("all")
+            || key.eq_ignore_ascii_case("main")
+            || key.eq_ignore_ascii_case("others")
+        {
+            PaneFilter::All
+        } else if let Some(m) = state
+            .active_members()
+            .into_iter()
+            .find(|m| m.name.eq_ignore_ascii_case(key))
+        {
+            PaneFilter::Member(m.name.clone())
+        } else {
+            continue;
+        };
+        if !filters.contains(&filter) {
+            filters.push(filter);
+        }
+    }
+    if filters.len() < 2 {
+        return Vec::new();
+    }
+    filters.into_iter().map(AgentPane::new).collect()
+}
+
+fn restore_agent_panes(state: &ChannelState) -> Vec<AgentPane> {
+    restore_agent_panes_from(state, &state.agent_panes)
+}
+
+fn restore_last_agent_view(state: &ChannelState) -> Option<SavedAgentView> {
+    let panes = restore_agent_panes_from(state, &state.last_agent_panes);
+    if panes.len() < 2 {
+        return None;
+    }
+    let active_pane = default_active_agent_pane(&panes);
+    Some(SavedAgentView {
+        panes: panes.into_iter().map(|p| p.save()).collect(),
+        active_pane,
+    })
+}
+
+fn default_active_agent_pane(panes: &[AgentPane]) -> usize {
+    panes
+        .iter()
+        .position(|p| matches!(p.filter, PaneFilter::Member(_)))
+        .unwrap_or(0)
+}
+
+struct AgentPane {
+    filter: PaneFilter,
+    scroll_up: usize,
+    last_scroll_ctx: ScrollPinCtx,
+    new_below: bool,
+    jump_bottom_hit: Option<Rect>,
+    expanded_traces: HashSet<u64>,
+    bodies: BodyCache,
+    header_rect: Rect,
+    filter_hit: Option<Rect>,
+    close_hit: Option<Rect>,
+    msgs_rect: Rect,
+}
+
+impl AgentPane {
+    fn new(filter: PaneFilter) -> Self {
+        AgentPane {
+            filter,
+            scroll_up: 0,
+            last_scroll_ctx: ScrollPinCtx::default(),
+            new_below: false,
+            jump_bottom_hit: None,
+            expanded_traces: HashSet::new(),
+            bodies: BodyCache::default(),
+            header_rect: Rect::default(),
+            filter_hit: None,
+            close_hit: None,
+            msgs_rect: Rect::default(),
+        }
+    }
+
+    fn save(&self) -> SavedAgentPane {
+        SavedAgentPane {
+            filter: self.filter.clone(),
+            scroll_up: self.scroll_up,
+            last_scroll_ctx: self.last_scroll_ctx.clone(),
+            new_below: self.new_below,
+            expanded_traces: self.expanded_traces.clone(),
+        }
+    }
+
+    fn restore(s: SavedAgentPane) -> Self {
+        let mut pane = AgentPane::new(s.filter);
+        pane.scroll_up = s.scroll_up;
+        pane.last_scroll_ctx = s.last_scroll_ctx;
+        pane.new_below = s.new_below;
+        pane.expanded_traces = s.expanded_traces;
+        pane
+    }
+}
+
+struct SavedAgentPane {
+    filter: PaneFilter,
+    scroll_up: usize,
+    last_scroll_ctx: ScrollPinCtx,
+    new_below: bool,
+    expanded_traces: HashSet<u64>,
+}
+
+struct SavedAgentView {
+    panes: Vec<SavedAgentPane>,
+    active_pane: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetPickerAction {
+    Member(String),
+    All,
+    ModeLast,
+    ModeAlways,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MsgAction {
+    OpenThread(u64),
+    OpenAgentView(String, Option<u64>),
+}
+
+#[derive(Debug, Clone)]
+struct MsgActionHit {
+    rect: Rect,
+    target_id: u64,
+    msg_id: Option<u64>,
+    agent: Option<String>,
+    replies: usize,
+    direct_thread_only: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MsgActionMenu {
+    anchor: Rect,
+    actions: Vec<(String, MsgAction)>,
+    sel: usize,
+}
+
 struct RunningTurn {
     pid: u32,
     steer: Option<Sender<String>>,
     msg_id: u64,
     can_write: bool,
+    /// True if this turn launched with CLI-level permission bypass (`yolo` /
+    /// `yolo-all` on the writer seat), which cannot be revoked mid-turn.
+    bypass_launched: bool,
     tool: Option<String>,
     thinking: bool,
+    compacting: bool,
+    had_session: bool,
     after_step: bool,
     started: Instant,
     thread_root: Option<u64>,
     also_main: bool,
+    barrier_id: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +363,9 @@ struct PendingTurn {
     /// A thread turn answering a message the user also sent to main: the
     /// reply is shown in main too, and main is woken once it lands.
     also_main: bool,
+    /// Coordination barrier ID if this turn belongs to a multi-agent fan-out
+    /// (`/review`, `/assign`, or 2+ `@mention` handoff).
+    barrier_id: Option<u64>,
 }
 
 struct ChannelSlot {
@@ -132,8 +375,15 @@ struct ChannelSlot {
     thread_input: TextInput,
     thread_also_main: bool,
     open_thread: Option<u64>,
+    agent_panes: Vec<SavedAgentPane>,
+    last_agent_view: Option<SavedAgentView>,
+    hidden_agent_unread: HashSet<String>,
     main_scroll_up: usize,
     thread_scroll_up: usize,
+    main_last_scroll_ctx: ScrollPinCtx,
+    thread_last_scroll_ctx: ScrollPinCtx,
+    main_new_below: bool,
+    thread_new_below: bool,
     running: BTreeMap<String, RunningTurn>,
     pending: VecDeque<PendingTurn>,
     perm_queue: VecDeque<PermissionRequest>,
@@ -152,6 +402,15 @@ impl ChannelSlot {
         if !state.draft.is_empty() {
             main_input.insert_str(&state.draft);
         }
+        let agent_panes: Vec<SavedAgentPane> = restore_agent_panes(&state)
+            .into_iter()
+            .map(|p| p.save())
+            .collect();
+        let last_agent_view = if agent_panes.is_empty() {
+            restore_last_agent_view(&state)
+        } else {
+            None
+        };
         let live_policy = LivePolicy::new(state.permission_policy);
         ChannelSlot {
             state,
@@ -160,8 +419,15 @@ impl ChannelSlot {
             thread_input: TextInput::default(),
             thread_also_main: false,
             open_thread: None,
+            agent_panes,
+            last_agent_view,
+            hidden_agent_unread: HashSet::new(),
             main_scroll_up: 0,
             thread_scroll_up: 0,
+            main_last_scroll_ctx: ScrollPinCtx::default(),
+            thread_last_scroll_ctx: ScrollPinCtx::default(),
+            main_new_below: false,
+            thread_new_below: false,
             running: BTreeMap::new(),
             pending: VecDeque::new(),
             perm_queue: VecDeque::new(),
@@ -245,6 +511,41 @@ fn native_session_command(member: &MemberState) -> Result<(String, Vec<String>)>
     Ok((prog.clone(), args))
 }
 
+fn resolve_editor_command() -> (String, Vec<String>) {
+    let raw = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "vi".into());
+    let mut parts = raw.split_whitespace();
+    let prog = parts.next().unwrap_or("vi").to_string();
+    let args = parts.map(str::to_string).collect();
+    (prog, args)
+}
+
+fn open_prompt_editor_sync(path: &std::path::Path, cwd: &str) -> Result<()> {
+    let (prog, mut args) = resolve_editor_command();
+    args.push(path.to_string_lossy().into_owned());
+    restore_terminal();
+    let mut cmd = Command::new(&prog);
+    cmd.args(&args);
+    if !cwd.trim().is_empty() {
+        cmd.current_dir(cwd);
+    }
+    let status = cmd.status();
+    let reenter = enter_terminal();
+    reenter?;
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => anyhow::bail!("editor `{prog}` exited with {}", s.code().unwrap_or(-1)),
+        Err(e) => Err(e).with_context(|| format!("launching editor `{prog}`")),
+    }
+}
+
 /// Suspends `tangent`'s alternate screen and attaches directly to the native
 /// `claude`, `agy`, or `codex` interactive TUI, resuming the member's session if
 /// one exists.
@@ -314,16 +615,18 @@ fn bootstrap_app_with_store(
     let mut open_order: Vec<String> = Vec::new();
     let mut archived_channels: Vec<String> = Vec::new();
     let mut dnd = false;
+    let mut sidebar_override: Option<bool> = None;
 
-    // Always load workspace metadata first so archived_channels, dnd, and
-    // open_channels survive both `--resume <id>` and an empty `open_channels`
-    // list (e.g. after `/done` -> `q` on the last open channel).
+    // Always load workspace metadata first so archived_channels, dnd,
+    // sidebar_override, and open_channels survive both `--resume <id>` and
+    // an empty `open_channels` list (e.g. after `/done` -> `q` on the last open channel).
     let mut all_open: Vec<ChannelState> = Vec::new();
     let mut active_id_from_ws: Option<String> = None;
     if let Some(s) = &store
         && let Ok(Some(ws)) = s.load_workspace()
     {
         dnd = ws.dnd;
+        sidebar_override = ws.sidebar_override;
         archived_channels = ws.archived_channels;
         active_id_from_ws = Some(ws.active_channel);
         for id in &ws.open_channels {
@@ -386,6 +689,7 @@ fn bootstrap_app_with_store(
     app.keys = ResolvedChannelKeys::from_config(&cfg.channel.keys);
     app.channel_cfg = cfg.channel;
     app.dnd = dnd;
+    app.sidebar_override = sidebar_override;
     app.archived_channels = archived_channels;
     if !loaded_bg.is_empty() {
         app.open_order = open_order;
@@ -469,6 +773,26 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
             terminal.clear()?;
             dirty = true;
         }
+        if let Some((focus, path)) = app.pending_editor.take() {
+            let cwd = app.state.effective_cwd();
+            match open_prompt_editor_sync(&path, &cwd) {
+                Ok(()) => app.finish_external_editor(focus, &path),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&path);
+                    app.say(format!("{e:#}"));
+                }
+            }
+            terminal.clear()?;
+            dirty = true;
+        }
+        if !app.pending_raw_ansi.is_empty() {
+            use std::io::Write;
+            let mut stdout = std::io::stdout();
+            for seq in app.pending_raw_ansi.drain(..) {
+                let _ = stdout.write_all(&seq);
+            }
+            let _ = stdout.flush();
+        }
         if app.quit {
             break;
         }
@@ -478,8 +802,9 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
             last_idle_refresh = Instant::now();
         }
 
-        let any_running =
-            !app.running.is_empty() || app.bg_channels.values().any(|s| !s.running.is_empty());
+        let any_running = !app.running.is_empty()
+            || app.bg_channels.values().any(|s| !s.running.is_empty())
+            || !app.usage.pending.is_empty();
         let timeout = if any_running || app.header_flash.is_some() {
             Duration::from_millis(60)
         } else {
@@ -489,19 +814,25 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
         if next.is_none() && event::poll(timeout)? {
             next = Some(event::read()?);
         }
-        // A trackpad flick queues dozens of scroll/move events; apply every
-        // queued one before the next draw instead of redrawing per event.
+        // A trackpad flick or fast typing burst queues dozens of events; apply
+        // consecutive burst events before the next draw instead of redrawing per event.
         let mut handled = 0;
         while let Some(ev) = next.take() {
-            let burst = is_burst_event(&ev);
+            let mouse_burst = is_mouse_burst_event(&ev);
+            let key_burst = app.can_batch_printable_keys() && is_printable_key_event(&ev);
             app.on_event(ev);
             dirty = true;
             handled += 1;
-            if !burst || handled >= MAX_EVENTS_PER_FRAME || !event::poll(Duration::ZERO)? {
+            if (!mouse_burst && !key_burst)
+                || handled >= MAX_EVENTS_PER_FRAME
+                || !event::poll(Duration::ZERO)?
+            {
                 break;
             }
             let ev = event::read()?;
-            if is_burst_event(&ev) {
+            let same_burst = (mouse_burst && is_mouse_burst_event(&ev))
+                || (key_burst && app.can_batch_printable_keys() && is_printable_key_event(&ev));
+            if same_burst {
                 next = Some(ev);
             } else {
                 carried = Some(ev);
@@ -517,8 +848,7 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
             dirty = true;
         }
     }
-    app.shutdown();
-    Ok(0)
+    app.shutdown_and_report()
 }
 
 /// Runs tangent as a headless background daemon serving one attached terminal
@@ -533,6 +863,7 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
     let (_daemon_guard, daemon_rx) = start_daemon_listener()?;
     let daemon_build_id = build_fingerprint();
     let mut app = bootstrap_app(cfg, opts, true)?;
+    app.client_attached = false;
     let mut terminal = Terminal::new(RemoteBackend::new(120, 36))?;
 
     struct AttachedClient {
@@ -583,9 +914,48 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
                 app.say("Attach a terminal before running /open");
             }
         }
+        if let Some((focus, path)) = app.pending_editor.take() {
+            if let Some(client) = attached.as_mut() {
+                let (prog, mut args) = resolve_editor_command();
+                args.push(path.to_string_lossy().into_owned());
+                let cwd = app.state.effective_cwd();
+                if client.writer.send_json(ServerMsg::OpenNative {
+                    member: "editor".into(),
+                    prog,
+                    args,
+                    cwd,
+                }) {
+                    client.in_native_open = true;
+                    app.active_editor = Some((focus, path));
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                    attached = None;
+                    app.client_attached = false;
+                }
+            } else {
+                let _ = std::fs::remove_file(&path);
+                app.say("Attach a terminal before opening $EDITOR");
+            }
+        }
+        if !app.pending_raw_ansi.is_empty() {
+            let seqs = std::mem::take(&mut app.pending_raw_ansi);
+            if let Some(client) = attached.as_ref()
+                && !client.in_native_open
+            {
+                for seq in seqs {
+                    if !client.writer.send_ansi(seq) {
+                        attached = None;
+                        app.client_attached = false;
+                        break;
+                    }
+                }
+            }
+        }
         if app.detach {
             app.detach = false;
             app.leave_prompt = None;
+            app.discard_active_editor();
+            app.on_client_detached();
             if let Some(client) = attached.take() {
                 client.writer.finish_with(ServerMsg::Detached {
                     reason:
@@ -595,9 +965,7 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
             }
         }
         if app.quit {
-            if let Some(client) = attached.take() {
-                client.writer.finish_with(ServerMsg::Shutdown);
-            }
+            app.discard_active_editor();
             break;
         }
         if dirty
@@ -608,14 +976,16 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
                 let bytes = terminal.backend_mut().take_bytes();
                 if !bytes.is_empty() && !client.writer.send_ansi(bytes) {
                     attached = None;
+                    app.on_client_detached();
                 }
             }
             dirty = false;
             last_idle_refresh = Instant::now();
         }
 
-        let any_running =
-            !app.running.is_empty() || app.bg_channels.values().any(|s| !s.running.is_empty());
+        let any_running = !app.running.is_empty()
+            || app.bg_channels.values().any(|s| !s.running.is_empty())
+            || !app.usage.pending.is_empty();
         let timeout = if any_running || app.header_flash.is_some() {
             Duration::from_millis(60)
         } else {
@@ -627,7 +997,8 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
             .take()
             .or_else(|| daemon_rx.recv_timeout(timeout).ok());
         while let Some(ev) = next.take() {
-            let mut continue_burst = false;
+            let mut mouse_burst = false;
+            let mut key_burst = false;
             match ev {
                 DaemonInput::KillServer => {
                     app.quit = true;
@@ -648,6 +1019,7 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
                         continue;
                     }
                     if let Some(prev) = attached.take() {
+                        app.discard_active_editor();
                         prev.writer.finish_with(ServerMsg::Detached {
                             reason: "Detached — attached from another terminal".into(),
                         });
@@ -670,11 +1042,14 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
                         writer,
                         in_native_open: false,
                     });
+                    app.on_client_attached();
                     dirty = true;
                 }
                 DaemonInput::Disconnect { client_id } => {
                     if attached.as_ref().is_some_and(|c| c.id == client_id) {
                         attached = None;
+                        app.discard_active_editor();
+                        app.on_client_detached();
                         app.leave_prompt = None;
                     }
                 }
@@ -692,13 +1067,23 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
                         }
                         ClientMsg::OpenDone {
                             message,
+                            ok,
                             cols,
                             rows,
                         } => {
                             if let Some(c) = attached.as_mut() {
                                 c.in_native_open = false;
                             }
-                            app.say(message);
+                            if let Some((focus, path)) = app.active_editor.take() {
+                                if ok {
+                                    app.finish_external_editor(focus, &path);
+                                } else {
+                                    let _ = std::fs::remove_file(&path);
+                                    app.say(format!("Editor aborted ({message})"));
+                                }
+                            } else {
+                                app.say(message);
+                            }
                             let cols = cols.max(1);
                             let rows = rows.max(1);
                             terminal.backend_mut().set_size(cols, rows);
@@ -708,7 +1093,9 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
                         }
                         other => {
                             if let Some(tev) = other.to_term_event() {
-                                continue_burst = is_burst_event(&tev);
+                                mouse_burst = is_mouse_burst_event(&tev);
+                                key_burst =
+                                    app.can_batch_printable_keys() && is_printable_key_event(&tev);
                                 app.on_event(tev);
                                 dirty = true;
                             }
@@ -717,16 +1104,21 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
                 }
             }
             handled += 1;
-            if continue_burst
+            if (mouse_burst || key_burst)
                 && handled < MAX_EVENTS_PER_FRAME
                 && let Ok(peek) = daemon_rx.try_recv()
             {
-                let peek_is_burst = matches!(
+                let peek_same_burst = matches!(
                     &peek,
                     DaemonInput::Client { msg, .. }
-                        if msg.to_term_event().as_ref().is_some_and(is_burst_event)
+                        if msg.to_term_event().as_ref().is_some_and(|tev| {
+                            (mouse_burst && is_mouse_burst_event(tev))
+                                || (key_burst
+                                    && app.can_batch_printable_keys()
+                                    && is_printable_key_event(tev))
+                        })
                 );
-                if peek_is_burst {
+                if peek_same_burst {
                     next = Some(peek);
                 } else {
                     carried = Some(peek);
@@ -744,8 +1136,18 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
             dirty = true;
         }
     }
-    app.shutdown();
-    Ok(0)
+    finish_daemon(&mut app, attached.map(|c| c.writer))
+}
+
+/// Saves everything, then tells the attached client whether that worked.
+fn finish_daemon(app: &mut ChannelApp, client: Option<crate::daemon::ClientWriter>) -> Result<i32> {
+    let result = app.shutdown_and_report();
+    if let Some(client) = client {
+        client.finish_and_wait(crate::daemon::ServerMsg::Shutdown {
+            error: result.as_ref().err().map(|e| format!("{e:#}")),
+        });
+    }
+    result
 }
 
 /// Upper bound on queued events applied between two draws.
@@ -753,7 +1155,7 @@ const MAX_EVENTS_PER_FRAME: usize = 256;
 
 /// Mouse scroll/move/drag events: cheap state updates that arrive in bursts
 /// and can share one redraw.
-fn is_burst_event(ev: &TermEvent) -> bool {
+fn is_mouse_burst_event(ev: &TermEvent) -> bool {
     matches!(
         ev,
         TermEvent::Mouse(m) if matches!(
@@ -766,6 +1168,18 @@ fn is_burst_event(ev: &TermEvent) -> bool {
     )
 }
 
+/// Printable character keystrokes (without Ctrl/Alt) that can safely share one
+/// redraw when typing in a text input, while keeping Enter/Tab/Esc/Ctrl/mouse
+/// clicks as redraw boundaries.
+fn is_printable_key_event(ev: &TermEvent) -> bool {
+    matches!(
+        ev,
+        TermEvent::Key(k)
+            if matches!(k.code, KeyCode::Char(_))
+                && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    )
+}
+
 type ThreadedRootEntry = (u64, usize, u64, String);
 
 struct ChannelApp {
@@ -773,6 +1187,9 @@ struct ChannelApp {
     channel_cfg: ChannelConfig,
     keys: ResolvedChannelKeys,
     store: Option<ChannelStore>,
+    persist: Option<PersistenceWorker>,
+    persist_rx: Receiver<PersistOutcome>,
+    failed_save_channels: HashSet<String>,
     #[cfg_attr(not(test), allow(dead_code))]
     tx: Sender<RunnerEvent>,
     rx: Receiver<RunnerEvent>,
@@ -790,14 +1207,14 @@ struct ChannelApp {
     sidebar_override: Option<bool>,
     sidebar_chan_hits: Vec<(Rect, String)>,
     sidebar_thread_hits: Vec<(Rect, u64)>,
-    sidebar_new_hit: Option<Rect>,
     chan_pill_hit: Option<Rect>,
     dnd_hit: Option<Rect>,
     dispatch_badge_hit: Option<Rect>,
     switcher: ChannelSwitcher,
     input_history: Vec<String>,
     history_idx: Option<usize>,
-    last_stream_save: Instant,
+    last_stream_save_by_channel: HashMap<String, Instant>,
+    last_trace_save_by_channel: HashMap<String, Instant>,
     focus: Focus,
     main_input: TextInput,
     main_to_thread: bool,
@@ -807,22 +1224,57 @@ struct ChannelApp {
     thread_switcher: ThreadSwitcher,
     main_scroll_up: usize,
     thread_scroll_up: usize,
+    main_last_scroll_ctx: ScrollPinCtx,
+    thread_last_scroll_ctx: ScrollPinCtx,
+    main_new_below: bool,
+    thread_new_below: bool,
+    main_jump_bottom_hit: Option<Rect>,
+    thread_jump_bottom_hit: Option<Rect>,
+    /// Non-empty (>= 2 panes) when Agent View split is active. Mutually
+    /// exclusive with `open_thread`.
+    agent_panes: Vec<AgentPane>,
+    /// Last closed/toggled Agent View split snapshot (for instant `Ctrl-S` restore).
+    last_agent_view: Option<SavedAgentView>,
+    /// Focused pane index in `agent_panes` (for `Tab`, `PageUp`/`PageDown`, `Ctrl-↓`).
+    active_agent_pane: usize,
+    /// Agents that posted while hidden from Agent View (when `Main` is replaced
+    /// by 2+ specific agent panes), shown as a `•` badge on their header pill.
+    hidden_agent_unread: HashSet<String>,
+    /// `(pane_idx, selected_row)` when a pane's `[▾]` agent-filter dropdown is open.
+    pane_filter_picker: Option<(usize, usize)>,
+    pane_filter_picker_hits: Vec<(Rect, PaneFilter)>,
+    /// Clickable rect for the main prompt target prefix (` → gemini (last) ▾ > `).
+    prompt_target_hit: Option<Rect>,
+    /// Clickable rect for the prompt divider's `effort: … ▾` pill.
+    prompt_effort_hit: Option<Rect>,
+    /// Highlighted row when the 1-key prompt Target Picker is open.
+    target_picker: Option<usize>,
+    target_picker_hits: Vec<(Rect, TargetPickerAction)>,
     running: BTreeMap<String, RunningTurn>,
     pending: VecDeque<PendingTurn>,
     notice: Option<(String, Instant)>,
     help: bool,
+    /// First visible help line; clamped to the overlay's height when drawn.
+    help_scroll: usize,
     prefix_armed: bool,
     stop_picker: bool,
+    mode_picker: Option<usize>,
+    mode_picker_hits: Vec<(Rect, PermissionPolicy)>,
     leave_prompt: Option<LeavePrompt>,
     daemon_mode: bool,
     detach: bool,
     effort: EffortPicker,
+    usage: UsageModal,
+    usage_tx: Sender<(String, ProviderUsage)>,
+    usage_rx: Receiver<(String, ProviderUsage)>,
     hover: Option<Position>,
     areas: LayoutAreas,
-    msg_hits: Vec<(Rect, u64)>,
-    /// Click targets that toggle one message's trace: (rect, msg id, and for
-    /// the sticky pill which pane to re-anchor: `Some(in_thread)`).
-    trace_hits: Vec<(Rect, u64, Option<bool>)>,
+    /// Clickable top-right hover action pills on messages (never full-body traps).
+    msg_action_hits: Vec<MsgActionHit>,
+    msg_action_menu: Option<MsgActionMenu>,
+    msg_action_menu_hits: Vec<(Rect, MsgAction)>,
+    /// Click targets that toggle one message's trace: (rect, msg id, pane target, reanchor).
+    trace_hits: Vec<(Rect, u64, ScrollTarget, bool)>,
     /// Messages whose trace is flipped from the global `tools_expanded` default.
     expanded_traces: HashSet<u64>,
     /// Laid-out message bodies reused across frames, per pane.
@@ -833,13 +1285,16 @@ struct ChannelApp {
     reply_counts_cache: (String, u64, HashMap<u64, usize>),
     /// Cached `threaded_roots` keyed by `(channel_id, msg_rev)`.
     threaded_roots_cache: (String, u64, Vec<ThreadedRootEntry>),
+    /// Cached filtered message indices for Agent View panes keyed by
+    /// `(channel_id, msg_rev, filter_key)` so redraws don't rescan history.
+    agent_filter_cache: (String, u64, HashMap<String, Vec<usize>>),
     /// After collapsing from the sticky pill, scroll so this message's header
-    /// is back at the top: `(in_thread_pane, msg id)`.
-    scroll_anchor: Option<(bool, u64)>,
+    /// is back at the top: `(pane target, msg id)`.
+    scroll_anchor: Option<(ScrollTarget, u64)>,
     header_hits: Vec<(Rect, String)>,
     /// `(pill_id, clicked_at)` for brief visual press feedback on header buttons.
     header_flash: Option<(String, Instant)>,
-    live_strip_hits: Vec<(Rect, Option<u64>)>,
+    live_strip_hits: Vec<(Rect, Option<u64>, String)>,
     thread_post_hit: Option<Rect>,
     thread_close_hit: Option<Rect>,
     checkbox_hit: Option<Rect>,
@@ -881,6 +1336,13 @@ struct ChannelApp {
     dispatch_perm_expanded: bool,
     tools_expanded: bool,
     pending_open: Option<String>,
+    pending_editor: Option<(Focus, PathBuf)>,
+    active_editor: Option<(Focus, PathBuf)>,
+    pending_raw_ansi: Vec<Vec<u8>>,
+    client_attached: bool,
+    away_since: Option<u64>,
+    away_events: Vec<AwayEvent>,
+    away_summary: Option<AwaySummary>,
     spinner_tick: usize,
     quit: bool,
 }
@@ -893,17 +1355,32 @@ impl ChannelApp {
         rx: Receiver<RunnerEvent>,
     ) -> ChannelApp {
         let (bg_tx, bg_rx) = mpsc::channel();
+        let (persist_tx, persist_rx) = mpsc::channel();
+        let (usage_tx, usage_rx) = mpsc::channel();
+        let persist = store
+            .as_ref()
+            .map(|s| PersistenceWorker::spawn(s.clone(), persist_tx));
         let mut main_input = TextInput::default();
         if !state.draft.is_empty() {
             main_input.insert_str(&state.draft);
         }
         let open_order = vec![state.id.clone()];
+        let agent_panes = restore_agent_panes(&state);
+        let last_agent_view = if agent_panes.is_empty() {
+            restore_last_agent_view(&state)
+        } else {
+            None
+        };
+        let active_agent_pane = default_active_agent_pane(&agent_panes);
         let live_policy = LivePolicy::new(state.permission_policy);
         ChannelApp {
             state,
             channel_cfg: ChannelConfig::default(),
             keys: ResolvedChannelKeys::from_config(&ChannelKeys::default()),
             store,
+            persist,
+            persist_rx,
+            failed_save_channels: HashSet::new(),
             tx,
             rx,
             bg_tx,
@@ -920,14 +1397,14 @@ impl ChannelApp {
             sidebar_override: None,
             sidebar_chan_hits: Vec::new(),
             sidebar_thread_hits: Vec::new(),
-            sidebar_new_hit: None,
             chan_pill_hit: None,
             dnd_hit: None,
             dispatch_badge_hit: None,
             switcher: ChannelSwitcher::default(),
             input_history: Vec::new(),
             history_idx: None,
-            last_stream_save: Instant::now(),
+            last_stream_save_by_channel: HashMap::new(),
+            last_trace_save_by_channel: HashMap::new(),
             focus: Focus::Main,
             main_input,
             main_to_thread: false,
@@ -937,25 +1414,50 @@ impl ChannelApp {
             thread_switcher: ThreadSwitcher::default(),
             main_scroll_up: 0,
             thread_scroll_up: 0,
+            main_last_scroll_ctx: ScrollPinCtx::default(),
+            thread_last_scroll_ctx: ScrollPinCtx::default(),
+            main_new_below: false,
+            thread_new_below: false,
+            main_jump_bottom_hit: None,
+            thread_jump_bottom_hit: None,
+            agent_panes,
+            last_agent_view,
+            active_agent_pane,
+            hidden_agent_unread: HashSet::new(),
+            pane_filter_picker: None,
+            pane_filter_picker_hits: Vec::new(),
+            prompt_target_hit: None,
+            prompt_effort_hit: None,
+            target_picker: None,
+            target_picker_hits: Vec::new(),
             running: BTreeMap::new(),
             pending: VecDeque::new(),
             notice: None,
             help: false,
+            help_scroll: 0,
             prefix_armed: false,
             stop_picker: false,
+            mode_picker: None,
+            mode_picker_hits: Vec::new(),
             leave_prompt: None,
             daemon_mode: false,
             detach: false,
             effort: EffortPicker::default(),
-            hover: None,
+            usage: UsageModal::default(),
+            usage_tx,
+            usage_rx,
+            hover: Option::None,
             areas: LayoutAreas::default(),
-            msg_hits: Vec::new(),
+            msg_action_hits: Vec::new(),
+            msg_action_menu: None,
+            msg_action_menu_hits: Vec::new(),
             trace_hits: Vec::new(),
             expanded_traces: HashSet::new(),
             main_bodies: BodyCache::default(),
             thread_bodies: BodyCache::default(),
             reply_counts_cache: (String::new(), u64::MAX, HashMap::new()),
             threaded_roots_cache: (String::new(), u64::MAX, Vec::new()),
+            agent_filter_cache: (String::new(), u64::MAX, HashMap::new()),
             scroll_anchor: None,
             header_hits: Vec::new(),
             header_flash: None,
@@ -992,13 +1494,884 @@ impl ChannelApp {
             dispatch_perm_expanded: false,
             tools_expanded: false,
             pending_open: None,
+            pending_editor: None,
+            active_editor: None,
+            pending_raw_ansi: Vec::new(),
+            client_attached: true,
+            away_since: None,
+            away_events: Vec::new(),
+            away_summary: None,
             spinner_tick: 0,
             quit: false,
         }
     }
 
+    pub(super) fn on_client_detached(&mut self) {
+        if self.client_attached {
+            self.client_attached = false;
+            self.away_since = Some(now());
+            self.away_events.clear();
+            self.away_summary = None;
+        }
+    }
+
+    pub(super) fn record_away_event(
+        &mut self,
+        channel_id: String,
+        channel_name: String,
+        member: String,
+        kind: AwayKind,
+    ) {
+        if self.away_events.len() < 40 {
+            self.away_events.push(AwayEvent {
+                channel_id,
+                channel_name,
+                member,
+                kind,
+            });
+        }
+    }
+
+    pub(super) fn on_client_attached(&mut self) {
+        let was_detached = !self.client_attached;
+        self.client_attached = true;
+        let elapsed_secs = self
+            .away_since
+            .take()
+            .map(|t| now().saturating_sub(t))
+            .unwrap_or(0);
+        let events = std::mem::take(&mut self.away_events);
+        if !was_detached {
+            return;
+        }
+        let pending_prompts = self.perm_queue.len()
+            + self.question_queue.len()
+            + self
+                .dispatches
+                .iter()
+                .filter(|d| !matches!(d.kind, DispatchKind::Error { .. }))
+                .count();
+        let mut unread_channels = usize::from(self.state.has_unread());
+        unread_channels += self
+            .bg_channels
+            .values()
+            .filter(|s| s.state.has_unread())
+            .count();
+        if !events.is_empty() {
+            self.away_summary = Some(AwaySummary {
+                elapsed_secs,
+                events,
+                pending_prompts,
+                unread_channels,
+            });
+        } else if self.state.has_unread() {
+            self.state.mark_read();
+        }
+    }
+
+    pub(super) fn dismiss_away_summary(&mut self, jump: bool) {
+        let summary = self.away_summary.take();
+        self.state.mark_read();
+        self.save();
+        if !jump {
+            return;
+        }
+        if !self.perm_queue.is_empty() || !self.question_queue.is_empty() {
+            return;
+        }
+        if !self.dispatches.is_empty() {
+            self.open_dispatch_modal();
+            return;
+        }
+        if let Some(s) = summary
+            && let Some(ev) = s.events.iter().find(|e| {
+                e.channel_id != self.state.id && self.bg_channels.contains_key(&e.channel_id)
+            })
+        {
+            self.switch_channel(&ev.channel_id);
+        }
+    }
+
+    pub(super) fn discard_active_editor(&mut self) {
+        if let Some((_, path)) = self.active_editor.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Some((_, path)) = self.pending_editor.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    pub(super) fn notify_user(&mut self, event: &str, channel: &str, member: &str, summary: &str) {
+        if self.dnd {
+            return;
+        }
+        if self.channel_cfg.notifications.terminal && self.client_attached {
+            let sanitize = |s: &str, max: usize| -> String {
+                crate::util::quote(s, max)
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect()
+            };
+            let ch = sanitize(channel, 32);
+            let who = sanitize(member, 32);
+            let body = sanitize(summary, 96);
+            let seq = format!("\x1b]9;tangent ({ch}): @{who} {body}\x07");
+            self.pending_raw_ansi.push(seq.into_bytes());
+        }
+        if let Some((prog, args)) = self.channel_cfg.notifications.command.split_first()
+            && !prog.trim().is_empty()
+        {
+            let prog = prog.clone();
+            let args = args.to_vec();
+            let event = event.to_string();
+            let channel = channel.to_string();
+            let member = member.to_string();
+            let summary = summary.to_string();
+            // Spawn & wait on a detached helper thread so notification child
+            // processes are always reaped (zero zombies).
+            std::thread::spawn(move || {
+                if let Ok(mut child) = Command::new(&prog)
+                    .args(&args)
+                    .env("TANGENT_EVENT", event)
+                    .env("TANGENT_CHANNEL", channel)
+                    .env("TANGENT_MEMBER", member)
+                    .env("TANGENT_SUMMARY", summary)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
+            });
+        }
+    }
+
+    pub(super) fn request_external_editor(&mut self) {
+        let focus = self.focus;
+        let text = match focus {
+            Focus::Main => self.main_input.text.clone(),
+            Focus::Thread => self.thread_input.text.clone(),
+            Focus::Dispatch => return,
+        };
+        let path =
+            std::env::temp_dir().join(format!("{}.md", crate::util::fresh_id("tangent-edit")));
+        #[cfg(unix)]
+        let write_res = {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut f| f.write_all(text.as_bytes()))
+        };
+        if let Err(e) = write_res {
+            self.say(format!("Couldn't open temp file for $EDITOR: {e}"));
+            return;
+        }
+        self.pending_editor = Some((focus, path));
+    }
+
+    pub(super) fn finish_external_editor(&mut self, focus: Focus, path: &std::path::Path) {
+        let edited = std::fs::read_to_string(path);
+        let _ = std::fs::remove_file(path);
+        match edited {
+            Ok(raw) => {
+                // Trim the single trailing newline most editors add on save.
+                let trimmed = raw
+                    .strip_suffix("\r\n")
+                    .or_else(|| raw.strip_suffix('\n'))
+                    .unwrap_or(&raw);
+                let input = match focus {
+                    Focus::Main | Focus::Dispatch => &mut self.main_input,
+                    Focus::Thread => &mut self.thread_input,
+                };
+                input.clear();
+                input.insert_str(trimmed);
+                let is_empty = input.text.is_empty();
+                let lines = input.text.lines().count();
+                self.history_idx = None;
+                self.say(if is_empty {
+                    "Cleared prompt from $EDITOR".into()
+                } else {
+                    format!(
+                        "Loaded prompt from $EDITOR ({lines} line{})",
+                        if lines == 1 { "" } else { "s" }
+                    )
+                });
+            }
+            Err(e) => self.say(format!("Couldn't read edited prompt: {e}")),
+        }
+    }
+
     fn say(&mut self, msg: impl Into<String>) {
         self.notice = Some((msg.into(), Instant::now()));
+    }
+
+    pub(super) fn jump_to_latest(&mut self, in_thread: bool) {
+        if in_thread {
+            self.thread_scroll_up = 0;
+            self.thread_new_below = false;
+        } else if !self.agent_panes.is_empty() {
+            let idx = self.active_agent_pane.min(self.agent_panes.len() - 1);
+            self.jump_agent_pane_to_latest(idx);
+        } else {
+            self.main_scroll_up = 0;
+            self.main_new_below = false;
+        }
+    }
+
+    pub(super) fn jump_agent_pane_to_latest(&mut self, idx: usize) {
+        if let Some(p) = self.agent_panes.get_mut(idx) {
+            p.scroll_up = 0;
+            p.new_below = false;
+        }
+    }
+
+    fn snapshot_last_agent_view(&mut self) {
+        if self.agent_panes.len() >= 2 {
+            self.last_agent_view = Some(SavedAgentView {
+                panes: self.agent_panes.iter().map(AgentPane::save).collect(),
+                active_pane: self
+                    .active_agent_pane
+                    .min(self.agent_panes.len().saturating_sub(1)),
+            });
+        }
+    }
+
+    /// Opens a side thread and exits Agent View (mutually exclusive).
+    pub(super) fn open_thread_pane(&mut self, root_id: u64) {
+        let had_panes = !self.agent_panes.is_empty();
+        self.snapshot_last_agent_view();
+        self.agent_panes.clear();
+        self.active_agent_pane = 0;
+        self.pane_filter_picker = None;
+        self.msg_action_menu = None;
+        self.open_thread = Some(root_id);
+        self.focus = Focus::Thread;
+        self.thread_scroll_up = 0;
+        if had_panes {
+            self.save();
+        }
+    }
+
+    pub(super) fn open_msg_action_menu(&mut self, hit: MsgActionHit) {
+        if hit.direct_thread_only {
+            self.open_thread_pane(hit.target_id);
+            return;
+        }
+        let thread_label = if hit.replies == 1 {
+            "↳ Open thread (1 reply)".to_string()
+        } else if hit.replies > 1 {
+            format!("↳ Open thread ({} replies)", hit.replies)
+        } else {
+            "↳ Open thread".to_string()
+        };
+        let mut actions = vec![(thread_label, MsgAction::OpenThread(hit.target_id))];
+        if let Some(agent) = hit.agent {
+            actions.push((
+                format!("◫ Open @{agent} in Agent View"),
+                MsgAction::OpenAgentView(agent, hit.msg_id),
+            ));
+        }
+        self.mode_picker = None;
+        self.target_picker = None;
+        self.pane_filter_picker = None;
+        self.msg_action_menu = Some(MsgActionMenu {
+            anchor: hit.rect,
+            actions,
+            sel: 0,
+        });
+    }
+
+    pub(super) fn apply_msg_action(&mut self, action: MsgAction) {
+        self.msg_action_menu = None;
+        match action {
+            MsgAction::OpenThread(id) => self.open_thread_pane(id),
+            MsgAction::OpenAgentView(agent, anchor_msg_id) => {
+                // Ensure `@agent` is visible in Agent View (don't toggle it off
+                // if already open; focus it and scroll straight to the clicked message).
+                let vis = self
+                    .agent_panes
+                    .len()
+                    .min(self.max_agent_panes_allowed().max(1));
+                let already_visible = self.agent_panes[..vis]
+                    .iter()
+                    .position(|p| matches!(&p.filter, PaneFilter::Member(m) if m == &agent));
+                if let Some(idx) = already_visible {
+                    self.active_agent_pane = idx;
+                } else {
+                    self.open_or_toggle_agent_pane(&agent);
+                }
+                if let Some(mid) = anchor_msg_id
+                    && let Some(idx) = self
+                        .agent_panes
+                        .iter()
+                        .position(|p| matches!(&p.filter, PaneFilter::Member(m) if m == &agent))
+                {
+                    self.active_agent_pane = idx;
+                    self.scroll_anchor = Some((ScrollTarget::AgentPane(idx), mid));
+                }
+            }
+        }
+    }
+
+    pub(super) fn max_agent_panes_allowed(&self) -> usize {
+        let cfg_max = self.channel_cfg.max_agent_panes.clamp(2, 6);
+        // Use the full body width (header minus optional sidebar), NOT
+        // `areas.main_msgs.width`, which shrinks while a side thread is open.
+        let body_w = self
+            .areas
+            .header
+            .width
+            .saturating_sub(self.areas.sidebar.map_or(0, |s| s.width + 1));
+        if body_w == 0 {
+            return cfg_max;
+        }
+        let fit = if body_w < 64 {
+            1
+        } else {
+            (((body_w as usize) + 1) / 45).max(2)
+        };
+        cfg_max.min(fit)
+    }
+
+    pub(super) fn pane_filter_choices(&self, pane_idx: usize) -> Vec<PaneFilter> {
+        let vis = self
+            .agent_panes
+            .len()
+            .min(self.max_agent_panes_allowed().max(1));
+        let taken_by_other = |cand: &PaneFilter| {
+            self.agent_panes[..vis]
+                .iter()
+                .enumerate()
+                .any(|(i, p)| i != pane_idx && p.filter == *cand)
+        };
+        let mut out: Vec<PaneFilter> = self
+            .state
+            .active_members()
+            .into_iter()
+            .map(|m| PaneFilter::Member(m.name.clone()))
+            .filter(|cand| !taken_by_other(cand))
+            .collect();
+        if !taken_by_other(&PaneFilter::All) {
+            out.push(PaneFilter::All);
+        }
+        out
+    }
+
+    pub(super) fn agent_is_visible_in_view(&self, member: &str) -> bool {
+        if self.agent_panes.is_empty() {
+            return true;
+        }
+        let vis = self
+            .agent_panes
+            .len()
+            .min(self.max_agent_panes_allowed().max(1));
+        self.agent_panes[..vis].iter().any(|p| match &p.filter {
+            PaneFilter::All => true,
+            PaneFilter::Member(m) => m == member,
+        })
+    }
+
+    pub(super) fn clear_visible_hidden_unread(&mut self) {
+        if self.agent_panes.is_empty() {
+            self.hidden_agent_unread.clear();
+            return;
+        }
+        let vis = self
+            .agent_panes
+            .len()
+            .min(self.max_agent_panes_allowed().max(1));
+        if self.agent_panes[..vis]
+            .iter()
+            .any(|p| p.filter == PaneFilter::All)
+        {
+            self.hidden_agent_unread.clear();
+            return;
+        }
+        let visible: Vec<String> = self.agent_panes[..vis]
+            .iter()
+            .filter_map(|p| match &p.filter {
+                PaneFilter::Member(m) => Some(m.clone()),
+                PaneFilter::All => None,
+            })
+            .collect();
+        self.hidden_agent_unread
+            .retain(|m| !visible.iter().any(|v| v == m));
+    }
+
+    pub(super) fn jump_panes_for_targets(&mut self, targets: &[String]) {
+        if self.agent_panes.is_empty() {
+            self.main_scroll_up = 0;
+            self.main_new_below = false;
+            return;
+        }
+        let vis = self
+            .agent_panes
+            .len()
+            .min(self.max_agent_panes_allowed().max(1));
+        let isolated: Vec<String> = self.agent_panes[..vis]
+            .iter()
+            .filter_map(|p| match &p.filter {
+                PaneFilter::Member(m) => Some(m.clone()),
+                PaneFilter::All => None,
+            })
+            .collect();
+        for p in &mut self.agent_panes {
+            let matches = match &p.filter {
+                PaneFilter::All => {
+                    // Only jump `Main` when the sent message actually appears in
+                    // `Main` (not when every target is isolated in its own pane).
+                    targets.is_empty()
+                        || !targets.iter().all(|t| isolated.iter().any(|iso| iso == t))
+                }
+                PaneFilter::Member(m) => targets.is_empty() || targets.iter().any(|t| t == m),
+            };
+            if matches {
+                p.scroll_up = 0;
+                p.new_below = false;
+            }
+        }
+    }
+
+    pub(super) fn focus_and_jump_agent(&mut self, member: &str) {
+        self.focus = Focus::Main;
+        if self.agent_panes.is_empty() {
+            self.jump_to_latest(false);
+            return;
+        }
+        let vis = self
+            .agent_panes
+            .len()
+            .min(self.max_agent_panes_allowed().max(1));
+        if let Some(idx) = self.agent_panes[..vis]
+            .iter()
+            .position(|p| matches!(&p.filter, PaneFilter::Member(m) if m == member))
+        {
+            self.active_agent_pane = idx;
+            self.jump_agent_pane_to_latest(idx);
+        } else if let Some(idx) = self.agent_panes[..vis]
+            .iter()
+            .position(|p| p.filter == PaneFilter::All)
+        {
+            self.active_agent_pane = idx;
+            self.jump_agent_pane_to_latest(idx);
+        } else {
+            self.jump_to_latest(false);
+        }
+    }
+
+    fn is_current_target(&self, member: &str) -> bool {
+        let targets = self.main_draft_targets();
+        targets.len() == 1 && targets[0] == member
+    }
+
+    fn most_recent_other_running(&self, exclude: &str) -> Option<String> {
+        self.running
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str() != exclude
+                    && self
+                        .state
+                        .members
+                        .get(name.as_str())
+                        .is_some_and(|m| m.enabled)
+            })
+            .max_by_key(|(_, rt)| rt.started)
+            .map(|(name, _)| name.clone())
+    }
+
+    pub(super) fn open_or_toggle_agent_pane(&mut self, member: &str) {
+        if !self.state.members.get(member).is_some_and(|m| m.enabled) {
+            self.say(format!("@{member} is not active in this channel"));
+            return;
+        }
+        // Validate terminal width BEFORE closing any open thread so a failed
+        // split attempt never disrupts the user's current view.
+        if self.agent_panes.is_empty() && self.max_agent_panes_allowed() < 2 {
+            self.say("Terminal too narrow for Agent View split (need ≥ 64 cols)");
+            return;
+        }
+
+        self.open_thread = None;
+        self.focus = Focus::Main;
+        self.pane_filter_picker = None;
+        self.target_picker = None;
+        self.msg_action_menu = None;
+
+        if self.agent_panes.is_empty() {
+            if self.is_current_target(member) {
+                // Isolating who you're currently talking to: keep them on the
+                // left and show the most recently started running peer (or
+                // `Others`) on the right.
+                let right = self
+                    .most_recent_other_running(member)
+                    .map(PaneFilter::Member)
+                    .unwrap_or(PaneFilter::All);
+                let right_lbl = right.label();
+                self.agent_panes = vec![
+                    AgentPane::new(PaneFilter::Member(member.to_string())),
+                    AgentPane::new(right),
+                ];
+                self.active_agent_pane = 0;
+                self.clear_visible_hidden_unread();
+                self.save();
+                self.say(format!(
+                    "Agent View: @{member} | {right_lbl} (click [x] or pill to close)"
+                ));
+            } else {
+                // Isolating another agent: keep `Others` (including your
+                // current target) on the left and pop `@member` to the right.
+                self.agent_panes = vec![
+                    AgentPane::new(PaneFilter::All),
+                    AgentPane::new(PaneFilter::Member(member.to_string())),
+                ];
+                self.active_agent_pane = 1;
+                self.clear_visible_hidden_unread();
+                self.save();
+                self.say(format!(
+                    "Agent View: Others | @{member} (click [x] or pill to close)"
+                ));
+            }
+            return;
+        }
+
+        let vis_count = self
+            .agent_panes
+            .len()
+            .min(self.max_agent_panes_allowed().max(1));
+        if let Some(pos) = self
+            .agent_panes
+            .iter()
+            .position(|p| matches!(&p.filter, PaneFilter::Member(m) if m == member))
+        {
+            if pos < vis_count {
+                // Visible pane: toggle it off cleanly.
+                self.close_agent_pane(pos);
+            } else {
+                // Hidden because the terminal narrowed (e.g. reattached over SSH):
+                // swap it into a visible slot instead of deleting it!
+                let slot = self.agent_panes[..vis_count]
+                    .iter()
+                    .position(|p| p.filter == PaneFilter::All)
+                    .unwrap_or_else(|| {
+                        if vis_count >= 2 {
+                            1 - self.active_agent_pane.min(1)
+                        } else {
+                            0
+                        }
+                    });
+                self.agent_panes.swap(slot, pos);
+                self.active_agent_pane = slot;
+                self.clear_visible_hidden_unread();
+                self.save();
+                self.say(format!("Brought @{member} pane into view"));
+            }
+            return;
+        }
+
+        let max_allowed = self.max_agent_panes_allowed().max(2);
+        if self.agent_panes.len() < max_allowed {
+            self.agent_panes
+                .push(AgentPane::new(PaneFilter::Member(member.to_string())));
+            self.active_agent_pane = self.agent_panes.len() - 1;
+            self.clear_visible_hidden_unread();
+            self.save();
+            self.say(format!("Added @{member} pane to Agent View"));
+        } else {
+            // Prefer replacing a visible `Main` pane first so clicking a 2nd agent
+            // pill gives `[@agent2 | @agent1]`; otherwise replace the non-active visible pane.
+            let slot = self.agent_panes[..vis_count]
+                .iter()
+                .position(|p| p.filter == PaneFilter::All)
+                .unwrap_or_else(|| {
+                    if vis_count >= 2 {
+                        1 - self.active_agent_pane.min(1)
+                    } else {
+                        self.active_agent_pane.min(vis_count.saturating_sub(1))
+                    }
+                });
+            self.agent_panes[slot] = AgentPane::new(PaneFilter::Member(member.to_string()));
+            self.active_agent_pane = slot;
+            self.clear_visible_hidden_unread();
+            self.save();
+            self.say(format!("Switched pane {} → @{member}", slot + 1));
+        }
+    }
+
+    pub(super) fn close_agent_pane(&mut self, idx: usize) {
+        if idx >= self.agent_panes.len() {
+            return;
+        }
+        self.pane_filter_picker = None;
+        // Closing one of two specific agent panes (`@a | @b`) returns to
+        // `@remaining | Others` (if remaining is your current target) or
+        // `Others | @remaining` rather than dropping the remaining pane.
+        if self.agent_panes.len() == 2
+            && self
+                .agent_panes
+                .iter()
+                .all(|p| matches!(p.filter, PaneFilter::Member(_)))
+        {
+            let other = 1 - idx;
+            let rem_is_target = match &self.agent_panes[other].filter {
+                PaneFilter::Member(m) => self.is_current_target(m),
+                PaneFilter::All => false,
+            };
+            let remaining_lbl = self.agent_panes[other].filter.label();
+            self.agent_panes[idx] = AgentPane::new(PaneFilter::All);
+            if rem_is_target {
+                if other == 1 {
+                    self.agent_panes.swap(0, 1);
+                }
+                self.active_agent_pane = 0;
+                self.clear_visible_hidden_unread();
+                self.save();
+                self.say(format!("Agent View: {remaining_lbl} | Others"));
+            } else {
+                if idx == 1 {
+                    self.agent_panes.swap(0, 1);
+                }
+                self.active_agent_pane = 1;
+                self.clear_visible_hidden_unread();
+                self.save();
+                self.say(format!("Agent View: Others | {remaining_lbl}"));
+            }
+            return;
+        }
+        if self.agent_panes.len() == 2 {
+            // Closing this pane exits Agent View; snapshot the 2-pane layout
+            // before removing `idx` so `Ctrl-S` restores it cleanly.
+            self.snapshot_last_agent_view();
+        }
+        self.agent_panes.remove(idx);
+        if self.agent_panes.len() < 2 {
+            self.close_agent_view();
+            self.say("Closed Agent View");
+        } else {
+            if self.active_agent_pane >= self.agent_panes.len() {
+                self.active_agent_pane = self.agent_panes.len() - 1;
+            }
+            self.clear_visible_hidden_unread();
+            self.save();
+        }
+    }
+
+    pub(super) fn close_agent_view(&mut self) {
+        let had_panes = !self.agent_panes.is_empty();
+        self.snapshot_last_agent_view();
+        self.agent_panes.clear();
+        self.active_agent_pane = 0;
+        self.pane_filter_picker = None;
+        self.hidden_agent_unread.clear();
+        if had_panes {
+            self.save();
+        }
+    }
+
+    /// Toggles between unified timeline and the remembered Agent View split
+    /// (`Ctrl-S` / header `Split` pill), preserving pane assignments, order,
+    /// scroll positions, expanded traces, and active pane focus.
+    pub(super) fn toggle_agent_view_split(&mut self) {
+        if !self.agent_panes.is_empty() {
+            self.snapshot_last_agent_view();
+            self.agent_panes.clear();
+            self.active_agent_pane = 0;
+            self.pane_filter_picker = None;
+            self.hidden_agent_unread.clear();
+            self.focus = Focus::Main;
+            self.save();
+            self.say("Unified view (Ctrl-S to restore split)");
+            return;
+        }
+        if self.max_agent_panes_allowed() < 2 {
+            self.say("Terminal too narrow for Agent View split (need ≥ 64 cols)");
+            return;
+        }
+        if let Some(saved) = self.last_agent_view.take() {
+            let mut restored: Vec<AgentPane> = Vec::new();
+            for sp in saved.panes {
+                let valid = match &sp.filter {
+                    PaneFilter::All => true,
+                    PaneFilter::Member(m) => self.state.members.get(m).is_some_and(|st| st.enabled),
+                };
+                if valid && !restored.iter().any(|p| p.filter == sp.filter) {
+                    restored.push(AgentPane::restore(sp));
+                }
+            }
+            if restored.len() >= 2 {
+                let summary = restored
+                    .iter()
+                    .map(|p| p.filter.label())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                self.open_thread = None;
+                self.focus = Focus::Main;
+                self.pane_filter_picker = None;
+                self.target_picker = None;
+                self.msg_action_menu = None;
+                self.active_agent_pane = saved.active_pane.min(restored.len() - 1);
+                self.agent_panes = restored;
+                self.clear_visible_hidden_unread();
+                self.save();
+                self.say(format!("Agent View: {summary} (Ctrl-S for unified)"));
+                return;
+            }
+        }
+        // First time pressing Ctrl-S with no remembered layout yet: open a
+        // fresh split centered on the current target (or first active agent).
+        let target = self
+            .main_draft_targets()
+            .into_iter()
+            .next()
+            .or_else(|| self.state.active_members().first().map(|m| m.name.clone()));
+        if let Some(member) = target {
+            self.open_or_toggle_agent_pane(&member);
+        } else {
+            self.say("No active agents in channel");
+        }
+    }
+
+    pub(super) fn set_agent_pane_filter(&mut self, pane_idx: usize, filter: PaneFilter) {
+        if pane_idx < self.agent_panes.len() {
+            // Prevent duplicate panes: if another pane already shows `filter`,
+            // swap the two panes so both keep their scroll positions intact.
+            if let Some(other_idx) = self
+                .agent_panes
+                .iter()
+                .enumerate()
+                .find(|(i, p)| *i != pane_idx && p.filter == filter)
+                .map(|(i, _)| i)
+            {
+                self.agent_panes.swap(pane_idx, other_idx);
+                self.active_agent_pane = pane_idx;
+            } else if let Some(p) = self.agent_panes.get_mut(pane_idx) {
+                p.filter = filter;
+                p.scroll_up = 0;
+                p.new_below = false;
+                p.last_scroll_ctx = ScrollPinCtx::default();
+            }
+            self.clear_visible_hidden_unread();
+            self.save();
+        }
+        self.pane_filter_picker = None;
+    }
+
+    pub(super) fn run_view_command(&mut self, arg: &str) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            if !self.agent_panes.is_empty() {
+                self.close_agent_view();
+                self.say("Closed Agent View");
+            } else if let Some(first) = self.state.active_members().first().map(|m| m.name.clone())
+            {
+                self.open_or_toggle_agent_pane(&first);
+            } else {
+                self.say("No active agents in channel");
+            }
+            return;
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        if matches!(lc.as_str(), "off" | "close" | "none" | "single") {
+            if self.agent_panes.is_empty() {
+                self.say("Agent View is already off");
+            } else {
+                self.close_agent_view();
+                self.say("Closed Agent View");
+            }
+            return;
+        }
+        let max_allowed = self.max_agent_panes_allowed();
+        if max_allowed < 2 {
+            self.say("Terminal too narrow for Agent View split (need ≥ 64 cols)");
+            return;
+        }
+        let mut filters: Vec<PaneFilter> = Vec::new();
+        for tok in trimmed.split_whitespace() {
+            let name = tok.trim_start_matches('@').to_ascii_lowercase();
+            let filter = if matches!(name.as_str(), "all" | "main" | "others") {
+                PaneFilter::All
+            } else if let Some(m) = self
+                .state
+                .active_members()
+                .into_iter()
+                .find(|m| m.name.eq_ignore_ascii_case(&name))
+            {
+                PaneFilter::Member(m.name.clone())
+            } else {
+                self.say(format!(
+                    "unknown active member `{tok}` (or use `others` / `main` / `off`)"
+                ));
+                return;
+            };
+            if !filters.contains(&filter) {
+                filters.push(filter);
+            }
+        }
+        if filters.is_empty() {
+            self.say("usage: /view [agent1 agent2 | others | off]");
+            return;
+        }
+        let mut focus_idx = 0usize;
+        if filters.len() == 1 {
+            match filters[0].clone() {
+                PaneFilter::Member(m) => {
+                    // Match clicking the header pill: current target goes left
+                    // (paired with another running agent or Others); any other
+                    // agent goes right (with Others on the left).
+                    if self.is_current_target(&m) {
+                        let right = self
+                            .most_recent_other_running(&m)
+                            .map(PaneFilter::Member)
+                            .unwrap_or(PaneFilter::All);
+                        filters.push(right);
+                        focus_idx = 0;
+                    } else {
+                        filters.insert(0, PaneFilter::All);
+                        focus_idx = 1;
+                    }
+                }
+                PaneFilter::All => {
+                    if let Some(first) = self
+                        .state
+                        .active_members()
+                        .into_iter()
+                        .next()
+                        .map(|m| PaneFilter::Member(m.name.clone()))
+                    {
+                        filters.push(first);
+                        focus_idx = 0;
+                    } else {
+                        self.say("Need at least one active agent for Agent View split");
+                        return;
+                    }
+                }
+            }
+        }
+        let truncated = filters.len() > max_allowed;
+        filters.truncate(max_allowed);
+        let summary = filters
+            .iter()
+            .map(PaneFilter::label)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        self.open_thread = None;
+        self.focus = Focus::Main;
+        self.pane_filter_picker = None;
+        self.agent_panes = filters.into_iter().map(AgentPane::new).collect();
+        self.active_agent_pane = focus_idx.min(self.agent_panes.len().saturating_sub(1));
+        self.clear_visible_hidden_unread();
+        self.save();
+        if truncated {
+            self.say(format!(
+                "Agent View: {summary} (clamped to max {max_allowed} panes)"
+            ));
+        } else {
+            self.say(format!("Agent View: {summary}"));
+        }
     }
 
     pub(super) fn total_running_turns(&self) -> usize {
@@ -1024,37 +2397,171 @@ impl ChannelApp {
             .or(self.workspace_save_error.as_ref())
     }
 
-    fn record_channel_save_result(&mut self, res: Result<()>) {
-        match res {
-            Ok(()) => self.channel_save_error = None,
-            Err(e) => {
-                self.channel_save_error = Some((format!("Save failed: {e}"), Instant::now()));
+    pub(super) fn can_batch_printable_keys(&self) -> bool {
+        self.leave_prompt.is_none()
+            && !self.effort.open
+            && !self.usage.open
+            && !self.stop_picker
+            && !self.switcher.open
+            && self.mode_picker.is_none()
+            && self.target_picker.is_none()
+            && self.pane_filter_picker.is_none()
+            && self.msg_action_menu.is_none()
+            && self.away_summary.is_none()
+            && self.focus != Focus::Dispatch
+            && !self.thread_switcher.open
+            && self.perm_queue.is_empty()
+            && self.question_queue.is_empty()
+            && !self.prefix_armed
+            && !self.help
+    }
+
+    fn record_channel_save_outcome(&mut self, id: String, ok: bool, err: Option<String>) {
+        if ok {
+            self.failed_save_channels.remove(&id);
+            if self.failed_save_channels.is_empty() {
+                self.channel_save_error = None;
             }
+        } else if let Some(msg) = err {
+            self.failed_save_channels.insert(id);
+            self.channel_save_error = Some((format!("Save failed: {msg}"), Instant::now()));
         }
     }
 
+    fn record_workspace_save_outcome(&mut self, ok: bool, err: Option<String>) {
+        if ok {
+            self.workspace_save_error = None;
+        } else if let Some(msg) = err {
+            self.workspace_save_error =
+                Some((format!("Workspace save failed: {msg}"), Instant::now()));
+        }
+    }
+
+    #[cfg(test)]
+    fn record_channel_save_result(&mut self, res: Result<()>) {
+        let id = self.state.id.clone();
+        match res {
+            Ok(()) => self.record_channel_save_outcome(id, true, None),
+            Err(e) => self.record_channel_save_outcome(id, false, Some(format!("{e}"))),
+        }
+    }
+
+    #[cfg(test)]
     fn record_workspace_save_result(&mut self, res: Result<()>) {
         match res {
-            Ok(()) => self.workspace_save_error = None,
-            Err(e) => {
-                self.workspace_save_error =
-                    Some((format!("Workspace save failed: {e}"), Instant::now()));
+            Ok(()) => self.record_workspace_save_outcome(true, None),
+            Err(e) => self.record_workspace_save_outcome(false, Some(format!("{e}"))),
+        }
+    }
+
+    pub(super) fn drain_persist_outcomes(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(out) = self.persist_rx.try_recv() {
+            changed = true;
+            match out {
+                PersistOutcome::ChannelSaved { id, ok, err } => {
+                    self.record_channel_save_outcome(id, ok, err);
+                }
+                PersistOutcome::ChannelDeleteFailed { err } => {
+                    self.say(format!("Couldn't delete channel files: {err}"));
+                }
+                PersistOutcome::WorkspaceSaved { ok, err } => {
+                    self.record_workspace_save_outcome(ok, err);
+                }
             }
         }
+        changed
+    }
+
+    pub(super) fn flush_persistence(&mut self) {
+        if let Some(worker) = &self.persist {
+            worker.flush();
+        }
+        self.drain_persist_outcomes();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_store(&mut self, store: ChannelStore) {
+        if let Some(mut old) = self.persist.take() {
+            old.shutdown();
+        }
+        let (ptx, prx) = mpsc::channel();
+        self.persist = Some(PersistenceWorker::spawn(store.clone(), ptx));
+        self.persist_rx = prx;
+        self.store = Some(store);
+    }
+
+    pub(super) fn delete_channel_files(&mut self, id: &str) {
+        self.failed_save_channels.remove(id);
+        self.last_stream_save_by_channel.remove(id);
+        self.last_trace_save_by_channel.remove(id);
+        if self.failed_save_channels.is_empty() {
+            self.channel_save_error = None;
+        }
+        if let Some(worker) = &self.persist {
+            worker.enqueue_delete(id.to_string());
+        } else if let Some(store) = &self.store {
+            let _ = store.delete(id);
+        }
+    }
+
+    fn sync_agent_pane_state(&mut self) {
+        self.state.draft = self.main_input.text.clone();
+        self.state.agent_panes = self
+            .agent_panes
+            .iter()
+            .map(|p| p.filter.to_storage_key())
+            .collect();
+        self.state.last_agent_panes = if self.agent_panes.len() >= 2 {
+            self.state.agent_panes.clone()
+        } else if let Some(saved) = &self.last_agent_view {
+            saved
+                .panes
+                .iter()
+                .map(|p| p.filter.to_storage_key())
+                .collect()
+        } else {
+            Vec::new()
+        };
     }
 
     fn save(&mut self) {
-        self.state.draft = self.main_input.text.clone();
-        let res = self.store.as_ref().map(|store| store.save(&self.state));
-        if let Some(res) = res {
-            self.record_channel_save_result(res);
+        self.sync_agent_pane_state();
+        if let Some(worker) = &self.persist {
+            worker.enqueue_save(self.state.clone(), true);
+        }
+    }
+
+    fn save_checkpoint(&mut self) {
+        self.sync_agent_pane_state();
+        if let Some(worker) = &self.persist {
+            worker.enqueue_save(self.state.clone(), false);
+        }
+    }
+
+    /// Shuts down and returns the exit code, or the error if the final save
+    /// failed (the UI is gone by then, so the footer can't show it).
+    fn shutdown_and_report(&mut self) -> Result<i32> {
+        self.shutdown();
+        let failed = self
+            .channel_save_error
+            .take()
+            .or_else(|| self.workspace_save_error.take());
+        match failed {
+            Some((msg, _)) => Err(anyhow::anyhow!("{msg}")),
+            None => Ok(0),
         }
     }
 
     fn save_channel_state(&mut self, st: &ChannelState) {
-        let res = self.store.as_ref().map(|store| store.save(st));
-        if let Some(res) = res {
-            self.record_channel_save_result(res);
+        if let Some(worker) = &self.persist {
+            worker.enqueue_save(st.clone(), true);
+        }
+    }
+
+    fn save_channel_checkpoint(&mut self, st: &ChannelState) {
+        if let Some(worker) = &self.persist {
+            worker.enqueue_save(st.clone(), false);
         }
     }
 
@@ -1065,10 +2572,10 @@ impl ChannelApp {
             active_channel: self.state.id.clone(),
             archived_channels: self.archived_channels.clone(),
             dnd: self.dnd,
+            sidebar_override: self.sidebar_override,
         };
-        let res = self.store.as_ref().map(|store| store.save_workspace(&ws));
-        if let Some(res) = res {
-            self.record_workspace_save_result(res);
+        if let Some(worker) = &self.persist {
+            worker.enqueue_workspace(ws);
         }
     }
 
@@ -1100,9 +2607,10 @@ impl ChannelApp {
 
     /// Advances periodic timers and returns `true` when the frame needs a redraw.
     fn tick(&mut self) -> bool {
-        let mut changed = false;
-        let any_running =
-            !self.running.is_empty() || self.bg_channels.values().any(|s| !s.running.is_empty());
+        let mut changed = self.drain_persist_outcomes() | self.drain_usage_results();
+        let any_running = !self.running.is_empty()
+            || self.bg_channels.values().any(|s| !s.running.is_empty())
+            || !self.usage.pending.is_empty();
         if any_running {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
             changed = true;
@@ -1112,7 +2620,20 @@ impl ChannelApp {
             .as_ref()
             .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(5))
         {
-            self.save();
+            let retry_ids: Vec<String> = self.failed_save_channels.iter().cloned().collect();
+            if retry_ids.is_empty() {
+                self.save();
+            } else {
+                for cid in retry_ids {
+                    if cid == self.state.id {
+                        self.save();
+                    } else if let Some(st) = self.bg_channels.get(&cid).map(|s| s.state.clone()) {
+                        self.save_channel_state(&st);
+                    } else {
+                        self.failed_save_channels.remove(&cid);
+                    }
+                }
+            }
             changed = true;
         }
         if self
@@ -1196,6 +2717,22 @@ impl ChannelApp {
                     }
                 }
                 slot.state.draft = slot.main_input.text.clone();
+                slot.state.agent_panes = slot
+                    .agent_panes
+                    .iter()
+                    .map(|p| p.filter.to_storage_key())
+                    .collect();
+                slot.state.last_agent_panes = if slot.agent_panes.len() >= 2 {
+                    slot.state.agent_panes.clone()
+                } else if let Some(saved) = &slot.last_agent_view {
+                    saved
+                        .panes
+                        .iter()
+                        .map(|p| p.filter.to_storage_key())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 slot.state.clone()
             })
             .collect();
@@ -1206,6 +2743,10 @@ impl ChannelApp {
             self.save();
         }
         self.save_workspace();
+        if let Some(worker) = self.persist.as_mut() {
+            worker.shutdown();
+        }
+        self.drain_persist_outcomes();
     }
 }
 

@@ -233,7 +233,7 @@ fn channel_switcher_puts_archived_channels_at_bottom_under_heading() {
     let _ = std::fs::remove_dir_all(&dir);
     let store = ChannelStore::at(dir.clone());
     let mut app = app();
-    app.store = Some(store.clone());
+    app.set_store(store.clone());
     app.state.name = "active-work".into();
     store.save(&app.state).unwrap();
 
@@ -353,6 +353,7 @@ fn channel_switcher_puts_archived_channels_at_bottom_under_heading() {
     app.create_new_channel("");
     let empty_id = app.state.id.clone();
     app.archive_active_channel();
+    app.flush_persistence();
     assert!(!app.archived_channels.contains(&empty_id));
     assert!(
         store.load(&empty_id).is_err(),
@@ -459,6 +460,7 @@ fn bootstrap_preserves_workspace_on_resume_and_preserves_archives_after_done_qui
             active_channel: "ch-open-1".into(),
             archived_channels: vec!["ch-arch-1".into(), "ch-arch-2".into()],
             dnd: true,
+            sidebar_override: Some(false),
         })
         .unwrap();
 
@@ -480,6 +482,12 @@ fn bootstrap_preserves_workspace_on_resume_and_preserves_archives_after_done_qui
     assert_eq!(resumed.bg_channels.len(), 2);
     assert_eq!(resumed.archived_channels, vec!["ch-arch-1", "ch-arch-2"]);
     assert!(resumed.dnd);
+    assert_eq!(
+        resumed.sidebar_override,
+        Some(false),
+        "hidden sidebar preference must persist across restarts"
+    );
+    drop(resumed);
 
     // 2. `/done` -> `q` on an unused last channel deletes its file AND `shutdown()`
     //    must NOT recreate it, while keeping `archived_channels` intact in workspace.json.
@@ -494,6 +502,7 @@ fn bootstrap_preserves_workspace_on_resume_and_preserves_archives_after_done_qui
             active_channel: "ch-unused-last".into(),
             archived_channels: vec!["ch-arch-1".into(), "ch-arch-2".into()],
             dnd: true,
+            sidebar_override: Some(false),
         })
         .unwrap();
 
@@ -526,6 +535,7 @@ fn bootstrap_preserves_workspace_on_resume_and_preserves_archives_after_done_qui
     .unwrap();
     assert_eq!(next_start.archived_channels, vec!["ch-arch-1", "ch-arch-2"]);
     assert!(next_start.dnd);
+    assert_eq!(next_start.sidebar_override, Some(false));
     assert_eq!(next_start.open_order.len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);

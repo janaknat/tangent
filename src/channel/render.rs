@@ -49,8 +49,8 @@ pub(super) fn compute_layout(
     let body_y = area.y + header.height;
     let body_h = area.height.saturating_sub(header.height + status.height);
     let body = Rect::new(area.x, body_y, area.width, body_h);
-    let mrows = main_text_rows.clamp(1, 5);
-    let trows = thread_text_rows.clamp(1, 5);
+    let mrows = main_text_rows.clamp(1, 8);
+    let trows = thread_text_rows.clamp(1, 8);
 
     if !has_thread {
         let max_in = body.height.saturating_sub(2).max(2).min(body.height);
@@ -174,6 +174,7 @@ pub(super) fn member_color(state: &ChannelState, name: &str) -> Color {
     match name {
         "you" => Color::Indexed(75),
         "system" => Color::DarkGray,
+        "tangent" => Color::Cyan,
         "claude" => Color::Yellow,
         "gemini" | "agy" => Color::Cyan,
         "chatgpt" | "codex" => Color::Indexed(114),
@@ -249,6 +250,7 @@ impl ChannelApp {
     pub(super) fn toggle_sidebar(&mut self) {
         let cur = self.sidebar_visible(self.areas.header.width.max(120));
         self.sidebar_override = Some(!cur);
+        self.save_workspace();
         self.say(if !cur {
             "Sidebar shown (C-\\ b to hide)"
         } else {
@@ -318,16 +320,19 @@ impl ChannelApp {
             self.areas.sidebar = Some(Rect::new(area.x, body_y, SIDEBAR_WIDTH, body_h));
             self.areas.sidebar_divider = Some(Rect::new(area.x + SIDEBAR_WIDTH, body_y, 1, body_h));
         }
-        self.msg_hits.clear();
+        self.msg_action_hits.clear();
+        self.msg_action_menu_hits.clear();
         self.trace_hits.clear();
         self.header_hits.clear();
         self.live_strip_hits.clear();
+        self.usage.rect = None;
+        self.usage.refresh_hit = None;
+        self.usage.close_hit = None;
         self.chan_pill_hit = None;
         self.dnd_hit = None;
         self.dispatch_badge_hit = None;
         self.sidebar_chan_hits.clear();
         self.sidebar_thread_hits.clear();
-        self.sidebar_new_hit = None;
         self.dispatch_hits.clear();
         self.switcher.hits.clear();
         self.thread_switcher.hits.clear();
@@ -340,6 +345,10 @@ impl ChannelApp {
         self.perm_inspect_hit = None;
         self.question_hits.clear();
         self.inline_prompt_rect = None;
+        self.prompt_target_hit = None;
+        self.prompt_effort_hit = None;
+        self.target_picker_hits.clear();
+        self.pane_filter_picker_hits.clear();
         // Forget an Esc-dismissal once the cursor leaves that `@token`.
         if let Some((focus, at)) = self.mention_dismissed {
             let input = match focus {
@@ -435,7 +444,11 @@ impl ChannelApp {
             } else {
                 (main_msgs_area, None)
             };
-        self.draw_main_messages(f, main_msgs_area);
+        if self.agent_panes.is_empty() {
+            self.draw_main_messages(f, main_msgs_area);
+        } else {
+            self.draw_agent_panes(f, main_msgs_area);
+        }
         if let Some(la) = live_strip_area {
             self.draw_live_strip(f, la);
         }
@@ -498,8 +511,20 @@ impl ChannelApp {
         self.draw_status(f, self.areas.status);
         if self.help {
             self.draw_help(f, area);
+        } else if self.away_summary.is_some() {
+            self.draw_away_summary(f, area);
+        } else if self.mode_picker.is_some() {
+            self.draw_mode_picker(f, area);
+        } else if self.target_picker.is_some() {
+            self.draw_target_picker(f, area);
+        } else if self.pane_filter_picker.is_some() {
+            self.draw_pane_filter_picker(f, area);
+        } else if self.msg_action_menu.is_some() {
+            self.draw_msg_action_menu(f, area);
         } else if self.effort.open {
             self.draw_effort_picker(f, area);
+        } else if self.usage.open {
+            self.draw_usage_modal(f, area);
         } else if self.switcher.open {
             self.draw_channel_switcher(f, area);
         } else if self.focus == Focus::Dispatch {
@@ -688,7 +713,7 @@ impl ChannelApp {
             };
             (
                 format!(
-                    " {pfx} … (]: next ch · [: prev ch · -: last ch · j: attention · k: channels · a: HUD · ?: help)"
+                    " {pfx} … (t: target · e: effort · ]: next ch · [: prev ch · -: last ch · j: attention · k: channels · a: HUD · ?: help)"
                 )
                 .into(),
                 Style::default().fg(Color::Yellow),
@@ -702,23 +727,48 @@ impl ChannelApp {
             (format!(" {n}").into(), Style::default().fg(Color::Cyan))
         } else if !self.running.is_empty() {
             // One segment per running agent, each in that agent's colour.
-            let mut spans = vec![Span::raw(" Running: ")];
+            let mut spans = vec![Span::raw(" ")];
+            if let Some(b) = self.state.barriers.first() {
+                let done = b.completed.len() + b.failed.len();
+                spans.push(Span::styled(
+                    format!("{} {done}/{} · ", b.label, b.expected.len()),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            spans.push(Span::raw("Running: "));
             for (i, (n, r)) in self.running.iter().enumerate() {
                 if i > 0 {
                     spans.push(Span::raw(", "));
                 }
-                let phase = match &r.tool {
-                    Some(t) => {
-                        let (verb, _) = tool_verb(t, false);
-                        format!(": {verb}")
+                let phase = if r.compacting {
+                    ": compacting".into()
+                } else {
+                    match &r.tool {
+                        Some(t) => {
+                            let (verb, _) = tool_verb(t, false);
+                            format!(": {verb}")
+                        }
+                        None if r.thinking => ": thinking".into(),
+                        None => String::new(),
                     }
-                    None if r.thinking => ": thinking".into(),
-                    None => String::new(),
                 };
                 spans.push(Span::styled(
                     format!("@{n}{phase} ({}s)", r.started.elapsed().as_secs()),
                     Style::default().fg(member_color(&self.state, n)),
                 ));
+                if r.bypass_launched
+                    && !matches!(
+                        self.state.permission_policy,
+                        PermissionPolicy::Yolo | PermissionPolicy::YoloAll
+                    )
+                {
+                    spans.push(Span::styled(
+                        " [yolo]",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ));
+                }
             }
             let esc_hint = if self.running.len() >= 2 {
                 "Esc pick stop"
@@ -795,6 +845,12 @@ impl ChannelApp {
                 "yolo (writer only)",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
+            PermissionPolicy::YoloAll => (
+                "yolo (all)",
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
         };
         // Reserve width for the longest mode label ("yolo (writer only)") on
         // full-width footers so cycling modes never shifts the text around it.
@@ -810,24 +866,10 @@ impl ChannelApp {
         let compact_mode_label = format!("{mode_raw} ");
         let compact_mode_w = UnicodeWidthStr::width(compact_mode_label.as_str()) as u16;
 
-        let (def_text, def_member) = self.state.default_mention_target();
-        let def_color = def_member
-            .as_deref()
-            .map_or(Color::White, |m| member_color(&self.state, m));
-        let def_spans = vec![
-            Span::styled(" default: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(def_text, Style::default().fg(def_color)),
-            Span::styled(" | ", Style::default().fg(Color::DarkGray)),
-        ];
-        let def_w: u16 = def_spans
-            .iter()
-            .map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16)
-            .sum();
-
         let dnd_lbl = " DND ";
         let dnd_badge_w = UnicodeWidthStr::width(dnd_lbl) as u16;
         let dnd_w: u16 = if self.dnd { 1 + dnd_badge_w } else { 0 };
-        let full_right_w = dnd_w + def_w + mode_w;
+        let full_right_w = dnd_w + 1 + mode_w;
         let compact_right_w = dnd_w + 1 + compact_mode_w;
 
         let build_dnd_span = |drect: Rect| {
@@ -853,17 +895,17 @@ impl ChannelApp {
             Span::styled(dnd_lbl, dst)
         };
 
-        if area.width > full_right_w + 8 {
+        if area.width >= full_right_w + 40 {
             let left_area = Rect::new(area.x, area.y, area.width - full_right_w, 1);
             let right_area = Rect::new(area.right() - full_right_w, area.y, full_right_w, 1);
-            let mut right_spans: Vec<Span<'static>> = Vec::with_capacity(6);
+            let mut right_spans: Vec<Span<'static>> = Vec::with_capacity(4);
             if self.dnd {
                 let drect = Rect::new(right_area.x + 1, area.y, dnd_badge_w, 1);
                 right_spans.push(Span::raw(" "));
                 right_spans.push(build_dnd_span(drect));
                 self.dnd_hit = Some(drect);
             }
-            right_spans.extend(def_spans);
+            right_spans.push(Span::raw(" "));
             right_spans.push(Span::styled(mode_label, mode_style));
             f.render_widget(Paragraph::new(text).style(style), left_area);
             f.render_widget(Paragraph::new(Line::from(right_spans)), right_area);
@@ -886,7 +928,7 @@ impl ChannelApp {
         }
     }
 
-    pub(super) fn draw_help(&self, f: &mut ratatui::Frame, area: Rect) {
+    pub(super) fn draw_help(&mut self, f: &mut ratatui::Frame, area: Rect) {
         let pfx = if self.keys.prefix_label.is_empty() {
             "C-\\"
         } else {
@@ -913,14 +955,35 @@ impl ChannelApp {
         let lines = vec![
             Line::from(" Engineering Team & Commands"),
             Line::from(""),
-            Line::from(" /add <claude|gemini|chatgpt> [--model M]  spawn auto-named agent"),
-            Line::from(" /add <name> [claude|gemini|chatgpt] [--model M]  add custom-named agent"),
+            Line::from(" /add <claude|gemini|chatgpt> [--model M]  add an auto-named agent"),
+            Line::from(" /add <name> [claude|gemini|chatgpt] [--model M]  add a named agent"),
+            Line::from("                             --fresh: start it without recent messages"),
             Line::from(" /remove <name>              remove an added agent from this channel"),
             Line::from(" /writer <name>              hand single-writer edit baton to one agent"),
             Line::from(" /default <name|last|all>    choose where unmentioned messages go"),
+            Line::from(
+                " /view [agent1 agent2 | off] split Agent View by agent (or click header pill)",
+            ),
             Line::from(" /hops [N|default]           set agent-to-agent auto-handoff limit"),
-            Line::from(" /permissions <accept-edits|auto|yolo>"),
-            Line::from("                             set writer tool-approval mode"),
+            Line::from(" /permissions <accept-edits|auto|yolo|yolo-all>"),
+            Line::from(
+                "                             set tool-approval mode (yolo-all: not in threads)",
+            ),
+            Line::from(
+                " /copy [id|code]             copy latest reply, #id, or last code block (OSC 52)",
+            ),
+            Line::from(
+                " /doctor                     check installed CLIs, versions, and auth paths",
+            ),
+            Line::from(
+                " /review [focus]             read-only agents review diff; writer consolidates",
+            ),
+            Line::from(" /diff [base]                post git status & diff summary"),
+            Line::from(" /assign m1: t1; m2: t2      assign parallel per-agent tasks"),
+            Line::from(
+                " /pin [#id|text] · /pins     pin & list channel decisions (survive compaction)",
+            ),
+            Line::from(" /unpin <id>                 remove a pinned channel decision"),
             Line::from(" /model <member> <M>         switch an agent's model (or `default`)"),
             Line::from(" /opt <member> [filter]      list every option that agent's CLI supports"),
             Line::from(" /opt <member> <key> <v>     set an option (`default` clears it)"),
@@ -929,6 +992,7 @@ impl ChannelApp {
                 " /trace [on|off]             toggle full thinking & tool trace ({trace_key})"
             )),
             Line::from(" /open <member>              pop into native claude/gemini/chatgpt TUI"),
+            Line::from(" //<cmd>                     send a native slash command to the agent"),
             Line::from(" @claude @gemini @chatgpt @all  route a single message explicitly"),
             Line::from(""),
             Line::from(" Multi-Channel & Tangerine HUD"),
@@ -951,16 +1015,29 @@ impl ChannelApp {
             Line::from(format!(
                 " {hud_key:<27} attend Tangerine HUD dispatch (y/a/n/j/l)"
             )),
+            Line::from(" /usage [refresh]            unified quota modal across all agents"),
             Line::from(" /dnd                        toggle Do Not Disturb for HUD toasts"),
             Line::from(" /detach                     detach terminal (keep agents running)"),
             Line::from(" ↑ (on empty input)          edit/drop queued follow-up (or history)"),
             Line::from(""),
             Line::from(" Keys & Mouse  (customize under [channel.keys] in config.toml)"),
-            Line::from(" Click message               open Slack thread on that message"),
-            Line::from(" Tab                         switch focus between main and split pane"),
+            Line::from(
+                " Click header pill           open / toggle Agent View split for that agent",
+            ),
             Line::from(format!(
-                " {mode_key:<27} cycle permission mode (accept-edits/auto/yolo)"
+                " Click prompt target / {pfx} t  pick who you're talking to & follow-last mode"
             )),
+            Line::from(format!(
+                " Click prompt effort / {pfx} e  open prompt-docked effort scales for all agents"
+            )),
+            Line::from(" Hover message → pill        open thread / Agent View actions"),
+            Line::from(" Tab                         cycle focus between split panes / thread"),
+            Line::from(format!(
+                " {mode_key:<27} open 1-key permission mode picker (1-4)"
+            )),
+            Line::from(
+                " Shift/Alt-Enter · \\+Enter   insert newline in prompt · Ctrl-G edit in $EDITOR",
+            ),
             Line::from(format!(
                 " {trace_key:<27} expand / collapse thinking & full tool details"
             )),
@@ -971,8 +1048,11 @@ impl ChannelApp {
                 " Ctrl+Enter / {pfx} Enter{:<6} same as >> / <<",
                 ""
             )),
-            Line::from(" Ctrl-S (in thread)          toggle 'Send to main channel also'"),
+            Line::from(" Ctrl-S                      toggle Agent View split / unified timeline"),
             Line::from(" PageUp / PageDown / wheel   scroll timeline"),
+            Line::from(format!(
+                " Ctrl-↓ / Ctrl-End / {pfx} G    jump to latest messages (dismisses New messages pill)"
+            )),
             Line::from(format!(" {steer_key:<27} send immediately mid-turn")),
             Line::from(
                 " Esc / /stop [member|all]    stop running agent (1-key picker when 2+ running)",
@@ -1000,12 +1080,17 @@ impl ChannelApp {
             h,
         );
         f.render_widget(Clear, rect);
+        let max_scroll = lines.len().saturating_sub(h.saturating_sub(2) as usize);
+        self.help_scroll = self.help_scroll.min(max_scroll);
+        let title = if max_scroll > 0 {
+            " tangent help · ↑↓ scroll · Esc close "
+        } else {
+            " tangent help · Esc close "
+        };
         f.render_widget(
-            Paragraph::new(lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" tangent help "),
-            ),
+            Paragraph::new(lines)
+                .scroll((self.help_scroll as u16, 0))
+                .block(Block::default().borders(Borders::ALL).title(title)),
             rect,
         );
     }

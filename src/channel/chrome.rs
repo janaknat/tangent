@@ -6,12 +6,16 @@ impl ChannelApp {
     pub(super) fn draw_header(&mut self, f: &mut ratatui::Frame, area: Rect) {
         let base = Style::default().fg(Color::DarkGray);
         let spin = SPINNER[self.spinner_tick % SPINNER.len()];
+        let lead = if !self.running.is_empty() {
+            format!("{spin} ")
+        } else {
+            String::new()
+        };
         let chan_title = if self.open_order.len() <= 1 {
-            format!(" #{} ", self.state.display_name())
+            format!(" {lead}#{} ", self.state.display_name())
         } else {
             let mut blockers = 0usize;
             let mut interrupted = 0usize;
-            let mut running = 0usize;
             let mut unread = 0usize;
             for cid in &self.open_order {
                 if cid == &self.state.id {
@@ -24,33 +28,28 @@ impl ChannelApp {
                     blockers += 1;
                 } else if slot.state.interrupted {
                     interrupted += 1;
-                } else if !slot.running.is_empty() {
-                    running += 1;
                 } else if slot.state.has_unread() {
                     unread += 1;
                 }
             }
             let mut parts = Vec::new();
             if blockers > 0 {
-                parts.push(format!("?{blockers}"));
+                parts.push(format!("? {blockers}"));
             }
             if interrupted > 0 {
-                parts.push(format!("!{interrupted}"));
-            }
-            if running > 0 {
-                parts.push(format!("{spin}{running}"));
+                parts.push(format!("! {interrupted}"));
             }
             if unread > 0 {
-                parts.push(format!("•{unread}"));
+                parts.push(format!("• {unread}"));
             }
             if parts.is_empty() {
-                format!(
-                    " #{} · {} ",
-                    self.state.display_name(),
-                    self.open_order.len()
-                )
+                format!(" {lead}#{} ", self.state.display_name())
             } else {
-                format!(" #{} · {} ", self.state.display_name(), parts.join(" "))
+                format!(
+                    " {lead}#{} · {} ",
+                    self.state.display_name(),
+                    parts.join("  ")
+                )
             }
         };
         let chan_w = UnicodeWidthStr::width(chan_title.as_str()) as u16;
@@ -81,6 +80,7 @@ impl ChannelApp {
         let mut x = area.x + chan_w;
         let members = self.state.active_members();
         let active_targets = self.main_draft_targets();
+        let in_agent_view = !self.agent_panes.is_empty();
         let waiting_member = self.perm_queue.front().map(|p| p.member.as_str());
         for m in members {
             spans.push(Span::styled(" ", base));
@@ -92,10 +92,13 @@ impl ChannelApp {
             };
             // Always reserve a constant 1-column indicator slot so pills never
             // resize or jump when an agent starts thinking or running tools.
+            let has_hidden_unread = in_agent_view && self.hidden_agent_unread.contains(&m.name);
             let indicator = if waiting_member == Some(m.name.as_str()) {
                 "?"
             } else if self.running.contains_key(&m.name) {
                 spin
+            } else if has_hidden_unread {
+                "•"
             } else {
                 " "
             };
@@ -106,7 +109,17 @@ impl ChannelApp {
                 + pct_text.as_deref().map_or(0, UnicodeWidthStr::width)) as u16;
             let rect = Rect::new(x, area.y, w, 1);
             let color = member_color(&self.state, &m.name);
-            let is_active = active_targets.iter().any(|t| t == &m.name);
+            let vis_panes = self
+                .agent_panes
+                .len()
+                .min(self.max_agent_panes_allowed().max(1));
+            let is_active = if in_agent_view {
+                self.agent_panes[..vis_panes]
+                    .iter()
+                    .any(|p| matches!(&p.filter, PaneFilter::Member(n) if n == &m.name))
+            } else {
+                active_targets.iter().any(|t| t == &m.name)
+            };
             let is_hovered = self.hover.is_some_and(|p| rect.contains(p));
             let is_flashing = self
                 .header_flash
@@ -210,7 +223,7 @@ impl ChannelApp {
         let buf = f.buffer_mut();
         let max_w = area.width.saturating_sub(2) as usize;
 
-        // Top section header: CHANNELS + [ +new ]
+        // Top section header: CHANNELS
         let head = Line::from(Span::styled(
             " CHANNELS",
             Style::default()
@@ -218,23 +231,6 @@ impl ChannelApp {
                 .add_modifier(Modifier::BOLD),
         ));
         Paragraph::new(head).render_into(Rect::new(area.x, area.y, area.width, 1), buf);
-        if area.width >= 16 {
-            let btn = " +new ";
-            let bw = btn.len() as u16;
-            let bx = area.right().saturating_sub(bw + 1);
-            let brect = Rect::new(bx, area.y, bw, 1);
-            let hov = self.hover.is_some_and(|p| brect.contains(p));
-            let bst = if hov {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Gray).bg(Color::Indexed(236))
-            };
-            Paragraph::new(Span::styled(btn, bst)).render_into(brect, buf);
-            self.sidebar_new_hit = Some(brect);
-        }
 
         // Reserve room for the Threads section at the bottom when height allows.
         let threads = self.cached_threaded_roots().to_vec();
@@ -263,14 +259,19 @@ impl ChannelApp {
                 break;
             }
             let is_active = cid == &self.state.id;
-            let (name, has_blocker, interrupted, unread, running, just_done, activity) =
+            let (name, has_blocker, interrupted, unread, running_color, just_done, activity) =
                 if is_active {
+                    let rc = self
+                        .running
+                        .keys()
+                        .next()
+                        .map(|m| member_color(&self.state, m));
                     (
                         self.state.display_name().to_string(),
                         self.channel_has_blocker(cid),
                         self.state.interrupted,
                         false,
-                        !self.running.is_empty(),
+                        rc,
                         false,
                         self.channel_activity_text(&self.state, &self.running, cid, true),
                     )
@@ -291,12 +292,17 @@ impl ChannelApp {
                     } else {
                         self.channel_activity_text(&slot.state, &slot.running, cid, false)
                     };
+                    let rc = slot
+                        .running
+                        .keys()
+                        .next()
+                        .map(|m| member_color(&slot.state, m));
                     (
                         slot.state.display_name().to_string(),
                         self.channel_has_blocker(cid),
                         slot.state.interrupted,
                         unread,
-                        !slot.running.is_empty(),
+                        rc,
                         just_done,
                         act,
                     )
@@ -308,8 +314,8 @@ impl ChannelApp {
                 ("?", TANGERINE_COLOR)
             } else if interrupted {
                 ("!", Color::Red)
-            } else if running {
-                (spin, Color::Yellow)
+            } else if let Some(rc) = running_color {
+                (spin, rc)
             } else if just_done {
                 ("✓", Color::Green)
             } else if unread {
@@ -348,8 +354,8 @@ impl ChannelApp {
                 TANGERINE_COLOR
             } else if just_done {
                 Color::Green
-            } else if running {
-                Color::Yellow
+            } else if let Some(rc) = running_color {
+                rc
             } else {
                 Color::DarkGray
             };

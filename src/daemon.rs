@@ -180,7 +180,7 @@ fn write_raw_frame(w: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()
     w.flush()
 }
 
-fn read_raw_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+pub(crate) fn read_raw_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 4];
     r.read_exact(&mut hdr)?;
     let len = u32::from_be_bytes(hdr) as usize;
@@ -385,6 +385,7 @@ pub enum ClientMsg {
     },
     OpenDone {
         message: String,
+        ok: bool,
         cols: u16,
         rows: u16,
     },
@@ -464,7 +465,10 @@ pub enum ServerMsg {
     Detached {
         reason: String,
     },
-    Shutdown,
+    /// The server has saved and is exiting; `error` says what it couldn't save.
+    Shutdown {
+        error: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +488,8 @@ enum OutboundFrame {
 pub struct ClientWriter {
     tx: SyncSender<OutboundFrame>,
     raw: UnixStream,
+    /// Disconnects once the writer thread has sent its last frame.
+    done: Receiver<()>,
 }
 
 impl ClientWriter {
@@ -491,7 +497,9 @@ impl ClientWriter {
         let raw = stream.try_clone()?;
         let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
         let (tx, rx) = mpsc::sync_channel::<OutboundFrame>(WRITER_QUEUE_CAP);
+        let (done_tx, done) = mpsc::channel::<()>();
         std::thread::spawn(move || {
+            let _done = done_tx;
             let mut s = stream;
             while let Ok(frame) = rx.recv() {
                 let (res, close_after) = match frame {
@@ -505,7 +513,7 @@ impl ClientWriter {
                 }
             }
         });
-        Ok(Self { tx, raw })
+        Ok(Self { tx, raw, done })
     }
 
     pub fn send_ansi(&self, bytes: Vec<u8>) -> bool {
@@ -528,8 +536,17 @@ impl ClientWriter {
         }
     }
 
-    /// Best-effort final notice (e.g. `Detached` or `Shutdown`), then closes
-    /// the socket without ever blocking the daemon loop.
+    /// Final notice before the process exits: waits for it to be sent, but
+    /// never longer than a frozen client may take.
+    pub fn finish_and_wait(self, msg: ServerMsg) {
+        if self.tx.try_send(OutboundFrame::FinalJson(msg)).is_err() {
+            return self.force_close();
+        }
+        let _ = self.done.recv_timeout(CLIENT_WRITE_TIMEOUT);
+    }
+
+    /// Best-effort final notice (e.g. `Detached`), then closes the socket
+    /// without ever blocking the daemon loop.
     pub fn finish_with(self, msg: ServerMsg) {
         if self.tx.try_send(OutboundFrame::FinalJson(msg)).is_err() {
             self.force_close();
@@ -1029,10 +1046,12 @@ pub fn run_client(resume: Option<String>) -> Result<i32> {
     }
 
     let exit_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let shutdown_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let clean_exit = Arc::new(AtomicBool::new(false));
     let (open_tx, open_rx) = mpsc::channel::<OpenNativeRequest>();
 
     let reader_exit = Arc::clone(&exit_reason);
+    let reader_error = Arc::clone(&shutdown_error);
     let reader_clean = Arc::clone(&clean_exit);
     std::thread::spawn(move || {
         let mut stdout = io::stdout();
@@ -1053,7 +1072,8 @@ pub fn run_client(resume: Option<String>) -> Result<i32> {
                             reader_clean.store(true, Ordering::SeqCst);
                             break;
                         }
-                        ServerMsg::Shutdown => {
+                        ServerMsg::Shutdown { error } => {
+                            *reader_error.lock().unwrap() = error;
                             reader_clean.store(true, Ordering::SeqCst);
                             break;
                         }
@@ -1098,14 +1118,20 @@ pub fn run_client(resume: Option<String>) -> Result<i32> {
             }
             let status = cmd.status();
             let _ = crate::channel::enter_terminal();
-            let message = match status {
-                Ok(s) if s.success() => format!("Returned from @{} native TUI", req.member),
-                Ok(s) => format!(
-                    "Returned from @{} native TUI (exit {})",
-                    req.member,
-                    s.code().unwrap_or(-1)
+            let (ok, message) = match status {
+                Ok(s) if s.success() => (true, format!("Returned from @{} native TUI", req.member)),
+                Ok(s) => (
+                    false,
+                    format!(
+                        "Returned from @{} native TUI (exit {})",
+                        req.member,
+                        s.code().unwrap_or(-1)
+                    ),
                 ),
-                Err(e) => format!("launching native `{}` for @{}: {e}", req.prog, req.member),
+                Err(e) => (
+                    false,
+                    format!("launching native `{}` for @{}: {e}", req.prog, req.member),
+                ),
             };
             let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((120, 36));
             last_cols = cols;
@@ -1115,6 +1141,7 @@ pub fn run_client(resume: Option<String>) -> Result<i32> {
                     &mut *w,
                     &ClientMsg::OpenDone {
                         message,
+                        ok,
                         cols,
                         rows,
                     },
@@ -1202,6 +1229,10 @@ pub fn run_client(resume: Option<String>) -> Result<i32> {
     if let Some(reason) = exit_reason.lock().unwrap().take() {
         eprintln!("[tangent] {reason}");
         return Ok(0);
+    }
+    if let Some(error) = shutdown_error.lock().unwrap().take() {
+        eprintln!("tangent: {error}");
+        return Ok(1);
     }
     if clean_exit.load(Ordering::SeqCst) || CLIENT_SIGNALED.load(Ordering::SeqCst) {
         return Ok(0);

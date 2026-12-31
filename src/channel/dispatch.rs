@@ -65,6 +65,14 @@ impl ChannelApp {
             return;
         }
 
+        // Ignore Ctrl/Alt chords (e.g. Ctrl-A) so they never accidentally
+        // trigger single-key permission decisions in the HUD modal.
+        if k.modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+
         match k.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('1') if is_perm => {
                 self.resolve_dispatch_decision(dispatch_id, PermissionDecision::Allow);

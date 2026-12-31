@@ -928,13 +928,34 @@ pub fn cached_session(command: &[String]) -> Option<Vec<OptionSpec>> {
 }
 
 /// Returns `(flags, session)` from the discovery caches for a member.
+pub fn codex_session_specs(command: &[String], model: &str) -> Vec<OptionSpec> {
+    let info = effort_info(MemberKind::Chatgpt, command, model);
+    let (choices, current) = match info {
+        Some(i) => (i.levels, i.default),
+        None => (Vec::new(), None),
+    };
+    vec![OptionSpec {
+        key: "effort".into(),
+        arg: "<level>".into(),
+        label: "Reasoning Effort".into(),
+        description: "Reasoning effort sent per turn via Codex app-server".into(),
+        choices,
+        current,
+        source: Source::Session,
+    }]
+}
+
 pub fn cached_specs(
     kind: MemberKind,
     command: &[String],
 ) -> (Vec<OptionSpec>, Option<Vec<OptionSpec>>) {
     let acp = kind == MemberKind::Gemini;
     let flags = cached_flags(&help_argv(kind, command, acp)).unwrap_or_default();
-    let session = if acp { cached_session(command) } else { None };
+    let session = match kind {
+        MemberKind::Gemini => cached_session(command),
+        MemberKind::Chatgpt => Some(codex_session_specs(command, "")),
+        MemberKind::Claude => None,
+    };
     (flags, session)
 }
 
@@ -1404,7 +1425,12 @@ pub fn render_listing(
         format!("- {name}{value}{choices}{about}{note}\n")
     };
     let mut shown = 0;
-    if kind == MemberKind::Gemini {
+    if matches!(kind, MemberKind::Gemini | MemberKind::Chatgpt) {
+        let heading = if kind == MemberKind::Chatgpt {
+            "Session options (applied over Codex app-server):\n"
+        } else {
+            "Session options (applied over ACP):\n"
+        };
         match session {
             Some(specs) => {
                 let rows: Vec<&OptionSpec> = specs
@@ -1412,7 +1438,7 @@ pub fn render_listing(
                     .filter(|s| s.key != "mode" && matches(s))
                     .collect();
                 if !rows.is_empty() {
-                    out.push_str("Session options (applied over ACP):\n");
+                    out.push_str(heading);
                     for s in rows {
                         out.push_str(&line(s, false));
                         shown += 1;

@@ -368,7 +368,7 @@ start "--no-daemon"
 expect "claude ✎" "channel starts with claude as writer"
 expect "agy" "channel starts with agy active"
 expect "chatgpt" "channel starts with chatgpt active"
-expect "→ claude >" "input prompt shows default target"
+expect "→ claude ▾ >" "input prompt shows default target"
 
 key '@'
 expect "@ mention" "typing @ opens mention help popup"
@@ -455,7 +455,19 @@ gone "Effort · ↑↓ agent" "Esc closes the effort picker"
 key '/writer agy' Enter
 expect "Write baton handed to agy" "/writer hands write baton to agy"
 key '/default agy' Enter
-expect "→ agy >" "default prompt updates to agy"
+expect "→ agy ▾ >" "default prompt updates to agy"
+
+key 'C-\'
+key 't'
+expect "Talk to (1-9" "C-\\ t opens 1-key target picker"
+key Escape
+gone "Talk to (1-9" "Esc closes target picker"
+
+key '/view claude agy' Enter
+expect "@claude ▾" "/view opens Agent View split panes"
+expect "@agy ✎ ▾" "Agent View shows second agent pane"
+key '/view off' Enter
+expect "Closed Agent View" "/view off returns to unified timeline"
 
 key 'implement fix NEED_PERM' Enter
 expect "Do you want to proceed?" "agy ACP inline permission selector appears in asking pane"
@@ -464,12 +476,27 @@ key '1'
 expect "agy[accept-edits:flash] perm=allow" "new writer agy runs via ACP with approval and updated model"
 
 key '/permissions auto' Enter
-expect "Writer permissions: auto" "/permissions switches writer policy to auto"
+expect "Permissions: auto" "/permissions switches policy to auto"
 key 'run auto check NEED_PERM' Enter
 expect "agy[accept-edits:flash] perm=allow saw_claude=False heard: [you]: run auto check NEED_PERM" "auto policy approves safe agy commands without prompting"
 
-key '/permissions accept-edits' Enter
-expect "Writer permissions: accept-edits" "/permissions restores accept-edits policy"
+key BTab
+expect "Mode (1-4" "Shift-Tab opens 1-key permission mode picker"
+key '4'
+expect "mode: yolo (all)" "picking 4 switches directly to yolo (all)"
+
+key BTab
+key '1'
+expect "mode: accept-edits" "picking 1 jumps directly back to accept-edits"
+
+key '/pin Keep one writer per repo' Enter
+expect "Pinned #1: Keep one writer per repo" "/pin records channel decision"
+key '/pins' Enter
+expect "Pinned decisions (1):" "/pins lists pinned decisions"
+key '/unpin 1' Enter
+expect "Unpinned #1:" "/unpin removes pinned decision"
+key '/doctor' Enter
+expect "Tangent Doctor" "/doctor posts environment diagnostics"
 
 key '@chatgpt inspect codex' Enter
 expect "codex[read-only:never] heard: [you]: @chatgpt inspect codex" "chatgpt runs read-only with approvalPolicy=never"
@@ -530,6 +557,8 @@ expect "[tangent] Detached" "/detach disconnects client while keeping daemon run
 sleep 2.6
 
 start ""
+expect "While you were away" "reattaching after background completion shows away summary"
+key Escape
 expect "heard: [you]: @worker DELAY_TURN survive detach" "reattaching sees turn that finished while detached"
 
 # Detach with an open permission card, reattach at a different size, and resolve it.
@@ -592,6 +621,8 @@ else
 fi
 sleep 2.2
 start ""
+expect "While you were away" "reattaching after abrupt disconnect shows away summary"
+key Escape
 expect "heard: [you]: @worker DELAY_TURN survive sigkill" "abrupt client disconnect leaves turn running to completion"
 key '/detach' Enter
 expect "[tangent] Detached" "detach before frozen-client check"

@@ -54,6 +54,9 @@ pub(super) struct EffortPicker {
     pub(super) errors: BTreeMap<String, String>,
     /// Click targets from the last draw: `(rect, row, member, level)`.
     pub(super) hits: Vec<(Rect, usize, String, String)>,
+    pub(super) rect: Option<Rect>,
+    pub(super) apply_hit: Option<Rect>,
+    pub(super) cancel_hit: Option<Rect>,
 }
 
 impl EffortPicker {
@@ -99,6 +102,9 @@ impl ChannelApp {
         self.effort.open = false;
         self.effort.picks.clear();
         self.effort.hits.clear();
+        self.effort.rect = None;
+        self.effort.apply_hit = None;
+        self.effort.cancel_hit = None;
     }
 
     pub(super) fn effort_rows(&self) -> Vec<EffortRow> {
@@ -225,8 +231,18 @@ impl ChannelApp {
         self.say(notes.join(" · "));
     }
 
-    /// A click on a level picks it. The open picker takes every click.
+    /// A click on a level picks it; Apply/Cancel commit or close; clicking
+    /// outside the prompt-docked panel closes it cleanly.
     pub(super) fn on_click_effort(&mut self, pos: Position) {
+        if self.effort.apply_hit.is_some_and(|r| r.contains(pos)) {
+            let rows = self.effort_rows();
+            self.apply_effort_picks(&rows);
+            return;
+        }
+        if self.effort.cancel_hit.is_some_and(|r| r.contains(pos)) {
+            self.close_effort_picker();
+            return;
+        }
         if let Some((_, row, member, level)) = self
             .effort
             .hits
@@ -236,6 +252,10 @@ impl ChannelApp {
         {
             self.effort.sel = row;
             self.effort.picks.insert(member, level);
+            return;
+        }
+        if self.effort.rect.is_some_and(|r| !r.contains(pos)) {
+            self.close_effort_picker();
         }
     }
 
@@ -244,19 +264,34 @@ impl ChannelApp {
         let sel = self.effort.sel.min(rows.len().saturating_sub(1));
         self.effort.sel = sel;
         self.effort.hits.clear();
+        self.effort.apply_hit = None;
+        self.effort.cancel_hit = None;
 
-        let w = 78u16.min(area.width.saturating_sub(2)).max(36);
-        let h = (rows.len() as u16 + 4).min(area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 3,
-            w,
-            h,
-        );
+        // Dock directly above the prompt divider (right-aligned over the
+        // `effort: … ▾` pill), matching the `Talk to` and `Mode` prompt panels.
+        let w = 82u16.min(area.width.saturating_sub(2)).max(36);
+        let h = (rows.len() as u16 + 4).min(area.height.saturating_sub(2));
+        let anchor_right = if self.areas.main_input.width > 0 {
+            self.areas.main_input.right()
+        } else {
+            area.right()
+        };
+        let anchor_y = if self.areas.main_input.y > area.y {
+            self.areas.main_input.y
+        } else {
+            area.bottom().saturating_sub(1)
+        };
+        let rx = anchor_right
+            .saturating_sub(w + 1)
+            .max(area.x.saturating_add(1))
+            .min(area.right().saturating_sub(w + 1));
+        let ry = anchor_y.saturating_sub(h).max(area.y.saturating_add(1));
+        let rect = Rect::new(rx, ry, w, h);
+        self.effort.rect = Some(rect);
         f.render_widget(Clear, rect);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
+            .border_style(Style::default().fg(Color::Cyan))
             .title(Span::styled(
                 " Effort · ↑↓ agent · ←→ level · d default · Enter apply · Esc cancel ",
                 Style::default().fg(Color::Gray),
@@ -348,11 +383,50 @@ impl ChannelApp {
         }
         let hint_y = inner.bottom().saturating_sub(1);
         if hint_y > inner.y {
-            Paragraph::new(Line::from(Span::styled(
-                "  Applies from each agent's next turn · or type /effort <agent> <level>",
-                Style::default().fg(Color::DarkGray),
-            )))
-            .render_into(Rect::new(inner.x, hint_y, inner.width, 1), buf);
+            let apply_lbl = " Apply (Enter) ";
+            let cancel_lbl = " Cancel (Esc) ";
+            let aw = UnicodeWidthStr::width(apply_lbl) as u16;
+            let cw = UnicodeWidthStr::width(cancel_lbl) as u16;
+            let btns_w = aw + 1 + cw + 1;
+            let left_w = inner.width.saturating_sub(btns_w);
+            if left_w > 6 {
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_chars("  Applies from each agent's next turn", left_w as usize),
+                    Style::default().fg(Color::DarkGray),
+                )))
+                .render_into(Rect::new(inner.x, hint_y, left_w, 1), buf);
+            }
+            if inner.width >= btns_w {
+                let ax = inner.right().saturating_sub(btns_w);
+                let cx = ax + aw + 1;
+                let arect = Rect::new(ax, hint_y, aw, 1);
+                let crect = Rect::new(cx, hint_y, cw, 1);
+                let a_hov = self.hover.is_some_and(|p| arect.contains(p));
+                let c_hov = self.hover.is_some_and(|p| crect.contains(p));
+                let ast = if a_hov {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
+                };
+                let cst = if c_hov {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray).bg(Color::Indexed(236))
+                };
+                Paragraph::new(Line::from(Span::styled(apply_lbl, ast))).render_into(arect, buf);
+                Paragraph::new(Line::from(Span::styled(cancel_lbl, cst))).render_into(crect, buf);
+                self.effort.apply_hit = Some(arect);
+                self.effort.cancel_hit = Some(crect);
+            }
         }
     }
 }

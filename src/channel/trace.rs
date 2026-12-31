@@ -68,6 +68,10 @@ pub(super) fn tool_verb(name: &str, done: bool) -> (String, StepKind) {
             .into(),
             StepKind::Agent,
         ),
+        "compact" => (
+            if done { "Compacted" } else { "Compacting" }.into(),
+            StepKind::Plan,
+        ),
         "send_message" => (
             if done {
                 "Messaged agent"

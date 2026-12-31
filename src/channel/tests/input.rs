@@ -5,7 +5,7 @@ fn input_prompt_and_divider_follow_the_default_target() {
     let mut app = app();
     app.focus = Focus::Main;
     let (w, h) = (40u16, 2u16);
-    let colours = |app: &ChannelApp| {
+    let colours = |app: &mut ChannelApp| {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| app.draw_main_input(f, Rect::new(0, 0, w, h)))
             .unwrap();
@@ -13,17 +13,25 @@ fn input_prompt_and_divider_follow_the_default_target() {
         (buf[(0, 0)].fg, buf[(1, 1)].fg)
     };
     let yellow = member_color(&app.state, "claude");
-    assert_eq!(colours(&app), (yellow, yellow));
+    assert_eq!(colours(&mut app), (yellow, yellow));
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.draw_main_input(f, Rect::new(0, 0, w, h)))
+        .unwrap();
+    let last_row = render_rows(term.backend().buffer(), w, h)[1].concat();
+    assert!(
+        last_row.starts_with(" → claude (last) ▾ > "),
+        "{last_row:?}"
+    );
     app.state.default_target = state::DefaultTarget::Member("gemini".into());
     let cyan = member_color(&app.state, "gemini");
-    assert_eq!(colours(&app), (cyan, cyan));
+    assert_eq!(colours(&mut app), (cyan, cyan));
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| app.draw_main_input(f, Rect::new(0, 0, w, h)))
         .unwrap();
     let prompt_row = render_rows(term.backend().buffer(), w, h)[1].concat();
-    assert!(prompt_row.starts_with(" → gemini > "), "{prompt_row:?}");
+    assert!(prompt_row.starts_with(" → gemini ▾ > "), "{prompt_row:?}");
     app.main_to_thread = true;
-    assert_eq!(colours(&app).1, cyan);
+    assert_eq!(colours(&mut app).1, cyan);
 }
 
 #[test]
@@ -32,7 +40,7 @@ fn input_prompt_updates_live_for_single_and_multiple_mentions() {
     app.focus = Focus::Main;
     assert_eq!(app.state.default_target, state::DefaultTarget::Last);
     let (w, h) = (60u16, 2u16);
-    let render = |app: &ChannelApp| {
+    let render = |app: &mut ChannelApp| {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| app.draw_main_input(f, Rect::new(0, 0, w, h)))
             .unwrap();
@@ -43,7 +51,7 @@ fn input_prompt_updates_live_for_single_and_multiple_mentions() {
 
     // Single @mention switches prompt text and divider colour live.
     app.main_input.insert_str("@gemini check this");
-    let (buf, row1) = render(&app);
+    let (buf, row1) = render(&mut app);
     let cyan = member_color(&app.state, "gemini");
     assert!(
         row1.starts_with(" → gemini > @gemini check this"),
@@ -55,7 +63,7 @@ fn input_prompt_updates_live_for_single_and_multiple_mentions() {
     // Multiple @mentions list each target in its own colour with white divider.
     app.main_input.clear();
     app.main_input.insert_str("@claude @gemini compare");
-    let (buf, row1) = render(&app);
+    let (buf, row1) = render(&mut app);
     assert!(
         row1.starts_with(" → claude, gemini > @claude @gemini compare"),
         "{row1:?}"
@@ -66,10 +74,10 @@ fn input_prompt_updates_live_for_single_and_multiple_mentions() {
     assert_eq!(buf[(cx, 1)].fg, member_color(&app.state, "claude"));
     assert_eq!(buf[(gx, 1)].fg, cyan);
 
-    // Clearing input reverts to sticky/default target (without `(last)` clutter).
+    // Clearing input reverts to sticky/default target with `(last) ▾` control.
     app.main_input.clear();
-    let (buf, row1) = render(&app);
-    assert!(row1.starts_with(" → claude > "), "{row1:?}");
+    let (buf, row1) = render(&mut app);
+    assert!(row1.starts_with(" → claude (last) ▾ > "), "{row1:?}");
     assert_eq!(buf[(0, 0)].fg, member_color(&app.state, "claude"));
 }
 
@@ -131,12 +139,16 @@ fn queued_messages_support_up_arrow_edit_and_batch_delivery() {
             steer: None,
             msg_id: 1,
             can_write: true,
+            bypass_launched: false,
             tool: None,
             thinking: false,
+            compacting: false,
+            had_session: false,
             after_step: false,
             started: Instant::now(),
             thread_root: None,
             also_main: false,
+            barrier_id: None,
         },
     );
     app.send_user_message("first queued", None, false);
@@ -187,12 +199,16 @@ fn steer_injects_live_on_claude_and_interrupts_on_gemini() {
             steer: Some(steer_tx),
             msg_id: cm,
             can_write: true,
+            bypass_launched: false,
             tool: None,
             thinking: false,
+            compacting: false,
+            had_session: false,
             after_step: false,
             started: Instant::now(),
             thread_root: None,
             also_main: false,
+            barrier_id: None,
         },
     );
     app.running.insert(
@@ -202,12 +218,16 @@ fn steer_injects_live_on_claude_and_interrupts_on_gemini() {
             steer: None,
             msg_id: gm,
             can_write: false,
+            bypass_launched: false,
             tool: None,
             thinking: false,
+            compacting: false,
+            had_session: false,
             after_step: false,
             started: Instant::now(),
             thread_root: None,
             also_main: false,
+            barrier_id: None,
         },
     );
 
@@ -265,4 +285,49 @@ fn prompt_word_delete_and_word_navigation_cover_ctrl_and_alt_bindings() {
     assert_eq!(app.main_input.text, " src/");
     app.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::ALT));
     assert_eq!(app.main_input.text, "/");
+}
+
+#[test]
+fn multiline_paste_newline_keys_navigation_and_editor_roundtrip() {
+    let mut app = app();
+
+    // Pasting preserves CRLF / LF newlines in a single O(N) insertion.
+    app.main_input
+        .insert_str("line one\r\nline two\nline three");
+    assert_eq!(app.main_input.text, "line one\nline two\nline three");
+
+    // wrap_input_lines honors explicit newlines and tracks cursor across lines.
+    let (rows, cur_row, cur_col) =
+        wrap_input_lines(2, &app.main_input.text, app.main_input.cursor, 40);
+    assert_eq!(rows, vec!["line one", "line two", "line three"]);
+    assert_eq!(cur_row, 2);
+    assert_eq!(cur_col, 2 + "line three".len());
+
+    // Up / Down arrows move across logical lines inside a multi-line prompt.
+    app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.main_input.cursor, "line one\nline two".len());
+    app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    assert_eq!(app.main_input.cursor, "line one\n".len());
+    app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    assert_eq!(app.main_input.cursor, "line one\nline two".len());
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.main_input.cursor, "line one\nline two\nline thr".len());
+
+    // Shift-Enter, Alt-Enter, and trailing `\` + Enter all insert newlines.
+    app.main_input.clear();
+    app.main_input.insert_str("alpha");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    app.main_input.insert_str("beta");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    app.main_input.insert_str("gamma\\");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.main_input.insert_str("delta");
+    assert_eq!(app.main_input.text, "alpha\nbeta\ngamma\ndelta");
+
+    // External editor round-trip reads back multi-line text and trims trailing newline.
+    let tmp = std::env::temp_dir().join(format!("{}.md", crate::util::fresh_id("tg-ed-test")));
+    std::fs::write(&tmp, "first line\nsecond line\n").unwrap();
+    app.finish_external_editor(Focus::Main, &tmp);
+    assert!(!tmp.exists(), "temp file must be cleaned up");
+    assert_eq!(app.main_input.text, "first line\nsecond line");
 }

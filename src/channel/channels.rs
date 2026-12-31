@@ -216,9 +216,7 @@ impl ChannelApp {
                     let chosen = items.get(self.thread_switcher.sel.min(last)).map(|t| t.0);
                     self.thread_switcher.close();
                     if let Some(id) = chosen {
-                        self.open_thread = Some(id);
-                        self.focus = Focus::Thread;
-                        self.thread_scroll_up = 0;
+                        self.open_thread_pane(id);
                     }
                 }
                 KeyCode::Backspace => {
@@ -281,18 +279,14 @@ impl ChannelApp {
                 let chosen = items.get(self.thread_switcher.sel.min(last)).map(|t| t.0);
                 self.thread_switcher.close();
                 if let Some(id) = chosen {
-                    self.open_thread = Some(id);
-                    self.focus = Focus::Thread;
-                    self.thread_scroll_up = 0;
+                    self.open_thread_pane(id);
                 }
             }
             KeyCode::Char(c @ '1'..='9') => {
                 let i = (c as usize) - ('1' as usize);
                 if let Some((id, _, _, _)) = items.get(i) {
                     self.thread_switcher.close();
-                    self.open_thread = Some(*id);
-                    self.focus = Focus::Thread;
-                    self.thread_scroll_up = 0;
+                    self.open_thread_pane(*id);
                 }
             }
             _ => {}
@@ -361,15 +355,27 @@ impl ChannelApp {
             self.save_workspace();
             return Ok(format!("Renamed #{old} → #{slug}"));
         }
-        if let Some(store) = &self.store {
+        if let Some(store) = self.store.clone() {
+            self.flush_persistence();
             let mut st = store.load(channel_id)?;
             let old = st.display_name().to_string();
             st.name = slug.to_string();
-            store.save(&st)?;
+            self.save_channel_state(&st);
+            self.flush_persistence();
+            if self.failed_save_channels.contains(channel_id) {
+                anyhow::bail!("couldn't save #{old}, so it wasn't renamed");
+            }
             self.switcher.archived_cache = None;
             return Ok(format!("Renamed archived #{old} → #{slug}"));
         }
         anyhow::bail!("channel `{channel_id}` not found")
+    }
+
+    /// A new channel with the configured agents whose CLIs are installed.
+    fn fresh_channel(&self) -> ChannelState {
+        let mut st = ChannelState::from_config(&self.channel_cfg);
+        st.prune_missing_clis();
+        st
     }
 
     pub(super) fn create_new_channel(&mut self, arg: &str) {
@@ -388,7 +394,7 @@ impl ChannelApp {
             }
         }
 
-        let mut st = ChannelState::from_config(&self.channel_cfg);
+        let mut st = self.fresh_channel();
         st.name = name.clone();
         if use_worktree {
             let base = explicit_dir.as_deref().unwrap_or(self.state.cwd.as_str());
@@ -448,6 +454,7 @@ impl ChannelApp {
             return;
         }
         if !self.bg_channels.contains_key(target_id) {
+            self.flush_persistence();
             let loaded = self.store.as_ref().and_then(|s| s.load(target_id).ok());
             let Some(mut st) = loaded else {
                 self.say(format!("Channel `{target_id}` not found"));
@@ -470,15 +477,51 @@ impl ChannelApp {
             return;
         };
         let old_id = self.state.id.clone();
-        let old_slot = ChannelSlot {
+        let old_slot = self.activate_slot(next);
+        self.bg_channels.insert(old_id.clone(), old_slot);
+        self.last_channel_id = Some(old_id);
+        self.state.mark_read();
+        self.save();
+        self.save_workspace();
+    }
+
+    /// Makes `next` the channel on screen and returns the one it replaces.
+    /// Every per-channel field moves here, so no path can leave one behind.
+    fn activate_slot(&mut self, next: ChannelSlot) -> ChannelSlot {
+        let previous = ChannelSlot {
             state: std::mem::replace(&mut self.state, next.state),
             main_input: std::mem::replace(&mut self.main_input, next.main_input),
             main_to_thread: std::mem::replace(&mut self.main_to_thread, next.main_to_thread),
             thread_input: std::mem::replace(&mut self.thread_input, next.thread_input),
             thread_also_main: std::mem::replace(&mut self.thread_also_main, next.thread_also_main),
             open_thread: std::mem::replace(&mut self.open_thread, next.open_thread),
+            agent_panes: std::mem::replace(
+                &mut self.agent_panes,
+                next.agent_panes
+                    .into_iter()
+                    .map(AgentPane::restore)
+                    .collect(),
+            )
+            .into_iter()
+            .map(|p| p.save())
+            .collect(),
+            last_agent_view: std::mem::replace(&mut self.last_agent_view, next.last_agent_view),
+            hidden_agent_unread: std::mem::replace(
+                &mut self.hidden_agent_unread,
+                next.hidden_agent_unread,
+            ),
             main_scroll_up: std::mem::replace(&mut self.main_scroll_up, next.main_scroll_up),
             thread_scroll_up: std::mem::replace(&mut self.thread_scroll_up, next.thread_scroll_up),
+            main_last_scroll_ctx: std::mem::replace(
+                &mut self.main_last_scroll_ctx,
+                next.main_last_scroll_ctx,
+            ),
+            thread_last_scroll_ctx: std::mem::replace(
+                &mut self.thread_last_scroll_ctx,
+                next.thread_last_scroll_ctx,
+            ),
+            main_new_below: std::mem::replace(&mut self.main_new_below, next.main_new_below),
+            thread_new_below: std::mem::replace(&mut self.thread_new_below, next.thread_new_below),
             running: std::mem::replace(&mut self.running, next.running),
             pending: std::mem::replace(&mut self.pending, next.pending),
             perm_queue: std::mem::replace(&mut self.perm_queue, next.perm_queue),
@@ -491,12 +534,14 @@ impl ChannelApp {
             expanded_traces: std::mem::replace(&mut self.expanded_traces, next.expanded_traces),
             last_done: None,
         };
-        self.bg_channels.insert(old_id.clone(), old_slot);
-        self.last_channel_id = Some(old_id);
         self.perm_scroll = 0;
         self.question_ui.reset_all();
         self.history_idx = None;
         self.stop_picker = false;
+        self.active_agent_pane = default_active_agent_pane(&self.agent_panes);
+        self.pane_filter_picker = None;
+        self.target_picker = None;
+        self.msg_action_menu = None;
         self.thread_switcher.close();
         if self.open_thread.is_none() && self.focus == Focus::Thread {
             self.focus = Focus::Main;
@@ -518,9 +563,7 @@ impl ChannelApp {
             }
         }
         self.dispatches = kept;
-        self.state.mark_read();
-        self.save();
-        self.save_workspace();
+        previous
     }
 
     /// Archives (or deletes if unused) the active channel right before quitting
@@ -531,9 +574,7 @@ impl ChannelApp {
         self.state.mark_read();
         let unused = self.state.is_unused();
         if unused {
-            if let Some(store) = &self.store {
-                let _ = store.delete(&archived_id);
-            }
+            self.delete_channel_files(&archived_id);
             self.archived_channels.retain(|id| id != &archived_id);
         } else {
             self.save();
@@ -567,9 +608,7 @@ impl ChannelApp {
         self.state.mark_read();
         let unused = self.state.is_unused();
         if unused {
-            if let Some(store) = &self.store {
-                let _ = store.delete(&archived_id);
-            }
+            self.delete_channel_files(&archived_id);
         } else {
             self.save();
         }
@@ -585,44 +624,18 @@ impl ChannelApp {
         }
         self.dispatches.retain(|d| d.channel_id != archived_id);
 
-        if let Some(next_id) = self.open_order.first().cloned() {
-            if let Some(next) = self.bg_channels.remove(&next_id) {
-                self.state = next.state;
-                self.main_input = next.main_input;
-                self.main_to_thread = next.main_to_thread;
-                self.thread_input = next.thread_input;
-                self.thread_also_main = next.thread_also_main;
-                self.open_thread = next.open_thread;
-                self.main_scroll_up = next.main_scroll_up;
-                self.thread_scroll_up = next.thread_scroll_up;
-                self.running = next.running;
-                self.pending = next.pending;
-                self.perm_queue = next.perm_queue;
-                self.question_queue = next.question_queue;
-                self.always_allowed_tools = next.always_allowed_tools;
-                self.live_policy = next.live_policy;
-                self.expanded_traces = next.expanded_traces;
-                self.perm_scroll = 0;
-                self.question_ui.reset_all();
-                self.state.mark_read();
-            }
-        } else {
-            let mut fresh = ChannelState::from_config(&self.channel_cfg);
-            seed_welcome_message(&mut fresh);
-            self.open_order.push(fresh.id.clone());
-            self.state = fresh;
-            self.main_input.clear();
-            self.thread_input.clear();
-            self.open_thread = None;
-            self.running.clear();
-            self.pending.clear();
-            self.perm_queue.clear();
-            self.question_queue.clear();
-            self.always_allowed_tools.clear();
-            self.live_policy = LivePolicy::new(self.state.permission_policy);
-            self.expanded_traces.clear();
-            self.question_ui.reset_all();
-        }
+        let next = self
+            .open_order
+            .first()
+            .and_then(|id| self.bg_channels.remove(id))
+            .unwrap_or_else(|| {
+                let mut fresh = self.fresh_channel();
+                seed_welcome_message(&mut fresh);
+                self.open_order.push(fresh.id.clone());
+                ChannelSlot::from_state(fresh)
+            });
+        self.activate_slot(next);
+        self.state.mark_read();
         self.save();
         self.save_workspace();
         if unused {
@@ -705,6 +718,7 @@ impl ChannelApp {
         {
             self.switcher.archived_loads += 1;
         }
+        self.flush_persistence();
         let list = self
             .store
             .as_ref()

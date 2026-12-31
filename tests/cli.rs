@@ -128,3 +128,55 @@ fn read_thread_picks_the_channel_from_flag_env_or_latest() {
     assert_eq!(code, 1);
     assert!(err.contains("no message #9"), "{err}");
 }
+
+#[test]
+fn read_history_supports_before_after_limit_and_search() {
+    let state = runtime("read-history");
+    let dir = state.join("tangent/channels");
+    std::fs::create_dir_all(&dir).unwrap();
+    let msg = |id: u64, root: Option<u64>, author: &str, text: &str| json!({"id": id, "thread_root": root, "author": author, "text": text, "time": 0});
+    let st = json!({
+        "id": "ch-hist", "name": "demo", "created": 0, "updated": 5, "default_target": "last",
+        "writer": "claude", "max_auto_hops": 2, "next_msg_id": 7, "members": {},
+        "messages": [
+            msg(1, None, "system", "welcome"),
+            msg(2, None, "you", "first auth decision"),
+            msg(3, Some(2), "claude", "side thread chatter"),
+            msg(4, None, "claude", "agreed on oauth"),
+            msg(5, None, "you", "second topic"),
+            msg(6, None, "gemini", "final reply")
+        ],
+    });
+    std::fs::write(dir.join("ch-hist.json"), st.to_string()).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut c = bin();
+        c.arg("read-history")
+            .args(args)
+            .env("XDG_STATE_HOME", &state)
+            .env("TANGENT_CHANNEL", "ch-hist");
+        run_with_stdin(c, "")
+    };
+
+    // --before 6 --limit 2 skips #6, system #1, and side thread #3 -> shows #4 and #5 + earlier hint.
+    let (code, out, err) = run(&["--before", "6", "--limit", "2"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("[#4 claude]: agreed on oauth"), "{out}");
+    assert!(out.contains("[#5 you]: second topic"), "{out}");
+    assert!(!out.contains("final reply"), "{out}");
+    assert!(!out.contains("side thread chatter"), "{out}");
+    assert!(out.contains("run with --before 4"), "{out}");
+
+    // --search filters case-insensitively across main messages.
+    let (code, out, err) = run(&["--search", "OAUTH"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("[#4 claude]: agreed on oauth"), "{out}");
+    assert!(!out.contains("second topic"), "{out}");
+
+    // --after 4 returns only #5 and #6.
+    let (code, out, err) = run(&["--after", "4"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("[#5 you]: second topic"), "{out}");
+    assert!(out.contains("[#6 gemini]: final reply"), "{out}");
+    assert!(!out.contains("agreed on oauth"), "{out}");
+}

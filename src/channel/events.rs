@@ -7,6 +7,7 @@ pub(super) struct EventOutcome {
     pub(super) save_now: bool,
     pub(super) stream_dirty: bool,
     pub(super) finished: bool,
+    pub(super) finished_info: Option<(String, String)>,
     pub(super) permission: Option<PermissionRequest>,
     pub(super) question: Option<QuestionRequest>,
     pub(super) finished_error: Option<(String, String)>,
@@ -88,14 +89,35 @@ pub(super) fn apply_handoff_reply(
                 targets = h.targets.clone();
             }
             let id = state.push_message("you", "", text, h.thread_root, h.also_main, false);
+            state.set_msg_targets(id, targets.clone());
             (targets, id, 0)
         }
     };
-    let mut queued = false;
-    for member in targets {
-        if !state.members.get(&member).is_some_and(|m| m.enabled) {
-            continue;
-        }
+    let active_targets: Vec<String> = targets
+        .into_iter()
+        .filter(|m| state.members.get(m).is_some_and(|st| st.enabled))
+        .collect();
+    if active_targets.is_empty() {
+        return false;
+    }
+    let barrier_id = if answer == HANDOFF_CONTINUE && active_targets.len() >= 2 {
+        let bid = state.alloc_barrier_id();
+        state.barriers.push(CoordinationBarrier {
+            id: bid,
+            label: "Handoff".into(),
+            synthesizer: Some(h.from.clone()),
+            expected: active_targets.clone(),
+            completed: Vec::new(),
+            failed: Vec::new(),
+            auto_hops: 0,
+            thread_root: h.thread_root,
+            synthesis_note: None,
+        });
+        Some(bid)
+    } else {
+        None
+    };
+    for member in active_targets {
         push_pending_coalesced(
             state,
             pending,
@@ -105,11 +127,108 @@ pub(super) fn apply_handoff_reply(
                 up_to_msg_id,
                 auto_hops,
                 also_main: h.also_main,
+                barrier_id,
             },
         );
-        queued = true;
     }
-    queued
+    true
+}
+
+/// Settles one member's outcome (`failed = true` on error, cancellation, or
+/// failed launch) for coordination barrier `barrier_id`.
+///
+/// - While other expected members are still running, returns the barrier's
+///   synthesizer (if any) in `held_synthesizers` so premature mentions back to
+///   it are suppressed.
+/// - Once all expected members have completed or failed, removes the barrier
+///   and wakes the synthesizer (posting a `tangent (coordinator)` trigger) or
+///   posts a system completion note.
+pub(super) fn settle_barrier_member(
+    state: &mut ChannelState,
+    pending: &mut VecDeque<PendingTurn>,
+    barrier_id: u64,
+    member: &str,
+    failed: bool,
+) -> HashSet<String> {
+    let mut held_synthesizers = HashSet::new();
+    let mut completed_barrier: Option<CoordinationBarrier> = None;
+    state.barriers.retain_mut(|b| {
+        if b.id != barrier_id || !b.expected.iter().any(|e| e == member) {
+            return true;
+        }
+        let already =
+            b.completed.iter().any(|x| x == member) || b.failed.iter().any(|x| x == member);
+        if !already {
+            if failed {
+                b.failed.push(member.to_string());
+            } else {
+                b.completed.push(member.to_string());
+            }
+        }
+        if b.completed.len() + b.failed.len() >= b.expected.len() {
+            completed_barrier = Some(b.clone());
+            false
+        } else {
+            if let Some(synth) = &b.synthesizer {
+                held_synthesizers.insert(synth.clone());
+            }
+            true
+        }
+    });
+
+    if let Some(b) = completed_barrier {
+        let status_parts: Vec<String> = b
+            .expected
+            .iter()
+            .map(|m| {
+                if b.failed.iter().any(|f| f == m) {
+                    format!("@{m} ✗")
+                } else {
+                    format!("@{m} ✓")
+                }
+            })
+            .collect();
+        let status_str = status_parts.join(", ");
+        if let Some(synth) = b.synthesizer
+            && state.members.get(&synth).is_some_and(|m| m.enabled)
+            && !b.completed.is_empty()
+        {
+            let note = b.synthesis_note.unwrap_or_else(|| {
+                format!("All requested agents finished ({status_str}) — please synthesize.")
+            });
+            let trigger_id = state.push_message(
+                "tangent",
+                "coordinator",
+                format!("@{synth} [{}: {status_str}] {note}", b.label),
+                b.thread_root,
+                false,
+                false,
+            );
+            state.set_msg_targets(trigger_id, vec![synth.clone()]);
+            push_pending_coalesced(
+                state,
+                pending,
+                PendingTurn {
+                    member: synth,
+                    thread_root: b.thread_root,
+                    up_to_msg_id: trigger_id,
+                    auto_hops: b.auto_hops,
+                    also_main: false,
+                    barrier_id: None,
+                },
+            );
+        } else {
+            state.push_message(
+                "system",
+                "",
+                format!("{} finished: {status_str}", b.label),
+                b.thread_root,
+                false,
+                false,
+            );
+        }
+    }
+    held_synthesizers
 }
 
 pub(super) fn handoff_outcome_note(
@@ -157,12 +276,19 @@ pub(super) fn apply_runner_event(
             thread_root,
             session_id,
         } => {
-            if let Some(root) = thread_root {
-                state.set_thread_session(root, &member, session_id);
-            } else if let Some(m) = state.members.get_mut(&member) {
-                m.session_id = Some(session_id);
+            // Ignore late session IDs from turns that were already cancelled or
+            // removed (e.g. `/remove` followed by `/add --fresh`).
+            if running
+                .get(&member)
+                .is_some_and(|r| r.thread_root == thread_root)
+            {
+                if let Some(root) = thread_root {
+                    state.set_thread_session(root, &member, session_id);
+                } else if let Some(m) = state.members.get_mut(&member) {
+                    m.session_id = Some(session_id);
+                }
+                out.save_now = true;
             }
-            out.save_now = true;
         }
         RunnerEvent::ContextUsage {
             member,
@@ -176,6 +302,68 @@ pub(super) fn apply_runner_event(
                 m.context_used = used;
                 m.context_limit = limit;
             }
+        }
+        RunnerEvent::Compacting {
+            member,
+            msg_id,
+            active,
+            summary,
+        } => {
+            if let Some(r) = running.get_mut(&member) {
+                r.compacting = active;
+                if active {
+                    r.after_step = true;
+                }
+            }
+            if let Some(m) = state.get_msg_mut(msg_id) {
+                let label = match &summary {
+                    Some(s) if !s.is_empty() => format!("context ({s})"),
+                    _ => "context".to_string(),
+                };
+                let existing_open = m.steps.iter_mut().rev().find_map(|step| match step {
+                    TraceStep::Tool(t) if t.name == "compact" && !t.done => Some(t),
+                    _ => None,
+                });
+                if let Some(tc) = existing_open {
+                    tc.summary = label;
+                    tc.done = !active;
+                } else if !active
+                    && let Some(TraceStep::Tool(last_done)) = m.steps.last_mut()
+                    && last_done.name == "compact"
+                    && last_done.done
+                {
+                    // Deduplicate consecutive completion signals (e.g. Codex
+                    // `item/completed(contextCompaction)` + `thread/compacted`).
+                    if summary.is_some() {
+                        last_done.summary = label;
+                    }
+                } else {
+                    fold_interim_text_to_note(m);
+                    m.steps.push(TraceStep::Tool(ToolCall {
+                        id: format!("compact-{}", m.steps.len()),
+                        name: "compact".into(),
+                        summary: label,
+                        input: None,
+                        output: None,
+                        done: !active,
+                        is_error: false,
+                        duration_ms: None,
+                        children: Vec::new(),
+                    }));
+                }
+                state.bump_trace_rev();
+            }
+            // After compaction completes, reset this session's pin revision so
+            // pinned decisions are re-injected on the agent's next turn.
+            if !active {
+                if let Some(root) = running.get(&member).and_then(|r| r.thread_root) {
+                    state.thread_pins_rev.remove(&format!("{root}:{member}"));
+                } else if let Some(m) = state.members.get_mut(&member) {
+                    m.last_pins_rev = 0;
+                }
+            }
+            out.save_now = !active;
+            out.stream_dirty = active;
         }
         RunnerEvent::Chunk { msg_id, text } => {
             let author = state.get_msg(msg_id).map(|m| m.author.clone());
@@ -454,7 +642,7 @@ pub(super) fn apply_runner_event(
                 r.tool = still_in_parent;
                 r.after_step = true;
             }
-            out.save_now = true;
+            out.stream_dirty = true;
         }
         RunnerEvent::Plan {
             member,
@@ -481,7 +669,7 @@ pub(super) fn apply_runner_event(
                 }
                 state.bump_trace_rev();
             }
-            out.save_now = true;
+            out.stream_dirty = true;
         }
         RunnerEvent::PermissionRequest(req) => {
             out.permission = Some(req);
@@ -523,8 +711,40 @@ pub(super) fn apply_runner_event(
             } else {
                 None
             };
-            let woke_from_thread = finished.is_some_and(|r| r.also_main);
-            if let Some(sid) = session_id {
+            let woke_from_thread = finished.as_ref().is_some_and(|r| r.also_main);
+            let had_session = finished.as_ref().is_some_and(|r| r.had_session);
+            let finished_barrier_id = finished.as_ref().and_then(|r| r.barrier_id);
+            // Claude reports `total_cost_usd` as a cumulative session total; convert
+            // it to a per-turn delta so individual messages show their real turn cost.
+            let mut stats = stats;
+            if finished.is_some()
+                && state
+                    .members
+                    .get(&member)
+                    .is_some_and(|m| m.kind == MemberKind::Claude)
+                && let Some(ref mut st) = stats
+                && let Some(total) = st.cost_usd
+            {
+                let total_micros = (total.max(0.0) * 1_000_000.0).round() as u64;
+                let prev = if let Some(root) = thread_root {
+                    let key = format!("{root}:{member}");
+                    state.thread_session_costs.insert(key, total_micros)
+                } else if let Some(m) = state.members.get_mut(&member) {
+                    m.last_session_cost_micros.replace(total_micros)
+                } else {
+                    None
+                };
+                let delta_micros = match prev {
+                    Some(p) if total_micros >= p => Some(total_micros - p),
+                    Some(_) => Some(total_micros),
+                    None if !had_session => Some(total_micros),
+                    None => None,
+                };
+                st.cost_usd = delta_micros.and_then(|d| (d > 0).then_some(d as f64 / 1_000_000.0));
+            }
+            if finished.is_some()
+                && let Some(sid) = session_id
+            {
                 if let Some(root) = thread_root {
                     state.set_thread_session(root, &member, sid);
                 } else if let Some(m) = state.members.get_mut(&member) {
@@ -555,7 +775,9 @@ pub(super) fn apply_runner_event(
                 if !already_cancelled {
                     if m.text.trim().is_empty() {
                         if let Some(err) = &error {
-                            m.text = format!("[error: {err}]");
+                            m.text = format!(
+                                "[error: {err} · run /doctor to check CLI install & login]"
+                            );
                         } else if let Some(ft) = &final_text {
                             m.text = ft.trim().to_string();
                         } else if let Some(pos) = m
@@ -575,6 +797,7 @@ pub(super) fn apply_runner_event(
                 if !m.steps.is_empty() {
                     state.bump_trace_rev();
                 }
+                state.bump_filter_rev();
             }
             // Note: intentionally do NOT advance `m.last_seen_id = max(msg_id)` here!
             // `mark_briefed` already advances `last_seen_id` to `up_to_msg_id` when
@@ -583,13 +806,47 @@ pub(super) fn apply_runner_event(
             // would skip any user/peer messages posted while this turn was queued.
             out.save_now = true;
             out.finished = true;
+            let summary_snip = crate::util::quote(&reply_text, 64);
             if let Some(err) = &error {
                 out.finished_error = Some((member.clone(), err.clone()));
+            } else {
+                out.finished_info = Some((member.clone(), summary_snip));
             }
+
+            // Advance ONLY the coordination barrier this turn belonged to (by
+            // barrier_id), so unrelated busy or cancelled turns never corrupt
+            // an active review or assignment.
+            let held_synthesizers = if let Some(bid) = finished_barrier_id {
+                settle_barrier_member(state, pending, bid, &member, error.is_some())
+            } else {
+                HashSet::new()
+            };
+
             if error.is_none() && !reply_text.is_empty() {
-                let mentions = state.handoff_mentions(&reply_text, Some(&member));
+                let mentions: Vec<String> = state
+                    .handoff_mentions(&reply_text, Some(&member))
+                    .into_iter()
+                    .filter(|t| !held_synthesizers.contains(t))
+                    .collect();
                 if !mentions.is_empty() {
                     if auto_hops < state.max_auto_hops {
+                        let fanout_barrier_id = if mentions.len() >= 2 {
+                            let bid = state.alloc_barrier_id();
+                            state.barriers.push(CoordinationBarrier {
+                                id: bid,
+                                label: "Handoff".into(),
+                                synthesizer: Some(member.clone()),
+                                expected: mentions.clone(),
+                                completed: Vec::new(),
+                                failed: Vec::new(),
+                                auto_hops: auto_hops.saturating_add(1),
+                                thread_root,
+                                synthesis_note: None,
+                            });
+                            Some(bid)
+                        } else {
+                            None
+                        };
                         for target in mentions {
                             push_pending_coalesced(
                                 state,
@@ -600,6 +857,7 @@ pub(super) fn apply_runner_event(
                                     up_to_msg_id: msg_id,
                                     auto_hops: auto_hops + 1,
                                     also_main: woke_from_thread,
+                                    barrier_id: fanout_barrier_id,
                                 },
                             );
                         }
@@ -629,6 +887,7 @@ pub(super) fn apply_runner_event(
 
 impl ChannelApp {
     pub(super) fn drain_runner(&mut self) -> bool {
+        let mut changed = self.drain_persist_outcomes() | self.drain_usage_results();
         let mut events: Vec<(String, RunnerEvent)> = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             events.push((self.state.id.clone(), ev));
@@ -637,11 +896,14 @@ impl ChannelApp {
             events.push(pair);
         }
         if events.is_empty() {
-            return false;
+            return changed;
         }
+        changed = true;
         let mut need_pump = false;
-        let stream_checkpoint_due = self.last_stream_save.elapsed() >= STREAM_SAVE_EVERY;
-        let mut did_stream_checkpoint = false;
+        let mut active_save_full = false;
+        let mut active_stream_dirty = false;
+        let mut bg_save_full: HashSet<String> = HashSet::new();
+        let mut bg_stream_dirty: HashSet<String> = HashSet::new();
 
         for (cid, ev) in events {
             // The picker reads the global option caches, whatever the channel.
@@ -656,25 +918,89 @@ impl ChannelApp {
                 continue;
             }
             if cid == self.state.id {
+                let cname = self.state.display_name().to_string();
                 let outcome =
                     apply_runner_event(&mut self.state, &mut self.running, &mut self.pending, ev);
                 if let Some(req) = outcome.permission {
+                    let who = req.member.clone();
+                    let summary = format!("needs permission for {}", req.tool_name);
+                    if !self.client_attached {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::NeedsAttention(summary.clone()),
+                        );
+                    }
+                    // Alert on active-channel approvals too so switching tabs/windows
+                    // never leaves an approval waiting silently (respects /dnd).
+                    self.notify_user("permission", &cname, &who, &summary);
                     self.perm_queue.push_back(req);
                 }
                 if let Some(qreq) = outcome.question {
+                    let who = qreq.member.clone();
+                    if !self.client_attached {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::NeedsAttention("has a question".into()),
+                        );
+                    }
+                    self.notify_user("question", &cname, &who, "has a question");
                     self.question_queue.push_back(qreq);
                 }
                 if let Some(h) = outcome.paused_handoff {
+                    let who = h.from.clone();
+                    if !self.client_attached {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::NeedsAttention("handoff paused at hop limit".into()),
+                        );
+                    }
+                    self.notify_user("handoff", &cname, &who, "handoff paused at hop limit");
                     self.question_queue.push_back(handoff_question(h));
                 }
                 if outcome.finished {
-                    self.state.mark_read();
-                }
-                if outcome.save_now || (outcome.stream_dirty && stream_checkpoint_due) {
-                    self.save();
-                    if outcome.stream_dirty {
-                        did_stream_checkpoint = true;
+                    if let Some((who, _)) = outcome
+                        .finished_error
+                        .as_ref()
+                        .or(outcome.finished_info.as_ref())
+                        && !self.agent_is_visible_in_view(who)
+                    {
+                        self.hidden_agent_unread.insert(who.clone());
                     }
+                    if let Some((who, err)) = &outcome.finished_error
+                        && !self.client_attached
+                    {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::Error(crate::util::quote(err, 60)),
+                        );
+                        self.notify_user("error", &cname, who, &crate::util::quote(err, 60));
+                    } else if let Some((who, snip)) = &outcome.finished_info
+                        && !self.client_attached
+                    {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::Finished(snip.clone()),
+                        );
+                        self.notify_user("done", &cname, who, snip);
+                    }
+                    if self.client_attached && self.away_summary.is_none() {
+                        self.state.mark_read();
+                    }
+                }
+                if outcome.save_now {
+                    active_save_full = true;
+                } else if outcome.stream_dirty {
+                    active_stream_dirty = true;
                 }
                 if outcome.pump {
                     need_pump = true;
@@ -686,19 +1012,49 @@ impl ChannelApp {
                     slot.last_done = Some(Instant::now());
                 }
                 let cname = slot.state.display_name().to_string();
-                let save_snapshot = (outcome.save_now
-                    || (outcome.stream_dirty && stream_checkpoint_due))
-                    .then(|| slot.state.clone());
-                if outcome.stream_dirty && stream_checkpoint_due {
-                    did_stream_checkpoint = true;
+                if outcome.save_now {
+                    bg_save_full.insert(cid.clone());
+                } else if outcome.stream_dirty {
+                    bg_stream_dirty.insert(cid.clone());
                 }
                 if let Some(req) = outcome.permission {
+                    let who = req.member.clone();
+                    let summary = format!("needs permission for {}", req.tool_name);
+                    if !self.client_attached {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::NeedsAttention(summary.clone()),
+                        );
+                    }
+                    self.notify_user("permission", &cname, &who, &summary);
                     self.push_dispatch(cid.clone(), cname.clone(), DispatchKind::Permission(req));
                 }
                 if let Some(qreq) = outcome.question {
+                    let who = qreq.member.clone();
+                    if !self.client_attached {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::NeedsAttention("has a question".into()),
+                        );
+                    }
+                    self.notify_user("question", &cname, &who, "has a question");
                     self.push_dispatch(cid.clone(), cname.clone(), DispatchKind::Question(qreq));
                 }
                 if let Some(h) = outcome.paused_handoff {
+                    let who = h.from.clone();
+                    if !self.client_attached {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::NeedsAttention("handoff paused at hop limit".into()),
+                        );
+                    }
+                    self.notify_user("handoff", &cname, &who, "handoff paused at hop limit");
                     self.push_dispatch(
                         cid.clone(),
                         cname.clone(),
@@ -706,22 +1062,95 @@ impl ChannelApp {
                     );
                 }
                 if let Some((member, summary)) = outcome.finished_error {
+                    if !self.client_attached {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            member.clone(),
+                            AwayKind::Error(crate::util::quote(&summary, 60)),
+                        );
+                    }
+                    self.notify_user("error", &cname, &member, &crate::util::quote(&summary, 60));
                     self.push_dispatch(cid.clone(), cname, DispatchKind::Error { member, summary });
-                }
-                if let Some(st) = save_snapshot {
-                    self.save_channel_state(&st);
+                } else if let Some((who, snip)) = outcome.finished_info {
+                    if !self.client_attached {
+                        self.record_away_event(
+                            cid.clone(),
+                            cname.clone(),
+                            who.clone(),
+                            AwayKind::Finished(snip.clone()),
+                        );
+                    }
+                    self.notify_user("done", &cname, &who, &snip);
                 }
                 if outcome.pump {
                     need_pump = true;
                 }
             }
         }
-        if did_stream_checkpoint {
-            self.last_stream_save = Instant::now();
+        // Coalesce persistence to at most one write per channel per batch, with
+        // independent 2-second checkpoint timers and 30-second background full-trace
+        // flushes per channel so long turns stay crash-resilient without UI stalls.
+        let now_inst = Instant::now();
+        let active_id = self.state.id.clone();
+        if active_save_full {
+            self.save();
+            self.last_stream_save_by_channel
+                .insert(active_id.clone(), now_inst);
+            self.last_trace_save_by_channel.insert(active_id, now_inst);
+        } else if active_stream_dirty
+            && self
+                .last_stream_save_by_channel
+                .get(&active_id)
+                .is_none_or(|t| now_inst.duration_since(*t) >= STREAM_SAVE_EVERY)
+        {
+            let last_trace = *self
+                .last_trace_save_by_channel
+                .entry(active_id.clone())
+                .or_insert(now_inst);
+            if now_inst.duration_since(last_trace) >= STREAM_TRACE_SAVE_EVERY {
+                self.save();
+                self.last_trace_save_by_channel
+                    .insert(active_id.clone(), now_inst);
+            } else {
+                self.save_checkpoint();
+            }
+            self.last_stream_save_by_channel.insert(active_id, now_inst);
+        }
+        for cid in &bg_save_full {
+            bg_stream_dirty.remove(cid);
+            if let Some(st) = self.bg_channels.get(cid).map(|s| s.state.clone()) {
+                self.save_channel_state(&st);
+                self.last_stream_save_by_channel
+                    .insert(cid.clone(), now_inst);
+                self.last_trace_save_by_channel
+                    .insert(cid.clone(), now_inst);
+            }
+        }
+        for cid in &bg_stream_dirty {
+            let due = self
+                .last_stream_save_by_channel
+                .get(cid)
+                .is_none_or(|t| now_inst.duration_since(*t) >= STREAM_SAVE_EVERY);
+            if due && let Some(st) = self.bg_channels.get(cid).map(|s| s.state.clone()) {
+                let last_trace = *self
+                    .last_trace_save_by_channel
+                    .entry(cid.clone())
+                    .or_insert(now_inst);
+                if now_inst.duration_since(last_trace) >= STREAM_TRACE_SAVE_EVERY {
+                    self.save_channel_state(&st);
+                    self.last_trace_save_by_channel
+                        .insert(cid.clone(), now_inst);
+                } else {
+                    self.save_channel_checkpoint(&st);
+                }
+                self.last_stream_save_by_channel
+                    .insert(cid.clone(), now_inst);
+            }
         }
         if need_pump {
             self.pump_all_queues();
         }
-        true
+        changed
     }
 }

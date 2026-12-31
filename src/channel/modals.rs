@@ -477,4 +477,523 @@ impl ChannelApp {
             f.set_cursor_position(Position::new(cx, filter_y));
         }
     }
+
+    pub(super) fn draw_away_summary(&self, f: &mut ratatui::Frame, area: Rect) {
+        let Some(summary) = &self.away_summary else {
+            return;
+        };
+        let elapsed = if summary.elapsed_secs < 60 {
+            format!("{}s", summary.elapsed_secs)
+        } else if summary.elapsed_secs < 3600 {
+            format!("{}m", summary.elapsed_secs / 60)
+        } else {
+            format!(
+                "{}h {}m",
+                summary.elapsed_secs / 3600,
+                (summary.elapsed_secs % 3600) / 60
+            )
+        };
+        let w = 78u16.min(area.width.saturating_sub(2)).max(36);
+        let max_body = (w as usize).saturating_sub(6);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for ev in summary.events.iter().take(12) {
+            let (badge, badge_style, detail) = match &ev.kind {
+                AwayKind::Finished(s) => (
+                    "✓",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                    if s.is_empty() {
+                        "Finished turn".to_string()
+                    } else {
+                        s.clone()
+                    },
+                ),
+                AwayKind::Error(e) => (
+                    "✗",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    format!("Error: {e}"),
+                ),
+                AwayKind::NeedsAttention(a) => (
+                    "!",
+                    Style::default()
+                        .fg(TANGERINE_COLOR)
+                        .add_modifier(Modifier::BOLD),
+                    a.clone(),
+                ),
+            };
+            let chan = if ev.channel_id == self.state.id {
+                String::new()
+            } else {
+                format!(" (#{})", ev.channel_name)
+            };
+            let head = format!(" {badge} @{}{chan}  ", ev.member);
+            let avail = max_body.saturating_sub(UnicodeWidthStr::width(head.as_str()));
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {badge} "), badge_style),
+                Span::styled(
+                    format!("@{}", ev.member),
+                    Style::default()
+                        .fg(member_color(&self.state, &ev.member))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(chan, Style::default().fg(Color::DarkGray)),
+                Span::raw("  "),
+                Span::styled(
+                    truncate_chars(&detail, avail),
+                    Style::default().fg(Color::White),
+                ),
+            ]));
+        }
+        if summary.events.len() > 12 {
+            lines.push(Line::from(Span::styled(
+                format!("   … and {} more", summary.events.len() - 12),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        if summary.pending_prompts > 0 || summary.unread_channels > 0 {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            let mut bits = Vec::new();
+            if summary.pending_prompts > 0 {
+                bits.push(format!(
+                    "{} pending prompt{}",
+                    summary.pending_prompts,
+                    if summary.pending_prompts == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ));
+            }
+            if summary.unread_channels > 0 {
+                bits.push(format!(
+                    "{} unread channel{}",
+                    summary.unread_channels,
+                    if summary.unread_channels == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ));
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" • {}", bits.join(" · ")),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        lines.push(Line::from(""));
+        let action_hint = if summary.pending_prompts > 0 {
+            " [Enter] View pending request   [Esc] Dismiss"
+        } else {
+            " [Enter / Esc] Dismiss"
+        };
+        lines.push(Line::from(Span::styled(
+            action_hint,
+            Style::default().fg(Color::DarkGray),
+        )));
+
+        let h = (lines.len() as u16 + 2).min(area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 3,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(format!(" While you were away · {elapsed} ")),
+            ),
+            rect,
+        );
+    }
+
+    pub(super) fn draw_mode_picker(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        self.mode_picker_hits.clear();
+        let Some(sel) = self.mode_picker else {
+            return;
+        };
+        let rows_spec: [(PermissionPolicy, &str, &str, Color); 4] = [
+            (
+                PermissionPolicy::AcceptEdits,
+                "accept-edits",
+                "writer edits auto; commands prompt",
+                Color::Gray,
+            ),
+            (
+                PermissionPolicy::Auto,
+                "auto",
+                "safe commands auto-approved",
+                Color::Green,
+            ),
+            (
+                PermissionPolicy::Yolo,
+                "yolo",
+                "writer auto; read-only still asks",
+                Color::Red,
+            ),
+            (
+                PermissionPolicy::YoloAll,
+                "yolo-all",
+                "all non-edit tools auto (not in threads)",
+                Color::LightRed,
+            ),
+        ];
+        let w = 66u16.min(area.width.saturating_sub(2)).max(36);
+        let h = (rows_spec.len() as u16 + 2).min(area.height.saturating_sub(1));
+        let rx = area.right().saturating_sub(w + 1);
+        let ry = area.bottom().saturating_sub(h + 1);
+        let rect = Rect::new(rx, ry, w, h);
+        let inner_w = w.saturating_sub(2);
+        let active = self.state.permission_policy;
+
+        let mut lines = Vec::with_capacity(rows_spec.len());
+        for (i, (policy, name, desc, color)) in rows_spec.iter().enumerate() {
+            let is_sel = i == sel;
+            let is_active = *policy == active;
+            let marker = if is_sel { "❯" } else { " " };
+            let dot = if is_active { "●" } else { " " };
+            let key = i + 1;
+            let row_style = if is_sel {
+                Style::default().bg(Color::Indexed(238))
+            } else {
+                Style::default()
+            };
+            let name_style = row_style.fg(*color).add_modifier(Modifier::BOLD);
+            let desc_style = row_style.fg(Color::DarkGray);
+            let key_style = row_style.fg(Color::Cyan).add_modifier(Modifier::BOLD);
+            let dot_style = row_style.fg(Color::Green);
+            let pad_name = format!("{name:<13}");
+            let used = 2 + 4 + 13 + 2 + 2;
+            let avail_desc = (inner_w as usize).saturating_sub(used);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {marker} "), row_style.fg(Color::Yellow)),
+                Span::styled(format!("[{key}] "), key_style),
+                Span::styled(pad_name, name_style),
+                Span::styled(format!("{dot} "), dot_style),
+                Span::styled(truncate_chars(desc, avail_desc), desc_style),
+            ]));
+            let y = ry + 1 + i as u16;
+            if y < rect.bottom().saturating_sub(1) {
+                self.mode_picker_hits
+                    .push((Rect::new(rx + 1, y, inner_w, 1), *policy));
+            }
+        }
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(" Mode (1-4 · ↑↓ · Enter · Esc) "),
+            ),
+            rect,
+        );
+    }
+
+    pub(super) fn draw_target_picker(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        self.target_picker_hits.clear();
+        let Some(sel) = self.target_picker else {
+            return;
+        };
+        let rows = self.target_picker_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let sel = sel.min(rows.len() - 1);
+        self.target_picker = Some(sel);
+
+        let is_last = matches!(self.state.default_target, state::DefaultTarget::Last);
+        let is_always = matches!(self.state.default_target, state::DefaultTarget::Member(_));
+        let is_all = matches!(self.state.default_target, state::DefaultTarget::All);
+        let concrete = self.state.default_concrete_member();
+
+        let w = 62u16.min(area.width.saturating_sub(2)).max(36);
+        // +1 row for the `── Mode ──` divider separating agents from routing mode.
+        let h = (rows.len() as u16 + 3).min(area.height.saturating_sub(1));
+        let rx = self
+            .areas
+            .main_input
+            .x
+            .min(area.right().saturating_sub(w + 1));
+        let ry = self
+            .areas
+            .main_input
+            .y
+            .saturating_sub(h)
+            .max(area.y.saturating_add(1));
+        let rect = Rect::new(rx, ry, w, h);
+        let inner_w = w.saturating_sub(2);
+
+        let mut lines = Vec::with_capacity(rows.len() + 1);
+        let mut vis_row: u16 = 0;
+        for (i, action) in rows.iter().enumerate() {
+            if matches!(action, TargetPickerAction::ModeLast) {
+                let title = " ── Mode ";
+                let fill = "─"
+                    .repeat((inner_w as usize).saturating_sub(UnicodeWidthStr::width(title) + 1));
+                lines.push(Line::from(Span::styled(
+                    format!("{title}{fill}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+                vis_row += 1;
+            }
+            let is_sel = i == sel;
+            let row_style = if is_sel {
+                Style::default().bg(Color::Indexed(238))
+            } else {
+                Style::default()
+            };
+            let marker = if is_sel { "❯" } else { " " };
+            let key_style = row_style.fg(Color::Cyan).add_modifier(Modifier::BOLD);
+            let dot_style = row_style.fg(Color::Green);
+            let desc_style = row_style.fg(Color::DarkGray);
+
+            let line = match action {
+                TargetPickerAction::Member(name) => {
+                    let is_active = !is_all && concrete.as_deref() == Some(name.as_str());
+                    let dot = if is_active { "●" } else { " " };
+                    let color = member_color(&self.state, name);
+                    let write = if self.state.can_write(name) {
+                        "writer"
+                    } else {
+                        "read-only"
+                    };
+                    let key = i + 1;
+                    let pad = format!("@{name:<12}");
+                    let used = 3 + 4 + 13 + 2 + 1;
+                    let avail = (inner_w as usize).saturating_sub(used);
+                    Line::from(vec![
+                        Span::styled(format!(" {marker} "), row_style.fg(Color::Yellow)),
+                        Span::styled(format!("[{key}] "), key_style),
+                        Span::styled(pad, row_style.fg(color).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{dot} "), dot_style),
+                        Span::styled(truncate_chars(write, avail), desc_style),
+                    ])
+                }
+                TargetPickerAction::All => {
+                    let dot = if is_all { "●" } else { " " };
+                    let key = i + 1;
+                    let pad = format!("{:<13}", "@all");
+                    let used = 3 + 4 + 13 + 2 + 1;
+                    let avail = (inner_w as usize).saturating_sub(used);
+                    Line::from(vec![
+                        Span::styled(format!(" {marker} "), row_style.fg(Color::Yellow)),
+                        Span::styled(format!("[{key}] "), key_style),
+                        Span::styled(pad, row_style.fg(Color::White).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{dot} "), dot_style),
+                        Span::styled(
+                            truncate_chars("send to every active agent", avail),
+                            desc_style,
+                        ),
+                    ])
+                }
+                TargetPickerAction::ModeLast => {
+                    let dot = if is_last { "●" } else { " " };
+                    let pad = format!("{:<13}", "follow last");
+                    let used = 3 + 4 + 13 + 2 + 1;
+                    let avail = (inner_w as usize).saturating_sub(used);
+                    Line::from(vec![
+                        Span::styled(format!(" {marker} "), row_style.fg(Color::Yellow)),
+                        Span::styled("[l] ", key_style),
+                        Span::styled(pad, row_style.fg(Color::White).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{dot} "), dot_style),
+                        Span::styled(
+                            truncate_chars("switches when you @mention", avail),
+                            desc_style,
+                        ),
+                    ])
+                }
+                TargetPickerAction::ModeAlways => {
+                    let dot = if is_always { "●" } else { " " };
+                    let pad = format!("{:<13}", "always");
+                    let used = 3 + 4 + 13 + 2 + 1;
+                    let avail = (inner_w as usize).saturating_sub(used);
+                    Line::from(vec![
+                        Span::styled(format!(" {marker} "), row_style.fg(Color::Yellow)),
+                        Span::styled("[a] ", key_style),
+                        Span::styled(pad, row_style.fg(Color::White).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{dot} "), dot_style),
+                        Span::styled(
+                            truncate_chars("pinned to the chosen agent", avail),
+                            desc_style,
+                        ),
+                    ])
+                }
+            };
+            lines.push(line);
+            let y = ry + 1 + vis_row;
+            vis_row += 1;
+            if y < rect.bottom().saturating_sub(1) {
+                self.target_picker_hits
+                    .push((Rect::new(rx + 1, y, inner_w, 1), action.clone()));
+            }
+        }
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(" Talk to (1-9 · l: last · a: always · Esc) "),
+            ),
+            rect,
+        );
+    }
+
+    pub(super) fn draw_pane_filter_picker(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        self.pane_filter_picker_hits.clear();
+        let Some((pane_idx, sel)) = self.pane_filter_picker else {
+            return;
+        };
+        let Some(pane) = self.agent_panes.get(pane_idx) else {
+            self.pane_filter_picker = None;
+            return;
+        };
+        let choices = self.pane_filter_choices(pane_idx);
+        if choices.is_empty() {
+            return;
+        }
+        let sel = sel.min(choices.len() - 1);
+        self.pane_filter_picker = Some((pane_idx, sel));
+        let active_filter = pane.filter.clone();
+        let anchor = pane.header_rect;
+
+        let w = 34u16.min(area.width.saturating_sub(2)).max(24);
+        let h = (choices.len() as u16 + 2).min(area.height.saturating_sub(2));
+        let rx = anchor.x.min(area.right().saturating_sub(w + 1));
+        let ry = (anchor.y + 1).min(area.bottom().saturating_sub(h + 1));
+        let rect = Rect::new(rx, ry, w, h);
+        let inner_w = w.saturating_sub(2);
+
+        let mut lines = Vec::with_capacity(choices.len());
+        for (i, choice) in choices.iter().enumerate() {
+            let is_sel = i == sel;
+            let is_active = *choice == active_filter;
+            let row_style = if is_sel {
+                Style::default().bg(Color::Indexed(238))
+            } else {
+                Style::default()
+            };
+            let marker = if is_sel { "❯" } else { " " };
+            let dot = if is_active { "●" } else { " " };
+            let key = i + 1;
+            let (label, color) = match choice {
+                PaneFilter::All => ("Others".to_string(), Color::White),
+                PaneFilter::Member(m) => (format!("@{m}"), member_color(&self.state, m)),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {marker} "), row_style.fg(Color::Yellow)),
+                Span::styled(
+                    format!("[{key}] "),
+                    row_style.fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{dot} "), row_style.fg(Color::Green)),
+                Span::styled(
+                    truncate_chars(&label, (inner_w as usize).saturating_sub(10)),
+                    row_style.fg(color).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            let y = ry + 1 + i as u16;
+            if y < rect.bottom().saturating_sub(1) {
+                self.pane_filter_picker_hits
+                    .push((Rect::new(rx + 1, y, inner_w, 1), choice.clone()));
+            }
+        }
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(" Show agent (1-9 · Esc) "),
+            ),
+            rect,
+        );
+    }
+
+    pub(super) fn draw_msg_action_menu(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        self.msg_action_menu_hits.clear();
+        let Some(menu) = self.msg_action_menu.as_mut() else {
+            return;
+        };
+        if menu.actions.is_empty() {
+            self.msg_action_menu = None;
+            return;
+        }
+        menu.sel = menu.sel.min(menu.actions.len() - 1);
+        let sel = menu.sel;
+        let anchor = menu.anchor;
+        let actions = menu.actions.clone();
+
+        let max_label_w = actions
+            .iter()
+            .map(|(lbl, _)| UnicodeWidthStr::width(lbl.as_str()))
+            .max()
+            .unwrap_or(18);
+        let w = ((max_label_w + 11) as u16)
+            .clamp(28, 46)
+            .min(area.width.saturating_sub(2));
+        let h = (actions.len() as u16 + 2).min(area.height.saturating_sub(2));
+        let rx = anchor
+            .right()
+            .saturating_sub(w)
+            .max(area.x.saturating_add(1))
+            .min(area.right().saturating_sub(w + 1));
+        let below_y = anchor.y.saturating_add(1);
+        let ry = if below_y + h <= area.bottom().saturating_sub(1) {
+            below_y
+        } else {
+            anchor.y.saturating_sub(h).max(area.y.saturating_add(1))
+        };
+        let rect = Rect::new(rx, ry, w, h);
+        let inner_w = w.saturating_sub(2);
+
+        let mut lines = Vec::with_capacity(actions.len());
+        for (i, (label, act)) in actions.iter().enumerate() {
+            let is_sel = i == sel;
+            let row_style = if is_sel {
+                Style::default().bg(Color::Indexed(238))
+            } else {
+                Style::default()
+            };
+            let marker = if is_sel { "❯" } else { " " };
+            let key = i + 1;
+            let fg = match act {
+                MsgAction::OpenThread(_) => Color::Yellow,
+                MsgAction::OpenAgentView(agent, _) => member_color(&self.state, agent),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {marker} "), row_style.fg(Color::Yellow)),
+                Span::styled(
+                    format!("[{key}] "),
+                    row_style.fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_chars(label, (inner_w as usize).saturating_sub(8)),
+                    row_style.fg(fg).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            let y = ry + 1 + i as u16;
+            if y < rect.bottom().saturating_sub(1) {
+                self.msg_action_menu_hits
+                    .push((Rect::new(rx + 1, y, inner_w, 1), act.clone()));
+            }
+        }
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(" Message (1-2 · Esc) "),
+            ),
+            rect,
+        );
+    }
 }

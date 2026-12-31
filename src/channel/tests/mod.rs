@@ -82,12 +82,16 @@ fn idle_turn(msg_id: u64) -> RunningTurn {
         steer: None,
         msg_id,
         can_write: false,
+        bypass_launched: false,
         tool: None,
         thinking: false,
+        compacting: false,
+        had_session: false,
         after_step: false,
         started: Instant::now(),
         thread_root: None,
         also_main: false,
+        barrier_id: None,
     }
 }
 

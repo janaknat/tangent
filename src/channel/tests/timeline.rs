@@ -135,13 +135,13 @@ fn clicking_a_trace_expands_it_and_the_sticky_pill_collapses_it() {
     }
     let (w, h) = (120u16, 18u16);
     frame(&mut app, w, h);
-    let (hit, _, anchor) = app
+    let (hit, _, target, reanchor) = app
         .trace_hits
         .iter()
-        .find(|(_, i, _)| *i == id)
+        .find(|(_, i, _, _)| *i == id)
         .copied()
         .expect("compact trace is clickable");
-    assert_eq!(anchor, None);
+    assert_eq!((target, reanchor), (ScrollTarget::Main, false));
     click(&mut app, hit.x + 4, hit.y);
     assert!(
         app.expanded_traces.contains(&id),
@@ -164,8 +164,11 @@ fn clicking_a_trace_expands_it_and_the_sticky_pill_collapses_it() {
         top.contains("@claude") && top.contains("▾ Close"),
         "sticky pill: {top}"
     );
-    let (hit, hid, anchor) = app.trace_hits[0];
-    assert_eq!((hid, anchor, hit.y), (id, Some(false), area.y));
+    let (hit, hid, target, reanchor) = app.trace_hits[0];
+    assert_eq!(
+        (hid, target, reanchor, hit.y),
+        (id, ScrollTarget::Main, true, area.y)
+    );
 
     click(&mut app, hit.right() - 3, hit.y);
     assert!(!app.expanded_traces.contains(&id), "sticky pill collapses");
@@ -210,7 +213,8 @@ fn spinners_and_tool_names_use_the_agent_colour() {
             TraceStep::Tool(tool("Bash", false, false)),
             TraceStep::Tool(tool("Read", true, false)),
             TraceStep::Tool(tool("Edit", true, true)),
-        ];
+        ]
+        .into();
         let (w, h) = (48u16, 6u16);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| app.draw_main_messages(f, Rect::new(0, 0, w, h)))
@@ -284,12 +288,16 @@ fn pinned_live_strip_only_shows_with_multiple_running_agents_and_jumps_on_click(
             steer: None,
             msg_id: cm,
             can_write: true,
+            bypass_launched: false,
             tool: Some("Bash".into()),
             thinking: false,
+            compacting: false,
+            had_session: false,
             after_step: false,
             started: Instant::now(),
             thread_root: None,
             also_main: false,
+            barrier_id: None,
         },
     );
     term.draw(|f| app.draw(f)).unwrap();
@@ -312,12 +320,16 @@ fn pinned_live_strip_only_shows_with_multiple_running_agents_and_jumps_on_click(
             steer: None,
             msg_id: gm,
             can_write: false,
+            bypass_launched: false,
             tool: None,
             thinking: true,
+            compacting: false,
+            had_session: false,
             after_step: false,
             started: Instant::now(),
             thread_root: Some(root),
             also_main: false,
+            barrier_id: None,
         },
     );
     term.draw(|f| app.draw(f)).unwrap();
@@ -336,7 +348,7 @@ fn pinned_live_strip_only_shows_with_multiple_running_agents_and_jumps_on_click(
     let g_rect = app
         .live_strip_hits
         .iter()
-        .find(|(_, tr)| *tr == Some(root))
+        .find(|(_, tr, _)| *tr == Some(root))
         .unwrap()
         .0;
     app.on_mouse(MouseEvent {
@@ -395,28 +407,51 @@ fn finished_message_bodies_are_laid_out_once_until_they_change() {
     assert_eq!(app.main_bodies.renders, n + 1);
 
     // Toggling one trace re-lays out that message; a width change, all.
-    app.toggle_trace(traced, None);
+    app.toggle_trace(traced, ScrollTarget::Main, false);
     assert!(screen(&mut app, 100).contains("· hide"));
     assert_eq!(app.main_bodies.renders, n + 2);
     screen(&mut app, 90);
     assert_eq!(app.main_bodies.renders, 2 * n + 2);
 
-    // A streaming body is rebuilt every frame, then reused once done.
+    // A streaming body reuses its laid-out Markdown across keystrokes and
+    // spinner ticks while its `rev` is unchanged; only trace rows rebuild on
+    // spinner ticks when steps exist, and Markdown rebuilds only on new chunks.
     let live = app
         .state
         .push_message("claude", "", "partial", None, false, true);
+    app.state
+        .get_msg_mut(live)
+        .unwrap()
+        .steps
+        .push(TraceStep::Tool(tool("Read", false, false)));
     screen(&mut app, 90);
+    let renders_after_first = app.main_bodies.renders;
+    let md_after_first = app.main_bodies.markdown_renders;
+    // Keystroke redraw with unchanged rev and spinner: 0 renders, 0 Markdown parses.
     screen(&mut app, 90);
-    assert_eq!(app.main_bodies.renders, 2 * n + 4);
+    assert_eq!(app.main_bodies.renders, renders_after_first);
+    assert_eq!(app.main_bodies.markdown_renders, md_after_first);
+    // Spinner tick with unchanged rev: only trace updates (0 Markdown parses).
+    app.spinner_tick += 1;
+    screen(&mut app, 90);
+    assert_eq!(app.main_bodies.renders, renders_after_first + 1);
+    assert_eq!(app.main_bodies.markdown_renders, md_after_first);
+    // New streaming chunk bumps `rev`: Markdown re-parses once.
+    app.state.get_msg_mut(live).unwrap().text.push_str(" more");
+    screen(&mut app, 90);
+    assert_eq!(app.main_bodies.markdown_renders, md_after_first + 1);
+    // Finishing streaming rebuilds once, then reuses cleanly.
     app.state.get_msg_mut(live).unwrap().streaming = false;
+    let before_finish = app.main_bodies.renders;
     screen(&mut app, 90);
     screen(&mut app, 90);
-    assert_eq!(app.main_bodies.renders, 2 * n + 5);
+    assert_eq!(app.main_bodies.renders, before_finish + 1);
 
     // Mention colours follow the roster, so a roster change starts over.
+    let before_roster = app.main_bodies.renders;
     assert!(app.state.members.remove("gemini").is_some());
     screen(&mut app, 90);
-    assert_eq!(app.main_bodies.renders, 3 * n + 6);
+    assert_eq!(app.main_bodies.renders, before_roster + n + 1);
 
     // The thread pane keeps its own cache the same way.
     let root = app.state.messages[0].id;
@@ -428,4 +463,318 @@ fn finished_message_bodies_are_laid_out_once_until_they_change() {
             .unwrap();
     }
     assert_eq!(app.thread_bodies.renders, 1);
+}
+
+#[test]
+fn scrolled_up_viewport_stays_pinned_and_shows_clickable_new_messages_pill() {
+    let mut app = app();
+    for i in 0..16 {
+        app.state.push_message(
+            "claude",
+            "",
+            format!("old message number {i}"),
+            None,
+            false,
+            false,
+        );
+    }
+    let (w, h) = (90u16, 16u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let capture = |app: &mut ChannelApp, term: &mut Terminal<TestBackend>| -> Vec<String> {
+        term.draw(|f| app.draw(f)).unwrap();
+        render_rows(term.backend().buffer(), w, h)
+            .into_iter()
+            .map(|r| r.concat())
+            .collect()
+    };
+
+    // Initial draw at bottom: no pill shown.
+    let _ = capture(&mut app, &mut term);
+    assert!(app.main_jump_bottom_hit.is_none());
+
+    // Scroll up 10 rows and capture the top visible message line.
+    app.main_scroll_up = 10;
+    let before = capture(&mut app, &mut term);
+    let pinned_line = before[1].clone();
+    assert!(
+        app.main_jump_bottom_hit.is_none(),
+        "no New messages pill before new messages arrive"
+    );
+
+    // New messages arrive while scrolled up: viewport MUST NOT move, and pill appears!
+    app.state.push_message(
+        "claude",
+        "",
+        "brand new incoming reply\nwith multiple lines\nthat would otherwise yank scroll",
+        None,
+        false,
+        false,
+    );
+    let after = capture(&mut app, &mut term);
+    assert_eq!(
+        after[1], pinned_line,
+        "scrolled-up viewport must stay pinned on the exact same row"
+    );
+    assert!(app.main_new_below);
+    let pill = app
+        .main_jump_bottom_hit
+        .expect("New messages pill must appear when new content arrives while scrolled up");
+    let joined = after.join("\n");
+    assert!(joined.contains("↓ New messages"), "{joined}");
+
+    // Clicking the pill jumps straight to the latest and hides the pill.
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pill.x + 2,
+        row: pill.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.main_scroll_up, 0);
+    assert!(!app.main_new_below);
+    let at_bottom = capture(&mut app, &mut term).join("\n");
+    assert!(
+        at_bottom.contains("brand new incoming reply"),
+        "{at_bottom}"
+    );
+    assert!(app.main_jump_bottom_hit.is_none());
+
+    // Scroll up again, receive another message, and jump via Ctrl-Down keycombo.
+    app.main_scroll_up = 10;
+    let _ = capture(&mut app, &mut term);
+    app.state
+        .push_message("claude", "", "another incoming reply", None, false, false);
+    let _ = capture(&mut app, &mut term);
+    assert!(app.main_new_below);
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+    assert_eq!(app.main_scroll_up, 0);
+    assert!(!app.main_new_below);
+}
+
+#[test]
+fn message_anchored_pinning_survives_upstream_growth_resize_and_permission_card() {
+    let mut app = app();
+    let mut ids = Vec::new();
+    for i in 0..24 {
+        let id = app.state.push_message(
+            "claude",
+            "",
+            format!("pinned entry #{i:02}\nsecond line {i:02}"),
+            None,
+            false,
+            i == 0,
+        );
+        ids.push(id);
+    }
+    let (w, h) = (96u16, 18u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let capture_with =
+        |app: &mut ChannelApp, term: &mut Terminal<TestBackend>, cw: u16, ch: u16| {
+            term.draw(|f| app.draw(f)).unwrap();
+            render_rows(term.backend().buffer(), cw, ch)
+                .into_iter()
+                .map(|r| r.concat())
+                .collect::<Vec<_>>()
+        };
+
+    let _ = capture_with(&mut app, &mut term, w, h);
+    app.main_scroll_up = 20;
+    let before = capture_with(&mut app, &mut term, w, h);
+    let pinned_row = before[1].clone();
+
+    // 1) An upstream message (above the viewport) grows while streaming:
+    // viewport MUST stay pinned on the exact same top message and MUST NOT raise `new_below`!
+    app.state.get_msg_mut(ids[0]).unwrap().text =
+        "pinned entry #00\nline a\nline b\nline c\nline d\nline e".into();
+    let after_upstream = capture_with(&mut app, &mut term, w, h);
+    assert_eq!(after_upstream[1], pinned_row);
+    assert!(
+        !app.main_new_below,
+        "upstream growth must not raise false New messages"
+    );
+
+    // 2) Terminal resizes narrower (wrapping increases row count):
+    // viewport stays anchored on the same message and `new_below` stays false!
+    let mut narrow_term = Terminal::new(TestBackend::new(70, h)).unwrap();
+    let after_resize = capture_with(&mut app, &mut narrow_term, 70, h);
+    assert!(
+        after_resize[1].contains(pinned_row.split_whitespace().next().unwrap_or("")),
+        "resize lost anchor: before={pinned_row:?} after={:?}",
+        after_resize[1]
+    );
+    assert!(
+        !app.main_new_below,
+        "terminal resize must not raise false New messages"
+    );
+
+    // 3) Permission card opens: viewport stays anchored on the same message,
+    // and clicking `↓ New messages` or pressing Ctrl-End still works while the card is open!
+    let _ = capture_with(&mut app, &mut term, w, h);
+    let (tx, _rx) = mpsc::channel();
+    app.perm_queue.push_back(PermissionRequest {
+        member: "claude".into(),
+        thread_root: None,
+        tool_name: "Bash".into(),
+        summary: "cargo test".into(),
+        reason: String::new(),
+        can_always: true,
+        can_write: true,
+        input: serde_json::json!({"command": "cargo test"}),
+        reply: tx,
+    });
+    let after_card = capture_with(&mut app, &mut term, w, h);
+    assert_eq!(after_card[1], pinned_row);
+
+    app.state
+        .push_message("claude", "", "reply while card open", None, false, false);
+    let _ = capture_with(&mut app, &mut term, w, h);
+    assert!(app.main_new_below);
+    let pill = app
+        .main_jump_bottom_hit
+        .expect("New messages pill visible with card open");
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pill.x + 1,
+        row: pill.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        app.main_scroll_up, 0,
+        "clicking New messages must work while permission card is open"
+    );
+    assert!(!app.perm_queue.is_empty(), "card remains open to approve");
+
+    // Ctrl-End also jumps to latest while the permission card is open.
+    app.main_scroll_up = 12;
+    let _ = capture_with(&mut app, &mut term, w, h);
+    app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+    assert_eq!(app.main_scroll_up, 0);
+}
+
+#[test]
+fn agent_view_trace_expansion_and_sticky_anchor_are_scoped_per_pane() {
+    let mut app = app();
+    // Shared message that appears in both claude and gemini panes (gemini hands off to @claude).
+    let shared = app.state.push_message(
+        "gemini",
+        "",
+        "@claude see detailed trace\nline 2\nline 3",
+        None,
+        false,
+        false,
+    );
+    {
+        let m = app.state.get_msg_mut(shared).unwrap();
+        for i in 0..12 {
+            m.steps.push(TraceStep::Tool(tool(
+                &format!("Read file_{i}.rs"),
+                true,
+                false,
+            )));
+        }
+    }
+    for i in 0..10 {
+        let id = app.state.push_message(
+            "gemini",
+            "",
+            format!("@claude filler {i}\nline b"),
+            None,
+            false,
+            false,
+        );
+        app.state
+            .set_msg_targets(id, vec!["claude".into(), "gemini".into()]);
+    }
+
+    let (w, h) = (140u16, 20u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    app.run_slash("view claude gemini");
+    assert_eq!(app.agent_panes.len(), 2);
+
+    // Expand `shared` ONLY in pane 1 (gemini); pane 0 (claude) stays collapsed.
+    app.toggle_trace(shared, ScrollTarget::AgentPane(1), false);
+    assert!(!app.agent_panes[0].expanded_traces.contains(&shared));
+    assert!(app.agent_panes[1].expanded_traces.contains(&shared));
+
+    // Scroll pane 1 into the middle of the expanded trace and trigger sticky re-anchor.
+    app.agent_panes[0].scroll_up = 0;
+    app.agent_panes[1].scroll_up = 20;
+    term.draw(|f| app.draw(f)).unwrap();
+    let pane0_before = app.agent_panes[0].scroll_up;
+    app.toggle_trace(shared, ScrollTarget::AgentPane(1), true);
+    term.draw(|f| app.draw(f)).unwrap();
+    assert_eq!(
+        app.agent_panes[0].scroll_up, pane0_before,
+        "sticky trace collapse in pane 2 must not scroll pane 1"
+    );
+}
+
+#[test]
+fn own_trace_fold_keeps_prose_pinned_and_channel_switch_preserves_new_messages() {
+    let mut app = app();
+    for i in 0..8 {
+        app.state
+            .push_message("you", "", format!("earlier #{i}"), None, false, false);
+    }
+    let long_id = app.state.push_message(
+        "claude",
+        "✎",
+        (0..24)
+            .map(|i| format!("prose line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None,
+        false,
+        true,
+    );
+    {
+        let m = app.state.get_msg_mut(long_id).unwrap();
+        for i in 0..6 {
+            m.steps
+                .push(TraceStep::Tool(tool(&format!("Read f{i}.rs"), true, false)));
+        }
+    }
+    let (w, h) = (100u16, 14u16);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+
+    // Scroll up into the middle of the streaming reply's prose.
+    app.main_scroll_up = 8;
+    term.draw(|f| app.draw(f)).unwrap();
+    let before_top = render_rows(term.backend().buffer(), w, h)[1].concat();
+    assert!(before_top.contains("prose line"), "{before_top}");
+
+    // The reply finishes and its own trace folds from 4+ rows to 1 compact row:
+    // the exact top prose line MUST stay pinned!
+    app.state.get_msg_mut(long_id).unwrap().streaming = false;
+    term.draw(|f| app.draw(f)).unwrap();
+    let after_top = render_rows(term.backend().buffer(), w, h)[1].concat();
+    assert_eq!(
+        after_top, before_top,
+        "folding the anchored message's own trace must not shift prose"
+    );
+
+    // Switch to a second channel while scrolled up, post a message back in ch1,
+    // then switch back: ch1 stays pinned AND immediately raises `↓ New messages`!
+    let ch1 = app.state.id.clone();
+    app.create_new_channel("other");
+    assert_ne!(app.state.id, ch1);
+    app.bg_channels.get_mut(&ch1).unwrap().state.push_message(
+        "claude",
+        "✎",
+        "posted while away",
+        None,
+        false,
+        false,
+    );
+    app.switch_channel(&ch1);
+    term.draw(|f| app.draw(f)).unwrap();
+    let back_top = render_rows(term.backend().buffer(), w, h)[1].concat();
+    assert!(
+        back_top.contains(before_top.trim()),
+        "channel switch must keep anchor: before={before_top:?} back={back_top:?}"
+    );
+    assert!(
+        app.main_new_below,
+        "returning to a scrolled-up channel with new bg messages must show New messages"
+    );
 }

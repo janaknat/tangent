@@ -2,6 +2,55 @@
 
 use super::*;
 
+/// Detects Claude Code's live compaction status and completion boundary events.
+pub(super) fn parse_claude_compaction_event(
+    line: &str,
+    was_compacting: bool,
+) -> Option<(bool, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v["type"].as_str() != Some("system") {
+        return None;
+    }
+    match v["subtype"].as_str() {
+        Some("status") => {
+            if v["status"].as_str() == Some("compacting") {
+                Some((true, None))
+            } else if was_compacting {
+                Some((false, None))
+            } else {
+                None
+            }
+        }
+        Some("compact_boundary") => {
+            let meta = v
+                .get("compact_metadata")
+                .or_else(|| v.get("compactMetadata"))
+                .unwrap_or(&serde_json::Value::Null);
+            let pre = meta["pre_tokens"]
+                .as_u64()
+                .or_else(|| meta["preTokens"].as_u64())
+                .unwrap_or(0);
+            let post = meta["post_tokens"]
+                .as_u64()
+                .or_else(|| meta["postTokens"].as_u64())
+                .or_else(|| meta["new_tokens"].as_u64())
+                .unwrap_or(0);
+            let summary = match (pre, post) {
+                (p, q) if p > 0 && q > 0 => Some(format!(
+                    "{} → {}",
+                    format_compact_tokens(p),
+                    format_compact_tokens(q)
+                )),
+                (p, _) if p > 0 => Some(format!("from {}", format_compact_tokens(p))),
+                (_, q) if q > 0 => Some(format!("to {}", format_compact_tokens(q))),
+                _ => None,
+            };
+            Some((false, summary))
+        }
+        _ => None,
+    }
+}
+
 fn cache_claude_init_commands(command: &[String], line: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
         return;
@@ -452,6 +501,7 @@ pub(super) fn run_claude_loop(
     let mut result_error: Option<String> = None;
     let mut denied_tool: Option<String> = None;
     let mut plan_tool_ids: HashSet<String> = HashSet::new();
+    let mut is_compacting = false;
     // `TaskCreate` entries wait for their tool result, which carries the
     // session's task id (`Task #12 created …`) that `TaskUpdate`s use.
     let mut pending_creates: Vec<(String, Vec<PlanEntry>)> = Vec::new();
@@ -466,6 +516,17 @@ pub(super) fn run_claude_loop(
                 Ok(_) => {
                     if spec.kind == MemberKind::Claude {
                         cache_claude_init_commands(&spec.command, &line);
+                        if let Some((active, summary)) =
+                            parse_claude_compaction_event(&line, is_compacting)
+                        {
+                            is_compacting = active;
+                            let _ = tx.send(RunnerEvent::Compacting {
+                                member: spec.member.clone(),
+                                msg_id: spec.msg_id,
+                                active,
+                                summary,
+                            });
+                        }
                         if let Some((used, limit)) = claude_ctx.observe_line(&line) {
                             let _ = tx.send(RunnerEvent::ContextUsage {
                                 member: spec.member.clone(),

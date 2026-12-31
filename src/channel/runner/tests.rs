@@ -1554,7 +1554,7 @@ for line in sys.stdin:
     assert!(saw_perm, "expected interactive Bash approval");
     assert_eq!(chunks, "Built cleanly.");
     assert_eq!(got_sid.as_deref(), Some("thr-1"));
-    assert_eq!(saw_ctx, Some((80_000, 320_000)));
+    assert_eq!(saw_ctx, Some((80_000, 378_947)));
     assert_eq!(got_err, None);
     assert!(logged.contains("\"decision\": \"accept\""), "{logged}");
     assert!(logged.contains("\"effort\": \"high\""), "{logged}");
@@ -1672,4 +1672,273 @@ for line in sys.stdin:
         "must report per-turn delta, not 61_000 cumulative total"
     );
     assert_eq!(st.output_tokens, 1_000);
+}
+
+#[test]
+fn codex_context_limit_uses_18_19_and_respects_lower_config_override() {
+    // 258,400 reported (95% of full window) -> 244,800 (90% of full window = 18/19).
+    let limit = codex::codex_compact_limit(258_400, None);
+    assert_eq!(limit, 244_800);
+    let cfg = crate::config::ChannelConfig {
+        default: "chatgpt".into(),
+        ..Default::default()
+    };
+    let mut st = crate::channel::state::ChannelState::from_config(&cfg);
+    let m = st.members.get_mut("chatgpt").unwrap();
+    m.context_used = 240_994;
+    m.context_limit = limit;
+    assert_eq!(m.compaction_pct(), Some(98));
+
+    // Lower user config override wins; higher override does not raise above 18/19.
+    assert_eq!(codex::codex_compact_limit(258_400, Some(200_000)), 200_000);
+    assert_eq!(codex::codex_compact_limit(258_400, Some(300_000)), 244_800);
+
+    // End-to-end: config/read sets a lower limit (200,000), and errors fall back to 18/19.
+    for (cfg_stmt, expected_limit) in [
+        (
+            r#"send({"jsonrpc":"2.0","id":rid,"result":{"config":{"model_auto_compact_token_limit":200000}}})"#,
+            200_000u64,
+        ),
+        (
+            r#"send({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"not supported"}})"#,
+            244_800u64,
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "tangent-codex-limit-{expected_limit}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_codex.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, sys
+def send(o):
+    print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m, rid = req.get("method"), req.get("id")
+    if m == "initialize":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"userAgent":"fake-codex"}}}})
+    elif m == "config/read":
+        {cfg_stmt}
+    elif m == "thread/start":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":"thr-lim"}}}}}})
+    elif m == "turn/start":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"turn":{{"id":"turn-1"}}}}}})
+        send({{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"modelContextWindow":258400,"last":{{"totalTokens":240994,"inputTokens":240000,"cachedInputTokens":0,"outputTokens":994,"reasoningOutputTokens":0}},"total":{{"totalTokens":240994,"inputTokens":240000,"cachedInputTokens":0,"outputTokens":994,"reasoningOutputTokens":0}}}}}}}})
+        send({{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}})
+        break
+"#
+            ),
+        )
+        .unwrap();
+        let command = vec![
+            "python3".to_string(),
+            "-I".into(),
+            script.display().to_string(),
+        ];
+        let mut spec = spec_for(MemberKind::Chatgpt, command);
+        spec.member = "chatgpt".into();
+        spec.prompt = "hi".into();
+        let (tx, rx) = mpsc::channel();
+        spawn_turn(spec, tx).unwrap();
+        let mut saw_ctx = None;
+        let mut got_err = Some("missing".to_string());
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            match ev {
+                RunnerEvent::ContextUsage { used, limit, .. } => saw_ctx = Some((used, limit)),
+                RunnerEvent::Finished { error, .. } => {
+                    got_err = error;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got_err, None);
+        assert_eq!(saw_ctx, Some((240_994, expected_limit)));
+    }
+}
+
+/// Whether `accept-edits` lets the writer run `tool` in `cwd` without asking.
+fn auto_allowed(tool: &str, args: serde_json::Value, cwd: &str) -> bool {
+    should_auto_allow_tool(
+        true,
+        PermissionPolicy::AcceptEdits,
+        tool,
+        &args,
+        cwd,
+        &HashSet::new(),
+    )
+}
+
+#[test]
+fn edits_outside_the_workspace_always_prompt() {
+    let cwd = "/home/me/proj";
+    for (tool, args) in [
+        (
+            "Edit",
+            serde_json::json!({"file_path": "/home/me/proj/a.rs"}),
+        ),
+        ("Edit", serde_json::json!({"file_path": "src/a.rs"})),
+        (
+            "edit_file",
+            serde_json::json!({"Path": "/home/me/proj/new/a.rs"}),
+        ),
+        (
+            "NotebookEdit",
+            serde_json::json!({"notebook_path": "/home/me/proj/a.ipynb"}),
+        ),
+        (
+            "Edit",
+            serde_json::json!({"paths": ["src/a.rs", "/home/me/proj/b.rs"]}),
+        ),
+    ] {
+        assert!(auto_allowed(tool, args.clone(), cwd), "{tool} {args}");
+    }
+    for (tool, args) in [
+        (
+            "Edit",
+            serde_json::json!({"file_path": "/home/me/other/a.rs"}),
+        ),
+        (
+            "Edit",
+            serde_json::json!({"file_path": "/home/me/project2/a.rs"}),
+        ),
+        (
+            "Edit",
+            serde_json::json!({"file_path": "/home/me/proj/../.bashrc"}),
+        ),
+        ("Edit", serde_json::json!({"file_path": "../a.rs"})),
+        ("Write", serde_json::json!({"file_path": "~/.bashrc"})),
+        (
+            "NotebookEdit",
+            serde_json::json!({"notebook_path": "/home/me/a.ipynb"}),
+        ),
+        // No verified destination: ask.
+        ("Edit", serde_json::json!({})),
+        ("Edit", serde_json::json!({"path": ""})),
+        ("Edit", serde_json::json!({"paths": []})),
+        (
+            "Edit",
+            serde_json::json!({"paths": ["src/a.rs", "/etc/hosts"]}),
+        ),
+    ] {
+        assert!(!auto_allowed(tool, args.clone(), cwd), "{tool} {args}");
+    }
+}
+
+#[test]
+fn edits_through_symlinks_are_checked_at_their_real_destination() {
+    let root = std::env::temp_dir().join(format!("tangent-symlinks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (proj, outside) = (root.join("proj"), root.join("outside"));
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = |to: &std::path::Path, name: &str| {
+        std::os::unix::fs::symlink(to, proj.join(name)).unwrap();
+    };
+    link(&outside, "out");
+    link(&proj.join("src"), "inner");
+    link(&outside.join("not-yet"), "dangling");
+    std::os::unix::fs::symlink(&proj, root.join("proj-link")).unwrap();
+
+    let edit = |path: &str, cwd: &std::path::Path| {
+        auto_allowed(
+            "Edit",
+            serde_json::json!({ "file_path": path }),
+            cwd.to_str().unwrap(),
+        )
+    };
+    assert!(edit("src/new/deep.rs", &proj));
+    assert!(edit("inner/a.rs", &proj), "links that stay inside are fine");
+    assert!(
+        edit("src/a.rs", &root.join("proj-link")),
+        "a linked project"
+    );
+    assert!(!edit("out/a.rs", &proj));
+    assert!(!edit("out/new/a.rs", &proj));
+    assert!(!edit("dangling", &proj), "would create the link's target");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Codex asks only about edits its own sandbox blocks, and the request names no
+/// path: that arrives earlier, in the matching `item/started`.
+#[test]
+fn codex_edits_outside_the_workspace_ask_and_name_the_files() {
+    let dir = std::env::temp_dir().join(format!("tangent-codex-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake_codex.py");
+    let log = dir.join("codex.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import json, sys
+log = open({log:?}, "a")
+def send(o):
+    print(json.dumps(o), flush=True)
+def edit(rid, item, changes):
+    if changes:
+        send({{"method":"item/started","params":{{"item":{{"id":item,"type":"fileChange","changes":changes}}}}}})
+    send({{"id":rid,"method":"item/fileChange/requestApproval","params":{{"itemId":item,"threadId":"t","turnId":"u","startedAtMs":0}}}})
+    log.write(json.loads(sys.stdin.readline())["result"]["decision"] + "\n")
+    log.flush()
+for line in sys.stdin:
+    req = json.loads(line)
+    m, rid = req.get("method"), req.get("id")
+    if m == "initialize":
+        send({{"id":rid,"result":{{}}}})
+    elif m == "thread/start":
+        send({{"id":rid,"result":{{"thread":{{"id":"t"}}}}}})
+    elif m == "turn/start":
+        send({{"id":rid,"result":{{"turn":{{"id":"u"}}}}}})
+        up = {{"type":"update"}}
+        edit(51, "in", [{{"path":"src/in.rs","diff":"","kind":up}}])
+        edit(52, "out", [{{"path":"/etc/hosts","diff":"","kind":up}}])
+        edit(53, "moved", [{{"path":"src/a.rs","diff":"","kind":{{"type":"update","move_path":"/etc/moved"}}}}])
+        edit(54, "unknown", [])
+        send({{"method":"turn/completed","params":{{"turn":{{"id":"u","status":"completed"}}}}}})
+        break
+"#
+        ),
+    )
+    .unwrap();
+    let mut spec = spec_for(
+        MemberKind::Chatgpt,
+        vec!["python3".into(), "-I".into(), script.display().to_string()],
+    );
+    spec.permission_policy = PermissionPolicy::AcceptEdits;
+    let (tx, rx) = mpsc::channel();
+    spawn_turn(spec, tx).unwrap();
+    let mut asked = Vec::new();
+    while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        match ev {
+            RunnerEvent::PermissionRequest(req) => {
+                asked.push(req.summary.clone());
+                let _ = req.reply.send(PermissionDecision::Deny);
+            }
+            RunnerEvent::Finished { .. } => break,
+            _ => {}
+        }
+    }
+    let decisions = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        asked,
+        [
+            "/etc/hosts",
+            "src/a.rs, /etc/moved",
+            "files not listed by the agent"
+        ]
+    );
+    assert_eq!(
+        decisions.lines().collect::<Vec<_>>(),
+        ["accept", "decline", "decline", "decline"]
+    );
 }

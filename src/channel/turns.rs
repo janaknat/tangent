@@ -19,11 +19,11 @@ pub(super) fn push_pending_coalesced(
     }
     // Only coalesce into the latest matching entry if it is NOT a native slash
     // command, so prose queued after a `//cmd` still runs after that command.
-    if let Some(p) = pending
-        .iter_mut()
-        .rev()
-        .find(|p| p.member == turn.member && p.thread_root == turn.thread_root)
-        && !turn_is_native_slash(state, p)
+    if let Some(p) = pending.iter_mut().rev().find(|p| {
+        p.member == turn.member
+            && p.thread_root == turn.thread_root
+            && p.barrier_id == turn.barrier_id
+    }) && !turn_is_native_slash(state, p)
     {
         p.up_to_msg_id = p.up_to_msg_id.max(turn.up_to_msg_id);
         p.auto_hops = p.auto_hops.min(turn.auto_hops);
@@ -65,6 +65,7 @@ pub(super) fn flush_ready_queued_inputs(
         if ready_scopes.contains(&q.thread_root) {
             let msg_id =
                 state.push_message("you", "", &q.text, q.thread_root, q.also_in_main, false);
+            state.set_msg_targets(msg_id, q.targets.clone());
             for t in q.targets {
                 push_pending_coalesced(
                     state,
@@ -75,6 +76,7 @@ pub(super) fn flush_ready_queued_inputs(
                         up_to_msg_id: msg_id,
                         auto_hops: 0,
                         also_main: q.thread_root.is_some() && q.also_in_main,
+                        barrier_id: None,
                     },
                 );
             }
@@ -129,6 +131,7 @@ pub(super) fn queue_main_turns_parts(
                 up_to_msg_id,
                 auto_hops: 0,
                 also_main: false,
+                barrier_id: None,
             },
         );
     }
@@ -137,12 +140,16 @@ pub(super) fn queue_main_turns_parts(
 pub(super) fn start_turn_in(
     state: &mut ChannelState,
     running: &mut BTreeMap<String, RunningTurn>,
+    pending: &mut VecDeque<PendingTurn>,
     turn: PendingTurn,
     always_allowed_tools: &HashMap<String, HashSet<String>>,
     live_policy: &LivePolicy,
     tx: Sender<(String, RunnerEvent)>,
 ) -> std::result::Result<(), String> {
     let Some(member) = state.members.get(&turn.member).cloned() else {
+        if let Some(bid) = turn.barrier_id {
+            settle_barrier_member(state, pending, bid, &turn.member, true);
+        }
         return Ok(());
     };
     let is_thread = turn.thread_root.is_some();
@@ -165,6 +172,9 @@ pub(super) fn start_turn_in(
     };
     let prompt = state.build_turn_prompt(&turn.member, turn.thread_root, turn.up_to_msg_id);
     if prompt.trim().is_empty() {
+        if let Some(bid) = turn.barrier_id {
+            settle_barrier_member(state, pending, bid, &turn.member, true);
+        }
         return Ok(());
     }
     let (session_id, fork_session) = match turn.thread_root {
@@ -199,14 +209,12 @@ pub(super) fn start_turn_in(
         also_main,
         true,
     );
-    if !is_thread {
-        state.mark_briefed(&turn.member, turn.up_to_msg_id);
-    }
     let cwd = (!state.cwd.trim().is_empty()).then(|| PathBuf::from(&state.cwd));
     let member_always = always_allowed_tools
         .get(&member.name)
         .cloned()
         .unwrap_or_default();
+    let had_session = session_id.is_some();
     let spec = TurnSpec {
         channel_id: state.id.clone(),
         member: member.name.clone(),
@@ -228,8 +236,18 @@ pub(super) fn start_turn_in(
         auto_hops: turn.auto_hops,
         cwd,
     };
+    let bypass_launched = can_write
+        && matches!(
+            state.permission_policy,
+            PermissionPolicy::Yolo | PermissionPolicy::YoloAll
+        );
     match runner::spawn_turn_tagged(spec, tx) {
         Ok(handle) => {
+            if let Some(root) = turn.thread_root {
+                state.mark_thread_pins_briefed(root, &turn.member);
+            } else {
+                state.mark_briefed(&turn.member, turn.up_to_msg_id);
+            }
             running.insert(
                 member.name,
                 RunningTurn {
@@ -237,12 +255,16 @@ pub(super) fn start_turn_in(
                     steer: handle.steer,
                     msg_id,
                     can_write,
+                    bypass_launched,
                     tool: None,
                     thinking: false,
+                    compacting: false,
+                    had_session,
                     after_step: false,
                     started: Instant::now(),
                     thread_root: turn.thread_root,
                     also_main,
+                    barrier_id: turn.barrier_id,
                 },
             );
             Ok(())
@@ -252,23 +274,33 @@ pub(super) fn start_turn_in(
                 m.streaming = false;
                 m.text = format!("[failed to start @{}: {e:#}]", member.name);
             }
+            if let Some(bid) = turn.barrier_id {
+                settle_barrier_member(state, pending, bid, &member.name, true);
+            }
             Err(format!("Couldn't run @{}: {e:#}", member.name))
         }
     }
 }
 
 /// Pops the front turn and merges subsequent non-slash turns for the same
-/// `(member, thread_root)` up to (but never across) any native `//` command.
-fn pop_coalesced(state: &ChannelState, pending: &mut VecDeque<PendingTurn>) -> Option<PendingTurn> {
+/// `(member, thread_root, barrier_id)` up to (but never across) any native `//`
+/// command or intervening turn with a different `barrier_id`.
+pub(super) fn pop_coalesced(
+    state: &ChannelState,
+    pending: &mut VecDeque<PendingTurn>,
+) -> Option<PendingTurn> {
     let mut turn = pending.pop_front()?;
     if turn_is_native_slash(state, &turn) {
         return Some(turn);
     }
-    let mut hit_slash_barrier = false;
+    let mut hit_boundary = false;
     pending.retain(|other| {
         if other.member == turn.member && other.thread_root == turn.thread_root {
-            if hit_slash_barrier || turn_is_native_slash(state, other) {
-                hit_slash_barrier = true;
+            if hit_boundary
+                || other.barrier_id != turn.barrier_id
+                || turn_is_native_slash(state, other)
+            {
+                hit_boundary = true;
                 true
             } else {
                 turn.up_to_msg_id = turn.up_to_msg_id.max(other.up_to_msg_id);
@@ -363,6 +395,16 @@ impl ChannelApp {
                 .get(&turn.member)
                 .is_some_and(|m| m.enabled)
             {
+                if let Some(bid) = turn.barrier_id {
+                    settle_barrier_member(
+                        &mut self.state,
+                        &mut self.pending,
+                        bid,
+                        &turn.member,
+                        false,
+                    );
+                    self.save();
+                }
                 continue;
             }
             let can_write = turn.thread_root.is_none() && self.state.can_write(&turn.member);
@@ -406,6 +448,16 @@ impl ChannelApp {
                     .get(&turn.member)
                     .is_some_and(|m| m.enabled)
                 {
+                    if let Some(bid) = turn.barrier_id {
+                        settle_barrier_member(
+                            &mut slot.state,
+                            &mut slot.pending,
+                            bid,
+                            &turn.member,
+                            false,
+                        );
+                        snapshot = Some(slot.state.clone());
+                    }
                     continue;
                 }
                 let can_write = turn.thread_root.is_none() && slot.state.can_write(&turn.member);
@@ -433,6 +485,7 @@ impl ChannelApp {
                 if let Err(e) = start_turn_in(
                     &mut slot.state,
                     &mut slot.running,
+                    &mut slot.pending,
                     turn,
                     &slot.always_allowed_tools,
                     &slot.live_policy,
@@ -456,6 +509,7 @@ impl ChannelApp {
         if let Err(e) = start_turn_in(
             &mut self.state,
             &mut self.running,
+            &mut self.pending,
             turn,
             &self.always_allowed_tools,
             &self.live_policy,
@@ -534,6 +588,11 @@ impl ChannelApp {
             self.cancel_running();
             return;
         }
+        if k.modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
                 self.stop_picker = false;
@@ -585,8 +644,12 @@ impl ChannelApp {
             self.question_ui.reset_all();
         }
 
+        let mut cancelled_barriers: Vec<u64> = Vec::new();
         if let Some(r) = self.running.remove(member) {
             stopped = true;
+            if let Some(bid) = r.barrier_id {
+                cancelled_barriers.push(bid);
+            }
             if r.pid != 0 {
                 unsafe {
                     libc::kill(r.pid as i32, libc::SIGTERM);
@@ -603,9 +666,26 @@ impl ChannelApp {
             }
         }
         let before = self.pending.len();
-        self.pending.retain(|p| p.member != member);
+        self.pending.retain(|p| {
+            if p.member == member {
+                if let Some(bid) = p.barrier_id
+                    && !cancelled_barriers.contains(&bid)
+                {
+                    cancelled_barriers.push(bid);
+                }
+                false
+            } else {
+                true
+            }
+        });
         if self.pending.len() != before {
             stopped = true;
+        }
+        // Settle every coordination barrier this stopped member belonged to so
+        // if it was the last pending reviewer, the synthesizer still wakes up
+        // with whatever findings already arrived!
+        for bid in cancelled_barriers {
+            settle_barrier_member(&mut self.state, &mut self.pending, bid, member, true);
         }
         if self.running.len() < 2 {
             self.stop_picker = false;
@@ -644,6 +724,7 @@ impl ChannelApp {
             }
         }
         self.pending.clear();
+        self.state.barriers.clear();
         self.save();
         self.say("Cancelled running turns");
     }

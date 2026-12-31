@@ -17,8 +17,11 @@ pub enum PermissionPolicy {
     AcceptEdits,
     /// Auto-approve safe dev commands (`--permission-mode auto` / `--mode auto`).
     Auto,
-    /// Skip all permission prompts (`--dangerously-skip-permissions`).
+    /// Skip all permission prompts for the writer (`--dangerously-skip-permissions`).
     Yolo,
+    /// Auto-approve all non-edit tools for every agent (writer and read-only seats).
+    /// Read-only seats still keep file-edit tools disabled.
+    YoloAll,
 }
 
 impl PermissionPolicy {
@@ -27,6 +30,7 @@ impl PermissionPolicy {
             PermissionPolicy::AcceptEdits => "accept-edits",
             PermissionPolicy::Auto => "auto",
             PermissionPolicy::Yolo => "yolo",
+            PermissionPolicy::YoloAll => "yolo-all",
         }
     }
 
@@ -35,22 +39,23 @@ impl PermissionPolicy {
             PermissionPolicy::AcceptEdits => 0,
             PermissionPolicy::Auto => 1,
             PermissionPolicy::Yolo => 2,
+            PermissionPolicy::YoloAll => 3,
         }
     }
+
+    pub const ALL: [PermissionPolicy; 4] = [
+        PermissionPolicy::AcceptEdits,
+        PermissionPolicy::Auto,
+        PermissionPolicy::Yolo,
+        PermissionPolicy::YoloAll,
+    ];
 
     pub fn from_u8(v: u8) -> PermissionPolicy {
         match v {
             1 => PermissionPolicy::Auto,
             2 => PermissionPolicy::Yolo,
+            3 => PermissionPolicy::YoloAll,
             _ => PermissionPolicy::AcceptEdits,
-        }
-    }
-
-    pub fn next(self) -> PermissionPolicy {
-        match self {
-            PermissionPolicy::AcceptEdits => PermissionPolicy::Auto,
-            PermissionPolicy::Auto => PermissionPolicy::Yolo,
-            PermissionPolicy::Yolo => PermissionPolicy::AcceptEdits,
         }
     }
 
@@ -61,6 +66,7 @@ impl PermissionPolicy {
             }
             "auto" => Some(PermissionPolicy::Auto),
             "yolo" | "bypass" | "skip" | "allow-all" => Some(PermissionPolicy::Yolo),
+            "yolo-all" | "yolo_all" | "yoloall" | "all" => Some(PermissionPolicy::YoloAll),
             _ => None,
         }
     }
@@ -140,6 +146,14 @@ pub struct MemberState {
     /// Compaction threshold in tokens (`100%` means compaction begins; `0` when unknown).
     #[serde(default)]
     pub context_limit: u64,
+    /// Cumulative session cost reported by providers like Claude (`total_cost_usd`)
+    /// in microdollars (`$1.00 = 1_000_000`), used to compute per-turn deltas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_cost_micros: Option<u64>,
+    /// Last `ChannelState::pins_rev` delivered to this member (reset to `0` on
+    /// compaction or session reset so pinned decisions are re-injected).
+    #[serde(default)]
+    pub last_pins_rev: u64,
 }
 
 impl MemberState {
@@ -162,8 +176,80 @@ thread_local! {
     static SKIP_STEPS_SER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn skip_steps_ser(steps: &[TraceStep]) -> bool {
+fn skip_steps_ser(steps: &SharedSteps) -> bool {
     steps.is_empty() || SKIP_STEPS_SER.with(std::cell::Cell::get)
+}
+
+/// Copy-on-write trace list so snapshotting a channel for background saving
+/// clones all finished messages' multi-MB traces in O(1) (`Arc::clone`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharedSteps(std::sync::Arc<Vec<TraceStep>>);
+
+impl SharedSteps {
+    pub fn as_slice(&self) -> &[TraceStep] {
+        self.0.as_slice()
+    }
+
+    pub fn push(&mut self, step: TraceStep) {
+        std::sync::Arc::make_mut(&mut self.0).push(step);
+    }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, TraceStep> {
+        std::sync::Arc::make_mut(&mut self.0).iter_mut()
+    }
+
+    pub fn last_mut(&mut self) -> Option<&mut TraceStep> {
+        std::sync::Arc::make_mut(&mut self.0).last_mut()
+    }
+
+    pub fn retain<F: FnMut(&TraceStep) -> bool>(&mut self, f: F) {
+        std::sync::Arc::make_mut(&mut self.0).retain(f);
+    }
+
+    pub fn remove(&mut self, index: usize) -> TraceStep {
+        std::sync::Arc::make_mut(&mut self.0).remove(index)
+    }
+}
+
+impl std::ops::Deref for SharedSteps {
+    type Target = [TraceStep];
+    fn deref(&self) -> &[TraceStep] {
+        self.0.as_slice()
+    }
+}
+
+impl From<Vec<TraceStep>> for SharedSteps {
+    fn from(v: Vec<TraceStep>) -> Self {
+        SharedSteps(std::sync::Arc::new(v))
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedSteps {
+    type Item = &'a TraceStep;
+    type IntoIter = std::slice::Iter<'a, TraceStep>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SharedSteps {
+    type Item = &'a mut TraceStep;
+    type IntoIter = std::slice::IterMut<'a, TraceStep>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl Serialize for SharedSteps {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedSteps {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Vec::<TraceStep>::deserialize(d).map(SharedSteps::from)
+    }
 }
 
 struct SkipStepsGuard;
@@ -181,6 +267,38 @@ impl Drop for SkipStepsGuard {
 
 fn yes() -> bool {
     true
+}
+
+fn one() -> u64 {
+    1
+}
+
+/// A pinned channel decision/instruction always included in new-agent
+/// briefings and refreshed after compactions or pin updates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedItem {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_msg_id: Option<u64>,
+    pub author: String,
+    pub text: String,
+    pub created: u64,
+}
+
+/// Tracks a multi-agent fan-out (e.g. `/review`, `/assign`, or an agent
+/// mentioning 2+ peers) so Tangent waits for every respondent before waking
+/// the synthesizer / coordinator.
+#[derive(Debug, Clone)]
+pub struct CoordinationBarrier {
+    pub id: u64,
+    pub label: String,
+    pub synthesizer: Option<String>,
+    pub expected: Vec<String>,
+    pub completed: Vec<String>,
+    pub failed: Vec<String>,
+    pub auto_hops: u8,
+    pub thread_root: Option<u64>,
+    pub synthesis_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -334,12 +452,17 @@ pub struct Message {
     pub streaming: bool,
     /// Chronological intermediate steps (thinking + tools) for full trace display.
     #[serde(default, skip_serializing_if = "skip_steps_ser")]
-    pub steps: Vec<TraceStep>,
+    pub steps: SharedSteps,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<TurnStats>,
     /// For a thread answer posted to main with `/post`: the thread's root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posted_from: Option<u64>,
+    /// Members this message was addressed to (recorded for user/coordinator
+    /// messages so filtered Agent View panes show prompts sent to that agent
+    /// even when no explicit `@mention` was typed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     /// Bumped by every [`ChannelState::get_msg_mut`] so the timeline can reuse
     /// a message's rendered lines until it changes. Not saved.
     #[serde(skip)]
@@ -373,6 +496,9 @@ pub struct WorkspaceManifest {
     pub archived_channels: Vec<String>,
     #[serde(default)]
     pub dnd: bool,
+    /// Explicit user toggle for the channels & threads sidebar (`C-\ b` / `/sidebar`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_override: Option<bool>,
 }
 
 impl Default for WorkspaceManifest {
@@ -383,6 +509,7 @@ impl Default for WorkspaceManifest {
             active_channel: String::new(),
             archived_channels: Vec::new(),
             dnd: false,
+            sidebar_override: None,
         }
     }
 }
@@ -419,15 +546,42 @@ pub struct ChannelState {
     /// side-thread discussions never pollute an agent's main session history.
     #[serde(default)]
     pub thread_sessions: BTreeMap<String, String>,
+    /// Last cumulative cost (in microdollars) reported per `"{root_id}:{member}"`
+    /// thread session, for computing per-turn deltas on Claude threads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thread_session_costs: BTreeMap<String, u64>,
+    /// Last `pins_rev` delivered per `"{root_id}:{member}"` thread session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thread_pins_rev: BTreeMap<String, u64>,
     /// Unsent draft text in `main_input`, persisted across restarts/reboots.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
+    /// Persisted Agent View pane filters across restarts/reboots (`"all"` for
+    /// `Others`, or an active member name). Empty when Agent View is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_panes: Vec<String>,
+    /// Most recently used Agent View pane filters remembered when toggled back
+    /// to unified view so `Ctrl-S` restores the exact split across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_agent_panes: Vec<String>,
     /// Pre-delivery follow-ups queued while target agent(s) are busy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_inputs: Vec<QueuedMessage>,
     /// Highest message ID the user has viewed in this channel (for unread badge).
     #[serde(default)]
     pub last_read_msg_id: u64,
+    /// Pinned channel decisions (`/pin`, `/pins`, `/unpin`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<PinnedItem>,
+    #[serde(default = "one")]
+    pub next_pin_id: u64,
+    #[serde(default)]
+    pub pins_rev: u64,
+    /// Active multi-agent fan-out barriers (in-memory only; cleared on restart).
+    #[serde(skip)]
+    pub barriers: Vec<CoordinationBarrier>,
+    #[serde(skip)]
+    pub next_barrier_id: u64,
     /// True if a turn was cut off mid-stream by a crash or reboot.
     #[serde(default)]
     pub interrupted: bool,
@@ -439,6 +593,11 @@ pub struct ChannelState {
     /// (`reply_counts`, `threaded_roots`) skip full scans on unchanged frames.
     #[serde(skip)]
     pub msg_rev: u64,
+    /// Bumped only when Agent View message membership can change (message
+    /// pushed, targets set, turn finished with final mentions, or roster
+    /// changed) so live streaming deltas don't invalidate Agent View's filter cache.
+    #[serde(skip)]
+    pub filter_rev: u64,
 }
 
 /// Globally diverse pool of mathematicians, scientists, and computer
@@ -511,6 +670,8 @@ impl ChannelState {
                     last_briefed: None,
                     context_used: 0,
                     context_limit: 0,
+                    last_session_cost_micros: None,
+                    last_pins_rev: 0,
                 },
             );
         }
@@ -541,12 +702,22 @@ impl ChannelState {
             members,
             messages: Vec::new(),
             thread_sessions: BTreeMap::new(),
+            thread_session_costs: BTreeMap::new(),
+            thread_pins_rev: BTreeMap::new(),
             draft: String::new(),
+            agent_panes: Vec::new(),
+            last_agent_panes: Vec::new(),
             queued_inputs: Vec::new(),
             last_read_msg_id: 0,
+            pins: Vec::new(),
+            next_pin_id: 1,
+            pins_rev: 0,
+            barriers: Vec::new(),
+            next_barrier_id: 1,
             interrupted: false,
             trace_rev: 0,
             msg_rev: 0,
+            filter_rev: 0,
         }
     }
 
@@ -587,6 +758,8 @@ impl ChannelState {
                     last_briefed: None,
                     context_used: 0,
                     context_limit: 0,
+                    last_session_cost_micros: None,
+                    last_pins_rev: 0,
                 },
             );
             added.push(name.clone());
@@ -736,7 +909,18 @@ impl ChannelState {
     /// instances of the same CLI (e.g. `/add claude`, `/add gemini --model M`,
     /// or `/add reviewer claude --model sonnet`). When `name` is empty, picks
     /// a unique global scientist/mathematician handle automatically.
+    #[cfg(test)]
     pub fn add_member(&mut self, name: &str, kind: MemberKind, model: String) -> Result<String> {
+        self.add_member_with_opts(name, kind, model, false)
+    }
+
+    pub fn add_member_with_opts(
+        &mut self,
+        name: &str,
+        kind: MemberKind,
+        model: String,
+        fresh: bool,
+    ) -> Result<String> {
         let cleaned = name.trim().trim_start_matches('@').to_ascii_lowercase();
         let name = if cleaned.is_empty() {
             let default_handle = provider_label(kind);
@@ -757,7 +941,7 @@ impl ChannelState {
         }
         if matches!(
             name.as_str(),
-            "all" | "everyone" | "both" | "you" | "system"
+            "all" | "everyone" | "both" | "you" | "system" | "tangent" | "last"
         ) {
             bail!("`{name}` is a reserved name");
         }
@@ -783,17 +967,31 @@ impl ChannelState {
                 last_briefed: None,
                 context_used: 0,
                 context_limit: 0,
+                last_session_cost_micros: None,
+                last_pins_rev: 0,
             });
         if entry.kind != kind || entry.model != model {
             entry.session_id = None;
             entry.last_briefed = None;
             entry.context_used = 0;
             entry.context_limit = 0;
+            entry.last_session_cost_micros = None;
+            entry.last_pins_rev = 0;
         }
         if entry.kind != kind {
             // Option names are per-CLI.
             entry.options.clear();
             entry.extra_args.clear();
+        }
+        if fresh {
+            entry.session_id = None;
+            entry.last_briefed = None;
+            entry.last_seen_id = self.messages.last().map_or(0, |m| m.id);
+            entry.deferred_seen_ids.clear();
+            entry.context_used = 0;
+            entry.context_limit = 0;
+            entry.last_session_cost_micros = None;
+            entry.last_pins_rev = 0;
         }
         entry.kind = kind;
         entry.command = command;
@@ -805,8 +1003,9 @@ impl ChannelState {
         } else {
             format!(" --model {model}")
         };
+        let f_info = if fresh { ", fresh context" } else { "" };
         Ok(format!(
-            "Added @{name} ({provider}{m_info}, read-only). Tag @{name} or `/writer {name}` to grant edits."
+            "Added @{name} ({provider}{m_info}{f_info}, read-only). Tag @{name} or `/writer {name}` to grant edits."
         ))
     }
 
@@ -945,13 +1144,26 @@ impl ChannelState {
             text: text.into(),
             time: ts,
             streaming,
-            steps: Vec::new(),
+            steps: SharedSteps::default(),
             stats: None,
             posted_from: None,
+            targets: Vec::new(),
             rev: 0,
         });
         self.msg_rev = self.msg_rev.wrapping_add(1);
+        self.filter_rev = self.filter_rev.wrapping_add(1);
         id
+    }
+
+    pub fn bump_filter_rev(&mut self) {
+        self.filter_rev = self.filter_rev.wrapping_add(1);
+    }
+
+    pub fn set_msg_targets(&mut self, id: u64, targets: Vec<String>) {
+        if let Some(m) = self.get_msg_mut(id) {
+            m.targets = targets;
+            self.filter_rev = self.filter_rev.wrapping_add(1);
+        }
     }
 
     /// How `m` is introduced in an agent's prompt: `author (role)`, plus the
@@ -1011,9 +1223,72 @@ impl ChannelState {
         Ok(out)
     }
 
+    /// Main-channel history slice as plain text for `tangent read-history`.
+    pub fn history_transcript(
+        &self,
+        before: Option<u64>,
+        after: Option<u64>,
+        limit: usize,
+        search: Option<&str>,
+    ) -> Result<String> {
+        let limit = limit.clamp(1, 200);
+        let needle = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let matched: Vec<&Message> = self
+            .messages
+            .iter()
+            .filter(|m| {
+                (m.thread_root.is_none() || m.also_in_main)
+                    && m.author != "system"
+                    && !m.streaming
+                    && before.is_none_or(|b| m.id < b)
+                    && after.is_none_or(|a| m.id > a)
+                    && needle.as_ref().is_none_or(|q| {
+                        m.text.to_ascii_lowercase().contains(q)
+                            || m.author.to_ascii_lowercase().contains(q)
+                    })
+            })
+            .collect();
+        if matched.is_empty() {
+            return Ok(format!(
+                "Channel #{} ({}) — no matching messages.\n",
+                self.display_name(),
+                self.id
+            ));
+        }
+        let total = matched.len();
+        let start = total.saturating_sub(limit);
+        let slice = &matched[start..];
+        let first_id = slice[0].id;
+        let last_id = slice[slice.len() - 1].id;
+        let mut out = format!(
+            "Channel #{} ({}) — showing {} of {} matching message(s) (#{first_id}..#{last_id}):\n",
+            self.display_name(),
+            self.id,
+            slice.len(),
+            total
+        );
+        for m in slice {
+            out.push_str(&format!(
+                "\n[#{} {}]: {}\n",
+                m.id,
+                self.speaker_tag(m),
+                m.text.trim()
+            ));
+        }
+        if start > 0 {
+            out.push_str(&format!(
+                "\n({start} earlier matching message(s) — run with --before {first_id})\n"
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn set_permissions(&mut self, arg: &str) -> Result<String> {
         let policy = PermissionPolicy::parse(arg).ok_or_else(|| {
-            anyhow!("unknown permission mode `{arg}` (use accept-edits, auto, or yolo)")
+            anyhow!("unknown permission mode `{arg}` (use accept-edits, auto, yolo, or yolo-all)")
         })?;
         self.permission_policy = policy;
         let desc = match policy {
@@ -1022,8 +1297,72 @@ impl ChannelState {
             PermissionPolicy::Yolo => {
                 "all writer tool permissions auto-approved; read-only seats still prompt"
             }
+            PermissionPolicy::YoloAll => {
+                "all non-edit tools auto-approved for writer & read-only seats (not in threads; warning: Claude/Gemini shell commands aren't OS-sandboxed yet)"
+            }
         };
-        Ok(format!("Writer permissions: {} ({desc})", policy.as_str()))
+        Ok(format!("Permissions: {} ({desc})", policy.as_str()))
+    }
+
+    pub fn alloc_barrier_id(&mut self) -> u64 {
+        let id = self.next_barrier_id.max(1);
+        self.next_barrier_id = id + 1;
+        id
+    }
+
+    pub fn mark_thread_pins_briefed(&mut self, root: u64, member_name: &str) {
+        self.thread_pins_rev
+            .insert(format!("{root}:{member_name}"), self.pins_rev);
+    }
+
+    pub fn pin_text(
+        &mut self,
+        author: &str,
+        text: &str,
+        source_msg_id: Option<u64>,
+    ) -> Result<PinnedItem> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            bail!("cannot pin empty text");
+        }
+        let id = self.next_pin_id.max(1);
+        self.next_pin_id = id + 1;
+        let item = PinnedItem {
+            id,
+            source_msg_id,
+            author: author.to_string(),
+            text: trimmed.to_string(),
+            created: now(),
+        };
+        self.pins.push(item.clone());
+        self.pins_rev = self.pins_rev.saturating_add(1).max(1);
+        self.updated = now();
+        Ok(item)
+    }
+
+    pub fn unpin(&mut self, id: u64) -> Result<PinnedItem> {
+        let Some(pos) = self.pins.iter().position(|p| p.id == id) else {
+            bail!("no pin #{id} (run /pins to list)");
+        };
+        let removed = self.pins.remove(pos);
+        self.pins_rev = self.pins_rev.saturating_add(1).max(1);
+        self.updated = now();
+        Ok(removed)
+    }
+
+    pub fn format_pins(&self) -> String {
+        if self.pins.is_empty() {
+            return "No pinned decisions yet (use `/pin <decision>` or `/pin #<msg_id>`).".into();
+        }
+        let mut lines = vec![format!("Pinned decisions ({}):", self.pins.len())];
+        for p in &self.pins {
+            let src = p
+                .source_msg_id
+                .map(|m| format!(" (from #{m})"))
+                .unwrap_or_default();
+            lines.push(format!("  #{} [{}]{src}: {}", p.id, p.author, p.text));
+        }
+        lines.join("\n")
     }
 
     pub fn set_model(&mut self, target: &str, model: &str) -> Result<String> {
@@ -1092,6 +1431,8 @@ impl ChannelState {
             options::cached_flags(&options::help_argv(kind, &m.command, acp)).unwrap_or_default();
         if acp {
             specs.extend(options::cached_session(&m.command).unwrap_or_default());
+        } else if kind == MemberKind::Chatgpt {
+            specs.extend(options::codex_session_specs(&m.command, &m.model));
         }
         if kind == MemberKind::Chatgpt
             && key == "effort"
@@ -1157,6 +1498,146 @@ impl ChannelState {
             .iter()
             .filter(|m| m.thread_root.is_none() || m.also_in_main)
             .collect()
+    }
+
+    /// Indices into `self.messages` for main-channel messages relevant to a
+    /// single agent in Agent View:
+    /// - Messages authored by `agent`
+    /// - User / coordinator messages addressed to `agent` (via recorded
+    ///   `targets`, explicit `@mentions`, or — for historical saved messages
+    ///   without `targets` — inferred from the agent(s) that answered next)
+    /// - Peer agent messages that mention/hand off to `agent`
+    pub fn main_message_indices_for_agent(&self, agent: &str) -> Vec<usize> {
+        let main: Vec<(usize, &Message)> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.thread_root.is_none() || m.also_in_main)
+            .collect();
+        let mut out = Vec::with_capacity(main.len());
+        for (pos, &(msg_idx, m)) in main.iter().enumerate() {
+            if m.author == agent {
+                out.push(msg_idx);
+                continue;
+            }
+            if m.author == "system" {
+                continue;
+            }
+            if m.author == "you" || m.author == "tangent" {
+                if !m.targets.is_empty() {
+                    if m.targets.iter().any(|t| t == agent) {
+                        out.push(msg_idx);
+                    }
+                    continue;
+                }
+                let explicit = self.resolve_mentions(&m.text, None);
+                if !explicit.is_empty() {
+                    if explicit.iter().any(|t| t == agent) {
+                        out.push(msg_idx);
+                    }
+                    continue;
+                }
+                let mut any_agent_reply = false;
+                let mut agent_replied = false;
+                for &(_, next) in &main[pos + 1..] {
+                    if next.author == "you" || next.author == "tangent" {
+                        break;
+                    }
+                    if next.author == "system" {
+                        continue;
+                    }
+                    any_agent_reply = true;
+                    if next.author == agent {
+                        agent_replied = true;
+                        break;
+                    }
+                }
+                if agent_replied
+                    || (!any_agent_reply
+                        && self
+                            .resolve_user_targets(&m.text)
+                            .iter()
+                            .any(|t| t == agent))
+                {
+                    out.push(msg_idx);
+                }
+                continue;
+            }
+            if m.targets.iter().any(|t| t == agent)
+                || self
+                    .handoff_mentions(&m.text, Some(&m.author))
+                    .iter()
+                    .any(|t| t == agent)
+            {
+                out.push(msg_idx);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn main_messages_for_agent(&self, agent: &str) -> Vec<&Message> {
+        self.main_message_indices_for_agent(agent)
+            .into_iter()
+            .filter_map(|i| self.messages.get(i))
+            .collect()
+    }
+
+    /// Indices into `self.messages` for the `Main` pane in Agent View when one
+    /// or more agents have been popped out into dedicated panes: excludes
+    /// messages authored by those isolated agents as well as user/coordinator
+    /// prompts whose targets are exclusively inside `excluded`.
+    pub fn main_message_indices_excluding(&self, excluded: &[&str]) -> Vec<usize> {
+        let main: Vec<(usize, &Message)> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.thread_root.is_none() || m.also_in_main)
+            .collect();
+        if excluded.is_empty() {
+            return main.into_iter().map(|(i, _)| i).collect();
+        }
+        let is_excl = |name: &str| excluded.contains(&name);
+        let mut out = Vec::with_capacity(main.len());
+        for (pos, &(msg_idx, m)) in main.iter().enumerate() {
+            if is_excl(&m.author) {
+                continue;
+            }
+            if m.author == "you" || m.author == "tangent" {
+                if !m.targets.is_empty() {
+                    if m.targets.iter().all(|t| is_excl(t)) {
+                        continue;
+                    }
+                    out.push(msg_idx);
+                    continue;
+                }
+                let explicit = self.resolve_mentions(&m.text, None);
+                if !explicit.is_empty() {
+                    if explicit.iter().all(|t| is_excl(t)) {
+                        continue;
+                    }
+                    out.push(msg_idx);
+                    continue;
+                }
+                // Legacy unmentioned user prompt: hide if every agent that
+                // answered before the next user message is currently isolated.
+                let mut repliers: Vec<&str> = Vec::new();
+                for &(_, next) in &main[pos + 1..] {
+                    if next.author == "you" || next.author == "tangent" {
+                        break;
+                    }
+                    if next.author == "system" {
+                        continue;
+                    }
+                    repliers.push(&next.author);
+                }
+                if !repliers.is_empty() && repliers.iter().all(|r| is_excl(r)) {
+                    continue;
+                }
+            }
+            out.push(msg_idx);
+        }
+        out
     }
 
     pub fn thread_replies(&self, root_id: u64) -> Vec<&Message> {
@@ -1349,33 +1830,23 @@ impl ChannelState {
         }
     }
 
-    /// Concise prompt label without the `(last)` suffix (shown in the footer).
-    pub fn default_prompt_label(&self) -> String {
+    /// Concrete member currently targeted by `default_target` (or `None` when
+    /// set to `All` or when no active member exists).
+    pub fn default_concrete_member(&self) -> Option<String> {
         match &self.default_target {
-            DefaultTarget::All => "all".into(),
+            DefaultTarget::All => None,
             DefaultTarget::Last => self
                 .last_addressed
                 .clone()
-                .or_else(|| self.fallback_member())
-                .unwrap_or_else(|| "last".into()),
-            DefaultTarget::Member(name) => name.clone(),
-        }
-    }
-
-    /// Footer-formatted default target with `@` prefix, plus the concrete
-    /// member name (when one is targeted) for colouring.
-    pub fn default_mention_target(&self) -> (String, Option<String>) {
-        match &self.default_target {
-            DefaultTarget::All => ("@all".into(), None),
-            DefaultTarget::Last => match self
-                .last_addressed
-                .clone()
-                .or_else(|| self.fallback_member())
-            {
-                Some(m) => (format!("@{m} (last)"), Some(m)),
-                None => ("last".into(), None),
-            },
-            DefaultTarget::Member(name) => (format!("@{name}"), Some(name.clone())),
+                .filter(|m| self.members.get(m).is_some_and(|st| st.enabled))
+                .or_else(|| self.fallback_member()),
+            DefaultTarget::Member(name) => {
+                if self.members.get(name).is_some_and(|st| st.enabled) {
+                    Some(name.clone())
+                } else {
+                    self.fallback_member()
+                }
+            }
         }
     }
 
@@ -1416,9 +1887,9 @@ impl ChannelState {
         self.build_turn_prompt_inner(member_name, thread_root, up_to_msg_id, false)
     }
 
-    /// Builds a full fresh-session prompt (briefing + entire history up to
-    /// `up_to_msg_id`), used when resuming a backend session fails and falls
-    /// back to starting a brand-new session.
+    /// Builds a fresh-session prompt (briefing, pins, bounded recent history,
+    /// and a `read-history` pointer), used when resuming a backend session
+    /// fails and falls back to starting a brand-new session.
     pub fn build_turn_prompt_fresh(
         &self,
         member_name: &str,
@@ -1509,6 +1980,36 @@ impl ChannelState {
             ));
         }
 
+        // Inject pinned channel decisions on fresh sessions, first briefings,
+        // after compaction (`rev == 0`), or whenever pins changed — in both
+        // main and side-thread sessions. If the last pin was removed, tell
+        // previously-briefed agents once that pins were cleared.
+        let prev_pins_rev = match thread_root {
+            Some(root) => self
+                .thread_pins_rev
+                .get(&format!("{root}:{member_name}"))
+                .copied()
+                .unwrap_or(0),
+            None => member.last_pins_rev,
+        };
+        let needs_pins_sync = force_fresh
+            || !has_existing_session
+            || (!is_thread && member.last_briefed.is_none())
+            || prev_pins_rev != self.pins_rev;
+        if needs_pins_sync {
+            if !self.pins.is_empty() {
+                let mut plines = vec!["[Pinned channel decisions]".to_string()];
+                for p in &self.pins {
+                    plines.push(format!("- #{}: {}", p.id, p.text));
+                }
+                sections.push(plines.join("\n"));
+            } else if prev_pins_rev > 0 && has_existing_session && !force_fresh {
+                sections.push(
+                    "[Pinned channel decisions cleared — no pinned rules are active.]".to_string(),
+                );
+            }
+        }
+
         // For a fresh non-forked thread (e.g. `agy`, which has no CLI fork
         // flag, or Claude when main hasn't run yet), seed recent main context.
         let will_fork = member.kind == MemberKind::Claude && member.session_id.is_some();
@@ -1560,8 +2061,63 @@ impl ChannelState {
                 })
                 .collect();
             if !unseen.is_empty() {
+                let total_unseen = unseen.len();
+                let mut kept: Vec<&Message> = if unseen.len() > 1 {
+                    // Bound automatic catch-up on both fresh seats and resumed
+                    // seats returning after a long absence so prompts stay lean;
+                    // always keep the triggering message in full.
+                    let last = *unseen.last().unwrap();
+                    let mut rev_kept = vec![last];
+                    let mut chars = last.text.len();
+                    for &m in unseen[..unseen.len() - 1].iter().rev() {
+                        if rev_kept.len() >= FRESH_CATCHUP_MAX_MSGS {
+                            break;
+                        }
+                        let cost = m.text.len() + 32;
+                        if chars.saturating_add(cost) > FRESH_CATCHUP_MAX_CHARS {
+                            break;
+                        }
+                        chars = chars.saturating_add(cost);
+                        rev_kept.push(m);
+                    }
+                    rev_kept.reverse();
+                    rev_kept
+                } else {
+                    unseen.clone()
+                };
                 let mut lines = Vec::new();
-                for m in unseen {
+                if let Some(first_kept) = kept.first() {
+                    let omitted: Vec<u64> = if !has_existing_session {
+                        self.messages
+                            .iter()
+                            .filter(|m| {
+                                m.id < first_kept.id
+                                    && (m.thread_root.is_none() || m.also_in_main)
+                                    && m.author != "system"
+                                    && !m.streaming
+                            })
+                            .map(|m| m.id)
+                            .collect()
+                    } else if kept.len() < total_unseen {
+                        unseen[..total_unseen - kept.len()]
+                            .iter()
+                            .map(|m| m.id)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !omitted.is_empty() {
+                        let rh = read_history_cmd();
+                        lines.push(format!(
+                            "[Earlier channel history: {} message(s) (#{}..#{}) omitted to keep context lean. Run `{rh} --before {} --limit 30` or `{rh} --search <term>` if you need earlier context.]",
+                            omitted.len(),
+                            omitted[0],
+                            omitted[omitted.len() - 1],
+                            first_kept.id
+                        ));
+                    }
+                }
+                for m in kept.drain(..) {
                     lines.push(format!("[{}]: {}", self.speaker_tag(m), m.text.trim()));
                 }
                 sections.push(lines.join("\n\n"));
@@ -1705,6 +2261,7 @@ impl ChannelState {
             m.last_briefed = Some(format!("{provider}:{can_write}:{}", roster.join(",")));
             m.last_seen_id = m.last_seen_id.max(up_to_msg_id);
             m.deferred_seen_ids = next_deferred;
+            m.last_pins_rev = self.pins_rev;
         }
     }
 }
@@ -1745,9 +2302,15 @@ fn author_tag(m: &Message) -> String {
     }
 }
 
-/// The shell command agents run to read a side thread, with tangent's own
-/// path so it works when `tangent` isn't on `PATH` or is an older install.
-fn read_thread_cmd() -> String {
+/// Maximum recent main-channel messages automatically sent to a fresh seat.
+const FRESH_CATCHUP_MAX_MSGS: usize = 20;
+
+/// Approximate character budget (~4k tokens) for automatic fresh catch-up.
+const FRESH_CATCHUP_MAX_CHARS: usize = 16_000;
+
+/// Shell command invoking a tangent CLI subcommand via tangent's own path so
+/// it works even when `tangent` isn't on `PATH` or is an older install.
+fn tangent_subcmd(subcmd: &str) -> String {
     let exe = crate::exe().map(|p| p.to_string_lossy().into_owned());
     let exe = exe.unwrap_or_else(|_| "tangent".into());
     let plain = exe
@@ -1758,7 +2321,17 @@ fn read_thread_cmd() -> String {
     } else {
         crate::util::shell_quote(&exe)
     };
-    format!("{exe} read-thread")
+    format!("{exe} {subcmd}")
+}
+
+/// The shell command agents run to read a side thread.
+fn read_thread_cmd() -> String {
+    tangent_subcmd("read-thread")
+}
+
+/// The shell command agents run to read omitted earlier main-channel history.
+fn read_history_cmd() -> String {
+    tangent_subcmd("read-history")
 }
 
 fn strip_inline_code(line: &str) -> String {
@@ -1808,6 +2381,12 @@ fn strip_inline_code(line: &str) -> String {
 pub struct ChannelStore {
     dir: PathBuf,
     saved_trace_revs: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    #[cfg(test)]
+    pub(crate) save_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) trace_save_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) write_delay_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Lightweight metadata for an archived channel in the switcher modal,
@@ -1904,7 +2483,7 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
             .mode(0o600)
             .open(path)?;
         f.write_all(bytes)?;
-        f.sync_data().ok();
+        f.sync_data()?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -1921,6 +2500,12 @@ impl ChannelStore {
             saved_trace_revs: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(test)]
+            save_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            trace_save_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            write_delay_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -1944,6 +2529,29 @@ impl ChannelStore {
     }
 
     pub fn save(&self, state: &ChannelState) -> Result<()> {
+        self.save_inner(state, true)
+    }
+
+    /// Lightweight mid-stream checkpoint: atomically persists and syncs
+    /// `<id>.json` off the UI thread without rewriting the multi-MB
+    /// `<id>.traces.json` file (which is written every 30s during long turns
+    /// and on turn completion, channel switch, and shutdown).
+    pub fn save_checkpoint(&self, state: &ChannelState) -> Result<()> {
+        self.save_inner(state, false)
+    }
+
+    fn save_inner(&self, state: &ChannelState, full: bool) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.save_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let delay = self
+                .write_delay_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if delay > 0 && full {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
         let path = self.path(&state.id)?;
         create_private_dir_all(&self.dir)?;
         let bytes = {
@@ -1953,6 +2561,10 @@ impl ChannelStore {
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
         write_private_file(&tmp, &bytes)?;
         std::fs::rename(&tmp, &path)?;
+
+        if !full {
+            return Ok(());
+        }
 
         let has_traces = state.messages.iter().any(|m| !m.steps.is_empty());
         let last_saved = self
@@ -1964,6 +2576,9 @@ impl ChannelStore {
         let need_trace_write =
             last_saved != Some(state.trace_rev) || (has_traces && !traces_path.exists());
         if need_trace_write {
+            #[cfg(test)]
+            self.trace_save_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if has_traces {
                 let traces: BTreeMap<u64, &[TraceStep]> = state
                     .messages
@@ -2091,7 +2706,7 @@ impl ChannelStore {
                 if m.steps.is_empty()
                     && let Some(steps) = traces.remove(&m.id)
                 {
-                    m.steps = steps;
+                    m.steps = steps.into();
                 }
             }
         }
@@ -2420,6 +3035,7 @@ mod tests {
             active_channel: st.id.clone(),
             archived_channels: vec![],
             dnd: true,
+            sidebar_override: Some(false),
         };
         store.save_workspace(&ws).unwrap();
 
@@ -2726,5 +3342,114 @@ mod tests {
         store.delete(&st.id).unwrap();
         assert!(!traces_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_seat_bounds_catchup_and_supports_add_fresh() {
+        let mut st = ChannelState::from_config(&ChannelConfig::default());
+        st.pin_text("you", "Keep commits small and auditable", None)
+            .unwrap();
+        for i in 1..=35 {
+            st.push_message(
+                "you",
+                "",
+                format!("older discussion item #{i:02}"),
+                None,
+                false,
+                false,
+            );
+        }
+
+        // 1. Default `/add` bounds automatic catch-up to the recent tail (<= 20 msgs)
+        //    and includes pins + a `read-history --before` pointer for omitted history.
+        st.add_member("reviewer", MemberKind::Claude, String::new())
+            .unwrap();
+        let trigger = st.push_message(
+            "you",
+            "",
+            "@reviewer check the latest design",
+            None,
+            false,
+            false,
+        );
+        let prompt = st.build_turn_prompt("reviewer", None, trigger);
+        assert!(
+            prompt.contains("Keep commits small and auditable"),
+            "pinned decisions must always be included: {prompt}"
+        );
+        assert!(
+            prompt.contains("@reviewer check the latest design"),
+            "triggering message must always be included"
+        );
+        assert!(
+            prompt.contains("Earlier channel history: 16 message(s)"),
+            "omitted count must be reported: {prompt}"
+        );
+        assert!(
+            prompt.contains("read-history --before 17 --limit 30"),
+            "must give exact read-history --before command: {prompt}"
+        );
+        assert!(
+            !prompt.contains("older discussion item #01"),
+            "oldest messages must be omitted from initial catch-up"
+        );
+        assert!(
+            prompt.contains("older discussion item #35"),
+            "most recent messages must be kept"
+        );
+
+        // 2. `/add --fresh` starts with pins + ONLY the new message (zero prior chatter)
+        //    while still pointing to `read-history` if the agent wants earlier context.
+        let added_msg = st
+            .add_member_with_opts("freshie", MemberKind::Gemini, String::new(), true)
+            .unwrap();
+        assert!(added_msg.contains("fresh context"), "{added_msg}");
+        let fresh_trigger = st.push_message(
+            "you",
+            "",
+            "@freshie give an unbiased take",
+            None,
+            false,
+            false,
+        );
+        let fresh_prompt = st.build_turn_prompt("freshie", None, fresh_trigger);
+        assert!(fresh_prompt.contains("Keep commits small and auditable"));
+        assert!(fresh_prompt.contains("@freshie give an unbiased take"));
+        assert!(!fresh_prompt.contains("older discussion item #35"));
+        assert!(
+            fresh_prompt.contains("Earlier channel history: 36 message(s)"),
+            "{fresh_prompt}"
+        );
+        assert!(
+            fresh_prompt.contains(&format!("read-history --before {fresh_trigger}")),
+            "{fresh_prompt}"
+        );
+
+        // 3. Char budget caps large messages while always keeping the triggering prompt.
+        let big = "x".repeat(6_000);
+        for _ in 0..5 {
+            st.push_message("claude", "", big.clone(), None, false, false);
+        }
+        st.add_member("lean", MemberKind::Chatgpt, String::new())
+            .unwrap();
+        let big_trigger = st.push_message("you", "", "@lean summarize", None, false, false);
+        let lean_prompt = st.build_turn_prompt("lean", None, big_trigger);
+        assert!(lean_prompt.contains("@lean summarize"));
+        // 4. Resumed/re-added seat returning after a large backlog also gets
+        //    bounded catch-up + `read-history --before` pointer (no 200 KB prompt bomb).
+        st.members.get_mut("claude").unwrap().session_id = Some("old-sess".into());
+        st.members.get_mut("claude").unwrap().last_seen_id = 1;
+        let back_trigger = st.push_message("you", "", "@claude welcome back", None, false, false);
+        let resumed_prompt = st.build_turn_prompt("claude", None, back_trigger);
+        assert!(resumed_prompt.contains("@claude welcome back"));
+        assert!(
+            resumed_prompt.contains("Earlier channel history:"),
+            "resumed seat after huge backlog must be capped: {resumed_prompt}"
+        );
+        assert!(
+            resumed_prompt.len() < 20_000,
+            "resumed backlog must stay within budget, got {} bytes",
+            resumed_prompt.len()
+        );
     }
 }

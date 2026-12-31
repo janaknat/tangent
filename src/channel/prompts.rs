@@ -366,6 +366,12 @@ pub(super) fn handle_question_key(
         return QuestionAction::None;
     }
 
+    if k.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return QuestionAction::None;
+    }
+
     let n_rows = q.options.len() + 1;
     match k.code {
         KeyCode::Up | KeyCode::Char('k') => {
@@ -491,6 +497,28 @@ impl ChannelApp {
         }
         self.save();
         auto_approved
+    }
+
+    /// Warning when switching down from `yolo`/`yolo-all` while a running
+    /// writer turn was already launched with CLI-level permission bypass.
+    pub(super) fn bypass_downgrade_warning(&self, policy: PermissionPolicy) -> Option<String> {
+        if matches!(policy, PermissionPolicy::Yolo | PermissionPolicy::YoloAll) {
+            return None;
+        }
+        let active: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, r)| r.bypass_launched)
+            .map(|(n, _)| format!("@{n}"))
+            .collect();
+        if active.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "running {} still has yolo bypass until finished (Esc to stop)",
+                active.join(", ")
+            ))
+        }
     }
 
     pub(super) fn resolve_permission(&mut self, decision: PermissionDecision) {

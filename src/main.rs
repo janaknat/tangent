@@ -24,6 +24,10 @@ USAGE
       Print side thread #N of a channel (used by agents via $TANGENT_CHANNEL
       when a cross-posted message references a side thread).
 
+  tangent read-history [--channel ID] [--before N] [--after N] [--limit N] [--search TERM]
+      Print earlier main-channel messages (used by newly added agents via
+      $TANGENT_CHANNEL when older history was omitted from their initial catch-up).
+
   tangent --help | --version
 
 Config: ~/.config/tangent/config.toml (see README).
@@ -109,6 +113,72 @@ fn dispatch(args: &[String]) -> Result<i32> {
             let store = channel::state::ChannelStore::locate()?;
             let st = store.load_for_cli(flag(args, "--channel"))?;
             print!("{}", st.thread_transcript(n)?);
+            Ok(0)
+        }
+        Some("read-history") => {
+            let mut channel_id: Option<&str> = None;
+            let mut before: Option<u64> = None;
+            let mut after: Option<u64> = None;
+            let mut limit: usize = 30;
+            let mut search: Option<&str> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--channel" => {
+                        channel_id = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or_else(|| anyhow!("--channel needs an ID"))?,
+                        );
+                        i += 2;
+                    }
+                    "--before" => {
+                        let raw = args
+                            .get(i + 1)
+                            .map(|s| s.trim_start_matches('#'))
+                            .ok_or_else(|| anyhow!("--before needs a message ID"))?;
+                        before =
+                            Some(raw.parse().map_err(|_| {
+                                anyhow!("--before must be a message ID, got {raw:?}")
+                            })?);
+                        i += 2;
+                    }
+                    "--after" => {
+                        let raw = args
+                            .get(i + 1)
+                            .map(|s| s.trim_start_matches('#'))
+                            .ok_or_else(|| anyhow!("--after needs a message ID"))?;
+                        after =
+                            Some(raw.parse().map_err(|_| {
+                                anyhow!("--after must be a message ID, got {raw:?}")
+                            })?);
+                        i += 2;
+                    }
+                    "--limit" | "-n" => {
+                        let raw = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow!("--limit needs a number"))?;
+                        limit = raw.parse().map_err(|_| {
+                            anyhow!("--limit must be a positive integer, got {raw:?}")
+                        })?;
+                        i += 2;
+                    }
+                    "--search" | "-s" => {
+                        search = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or_else(|| anyhow!("--search needs a term"))?,
+                        );
+                        i += 2;
+                    }
+                    other => bail!(
+                        "unknown read-history argument `{other}` (usage: tangent read-history [--channel ID] [--before N] [--after N] [--limit N] [--search TERM])"
+                    ),
+                }
+            }
+            let store = channel::state::ChannelStore::locate()?;
+            let st = store.load_for_cli(channel_id)?;
+            print!("{}", st.history_transcript(before, after, limit, search)?);
             Ok(0)
         }
         _ => run_channel(args),

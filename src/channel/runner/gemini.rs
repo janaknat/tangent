@@ -13,9 +13,10 @@ pub(super) fn agy_acp_mode_id(can_write: bool, policy: PermissionPolicy) -> &'st
         match policy {
             // In `agy acp`, mode choices are `default`, `accept-edits`, and `plan`;
             // `yolo` adds `--dangerously-skip-permissions` on the ACP process.
-            PermissionPolicy::AcceptEdits | PermissionPolicy::Auto | PermissionPolicy::Yolo => {
-                "accept-edits"
-            }
+            PermissionPolicy::AcceptEdits
+            | PermissionPolicy::Auto
+            | PermissionPolicy::Yolo
+            | PermissionPolicy::YoloAll => "accept-edits",
         }
     }
 }
@@ -375,6 +376,21 @@ pub(super) fn run_agy_acp_loop(
                                     (u["used"].as_u64(), u["size"].as_u64())
                                     && size > 0
                                 {
+                                    if let Some((prev_used, _)) = last_context_usage
+                                        && prev_used >= 50_000
+                                        && used.saturating_mul(2) < prev_used
+                                    {
+                                        let _ = tx.send(RunnerEvent::Compacting {
+                                            member: spec.member.clone(),
+                                            msg_id: spec.msg_id,
+                                            active: false,
+                                            summary: Some(format!(
+                                                "{} → {}",
+                                                format_compact_tokens(prev_used),
+                                                format_compact_tokens(used)
+                                            )),
+                                        });
+                                    }
                                     last_context_usage = Some((used, size));
                                     let _ = tx.send(RunnerEvent::ContextUsage {
                                         member: spec.member.clone(),

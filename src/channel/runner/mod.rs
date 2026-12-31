@@ -11,11 +11,11 @@ mod tests;
 
 #[cfg(test)]
 use claude::parse_stream_line;
+#[cfg(test)]
+pub(crate) use permissions::should_auto_allow_tool;
 pub use permissions::{PermissionOutcome, evaluate_permission};
 #[cfg(test)]
-use permissions::{
-    auto_deny_reason, is_safe_auto_command, is_safe_read_only_command, should_auto_allow_tool,
-};
+use permissions::{auto_deny_reason, is_safe_auto_command, is_safe_read_only_command};
 use permissions::{
     build_acp_question_response, build_ask_user_question_response, is_acp_question_request,
     is_shell_tool, parse_acp_questions, parse_ask_user_questions,
@@ -158,6 +158,14 @@ pub enum RunnerEvent {
         thread_root: Option<u64>,
         used: u64,
         limit: u64,
+    },
+    /// Live compaction status (`active: true` while compacting, `active: false`
+    /// with optional token summary like `"367k → 24k"` when finished).
+    Compacting {
+        member: String,
+        msg_id: u64,
+        active: bool,
+        summary: Option<String>,
     },
     Chunk {
         msg_id: u64,
@@ -324,7 +332,7 @@ pub fn build_command(spec: &TurnSpec) -> Vec<String> {
                             "stdio".into(),
                         ]);
                     }
-                    PermissionPolicy::Yolo => {
+                    PermissionPolicy::Yolo | PermissionPolicy::YoloAll => {
                         argv.push("--dangerously-skip-permissions".into());
                     }
                 }
@@ -343,7 +351,12 @@ pub fn build_command(spec: &TurnSpec) -> Vec<String> {
         }
         MemberKind::Gemini => {
             argv.push("acp".into());
-            if spec.can_write && spec.permission_policy == PermissionPolicy::Yolo {
+            if spec.can_write
+                && matches!(
+                    spec.permission_policy,
+                    PermissionPolicy::Yolo | PermissionPolicy::YoloAll
+                )
+            {
                 argv.push("--dangerously-skip-permissions".into());
             }
             argv.extend(options::plan_launch(spec.kind, &spec.command, true, &spec.options).flags);
@@ -366,7 +379,7 @@ fn native_slash_command_name(prompt: &str) -> Option<&str> {
     (tok.len() > 1).then_some(tok)
 }
 
-fn format_compact_tokens(n: u64) -> String {
+pub(super) fn format_compact_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
