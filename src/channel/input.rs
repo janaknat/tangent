@@ -1305,7 +1305,7 @@ fn slash_arg_popup(
             }
             (format!(" /opt @{who} {norm} — pick value "), items)
         }
-        ("trace" | "thinking" | "tools", []) => (
+        ("trace" | "thinking", []) => (
             " /trace — thinking & tool details ".into(),
             vec![
                 SlashItem {
@@ -1344,7 +1344,7 @@ fn slash_arg_popup(
             }
             (" /unpin — remove pinned decision ".into(), items)
         }
-        ("threads" | "thread", []) => {
+        ("threads", []) => {
             let items: Vec<SlashItem> = state
                 .threaded_roots()
                 .into_iter()

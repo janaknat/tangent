@@ -570,7 +570,7 @@ impl ChannelApp {
                     _ => Err(anyhow::anyhow!("usage: /effort [member] [level|default]")),
                 }
             }
-            "trace" | "thinking" | "tools" => {
+            "trace" | "thinking" => {
                 match arg.to_ascii_lowercase().as_str() {
                     "on" | "expand" | "expanded" | "full" => self.tools_expanded = true,
                     "off" | "collapse" | "compact" => self.tools_expanded = false,
@@ -612,7 +612,7 @@ impl ChannelApp {
                 }
                 return;
             }
-            "threads" | "thread" => {
+            "threads" => {
                 let n = arg.trim_start_matches('#');
                 if n.is_empty() {
                     self.thread_switcher.open_fresh();

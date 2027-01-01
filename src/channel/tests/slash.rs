@@ -62,8 +62,7 @@ fn slash_threads_opens_the_switcher_or_a_thread_by_number() {
 
     app.open_thread = None;
     app.focus = Focus::Main;
-    // The singular spelling still works.
-    app.run_slash(&format!("thread {root}"));
+    app.run_slash(&format!("threads {root}"));
     assert_eq!(app.open_thread, Some(root));
 
     app.open_thread = None;
@@ -86,17 +85,6 @@ fn slash_threads_opens_the_switcher_or_a_thread_by_number() {
     app.main_input.insert_str("/threads ");
     let popup = app.slash_popup().expect("thread numbers");
     assert_eq!(popup.items[0].insert, format!("/threads {root}"));
-}
-
-#[test]
-fn autocomplete_lists_each_command_once_and_aliases_still_run() {
-    let listed = |name: &str| SLASH_COMMANDS.iter().any(|c| c.name == name);
-    assert!(listed("trace") && listed("threads"));
-    assert!(!listed("tools") && !listed("thread"));
-
-    let mut app = app();
-    app.run_slash("tools on");
-    assert!(app.tools_expanded, "/tools is still an alias of /trace");
 }
 
 #[test]
