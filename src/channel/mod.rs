@@ -23,6 +23,7 @@ mod slash;
 pub mod state;
 mod timeline;
 mod trace;
+mod trust;
 mod turns;
 mod usage;
 
@@ -578,6 +579,9 @@ fn open_native_session(member: &MemberState, cwd: &str) -> Result<String> {
     }
 }
 
+/// Start of the welcome shown when no agent CLI is installed yet.
+const NO_CLI_WELCOME: &str = "Tangent couldn't find any of the agent CLIs it works with.";
+
 fn seed_welcome_message(st: &mut ChannelState) {
     if !st.messages.is_empty() {
         return;
@@ -596,19 +600,24 @@ fn seed_welcome_message(st: &mut ChannelState) {
         .collect::<Vec<_>>()
         .join(" · ");
     let name = st.display_name().to_string();
-    st.push_message(
-        "system",
-        "",
+    let text = if st.has_installed_cli() {
         format!(
             "Welcome to #{name} ({}). Active team: {roster}.\n\
              Unmentioned messages go to {}. Type @ for mentions or / for commands.",
             st.id,
             st.default_label()
-        ),
-        None,
-        false,
-        false,
-    );
+        )
+    } else {
+        format!(
+            "{NO_CLI_WELCOME}\n\
+             Install at least one, run it once to sign in, then `/quit` and start tangent again:\n\
+             - Claude Code (`claude`): https://code.claude.com/docs/en/setup\n\
+             - Antigravity (`agy`): https://antigravity.google/docs/getting-started?tab=cli\n\
+             - Codex (`codex`): https://developers.openai.com/codex/cli\n\
+             `/doctor` shows what tangent found."
+        )
+    };
+    st.push_message("system", "", text, None, false, false);
     st.mark_read();
 }
 
@@ -677,6 +686,14 @@ fn bootstrap_app_with_store(
         pruned_seats = fresh.prune_missing_clis();
         fresh
     };
+    // Agents were installed since the "no CLIs" welcome: start over with them.
+    if let [only] = st.messages.as_slice()
+        && only.text.starts_with(NO_CLI_WELCOME)
+        && st.has_installed_cli()
+    {
+        st.messages.clear();
+        pruned_seats = st.prune_missing_clis();
+    }
     seed_welcome_message(&mut st);
 
     if let Some(s) = &store {
@@ -731,7 +748,7 @@ fn bootstrap_app_with_store(
             .collect::<Vec<_>>()
             .join(", ");
         app.say(format!(
-            "Single-CLI mode: skipped missing {skipped} (use /add to add seats)"
+            "Skipped {skipped}: CLI not found (/doctor for details, /add to add it later)"
         ));
     }
     app.save();
@@ -740,7 +757,11 @@ fn bootstrap_app_with_store(
 }
 
 fn bootstrap_app(cfg: Config, opts: Options, daemon_mode: bool) -> Result<ChannelApp> {
-    bootstrap_app_with_store(cfg, opts, daemon_mode, ChannelStore::locate().ok())
+    let mut app = bootstrap_app_with_store(cfg, opts, daemon_mode, ChannelStore::locate().ok())?;
+    if let Some(dir) = crate::util::state_dir() {
+        app.trust = trust::FolderTrust::load(dir.join("trusted-folders.json"));
+    }
+    Ok(app)
 }
 
 pub fn run(cfg: Config, opts: Options) -> Result<i32> {
@@ -1264,6 +1285,11 @@ struct ChannelApp {
     /// First visible help line; clamped to the overlay's height when drawn.
     help_scroll: usize,
     prefix_armed: bool,
+    trust: trust::FolderTrust,
+    /// Folder whose trust card was answered "Not now".
+    trust_declined: Option<String>,
+    /// Clickable trust card choices (`true` trusts the folder).
+    trust_hits: Vec<(Rect, bool)>,
     stop_picker: bool,
     mode_picker: Option<usize>,
     mode_picker_hits: Vec<(Rect, PermissionPolicy)>,
@@ -1443,6 +1469,12 @@ impl ChannelApp {
             help: false,
             help_scroll: 0,
             prefix_armed: false,
+            #[cfg(not(test))]
+            trust: trust::FolderTrust::default(),
+            #[cfg(test)]
+            trust: trust::FolderTrust::everywhere(),
+            trust_declined: None,
+            trust_hits: Vec::new(),
             stop_picker: false,
             mode_picker: None,
             mode_picker_hits: Vec::new(),
@@ -2009,6 +2041,9 @@ impl ChannelApp {
         }
         // Validate terminal width BEFORE closing any open thread so a failed
         // split attempt never disrupts the user's current view.
+        if self.agent_panes.is_empty() && self.agent_view_needs_second_agent() {
+            return;
+        }
         if self.agent_panes.is_empty() && self.max_agent_panes_allowed() < 2 {
             self.say("Terminal too narrow for Agent View split (need ≥ 64 cols)");
             return;
@@ -2193,6 +2228,23 @@ impl ChannelApp {
     /// Toggles between unified timeline and the remembered Agent View split
     /// (`Ctrl-S` / header `Split` pill), preserving pane assignments, order,
     /// scroll positions, expanded traces, and active pane focus.
+    /// With one agent the second pane would always be empty; says how to add one.
+    fn agent_view_needs_second_agent(&mut self) -> bool {
+        let members = self.state.active_members();
+        let [only] = members.as_slice() else {
+            return false;
+        };
+        let kind = match only.kind {
+            MemberKind::Claude => "claude",
+            MemberKind::Gemini => "gemini",
+            MemberKind::Chatgpt => "chatgpt",
+        };
+        self.say(format!(
+            "Agent View needs a second agent: try /add reviewer {kind}"
+        ));
+        true
+    }
+
     pub(super) fn toggle_agent_view_split(&mut self) {
         if !self.agent_panes.is_empty() {
             self.snapshot_last_agent_view();
@@ -2203,6 +2255,9 @@ impl ChannelApp {
             self.focus = Focus::Main;
             self.save();
             self.say("Unified view (Ctrl-S to restore split)");
+            return;
+        }
+        if self.agent_view_needs_second_agent() {
             return;
         }
         if self.max_agent_panes_allowed() < 2 {
@@ -2426,6 +2481,7 @@ impl ChannelApp {
             && self.pane_filter_picker.is_none()
             && self.msg_action_menu.is_none()
             && self.away_summary.is_none()
+            && !self.trust_card_open()
             && self.focus != Focus::Dispatch
             && !self.thread_switcher.open
             && self.perm_queue.is_empty()

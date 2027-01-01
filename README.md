@@ -16,39 +16,49 @@ Status: early release; expect rough edges.
 
 ## Install
 
-Needs whichever agent CLIs you want on `PATH`: Claude Code (`claude`),
-Antigravity (`agy`), and/or Codex (`codex`). Missing CLIs are skipped
-automatically so single-CLI or two-CLI setups work out of the box.
+### 1. Install at least one agent CLI
 
-### Homebrew (macOS & Linux)
+tangent drives the command-line agents you already use, with your existing
+sign-in. Install one or more and run each once to sign in:
+
+| Agent in tangent | Command | Get it |
+| --- | --- | --- |
+| `@claude` | `claude` | [Claude Code](https://code.claude.com/docs/en/setup) |
+| `@gemini` | `agy` | [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), Google's agent CLI (not the older `gemini` command) |
+| `@chatgpt` | `codex` | [Codex CLI](https://developers.openai.com/codex/cli) |
+
+Agents you don't have are skipped. One is enough: `/add reviewer claude` adds a
+second, read-only Claude to the same channel. tangent looks on your `PATH`, then in
+the usual install folders (`~/.local/bin`, Homebrew's and so on). `/doctor` shows
+what it found.
+
+### 2. Install tangent
+
+**Linux and macOS**, from a [release](https://github.com/janaknat/tangent/releases):
 
 ```sh
-brew install janaknat/tap/tangent
+VERSION=0.3.1
+case "$(uname -sm)" in
+  "Linux x86_64")  TARGET=x86_64-unknown-linux-musl ;;
+  "Linux aarch64") TARGET=aarch64-unknown-linux-musl ;;
+  "Darwin arm64")  TARGET=aarch64-apple-darwin ;;
+  "Darwin x86_64") TARGET=x86_64-apple-darwin ;;
+esac
+NAME="tangent-v$VERSION-$TARGET"
+curl -fsSL "https://github.com/janaknat/tangent/releases/download/v$VERSION/$NAME.tar.gz" | tar -xz
+mkdir -p ~/.local/bin && mv "$NAME/tangent" ~/.local/bin/
 ```
 
-### Debian / Ubuntu (APT)
+Make sure `~/.local/bin` is on your `PATH`. On macOS, use `curl` as above: a file
+downloaded in a browser is blocked because the builds aren't notarized by Apple.
+
+**Debian, Ubuntu, Fedora and similar:** the release page also has `.deb` and `.rpm`
+files for `sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`.
+
+**With Cargo:**
 
 ```sh
-curl -fsSL https://janaknat.github.io/tangent/gpg.asc | sudo gpg --dearmor -o /usr/share/keyrings/tangent.gpg
-echo "deb [signed-by=/usr/share/keyrings/tangent.gpg] https://janaknat.github.io/tangent/apt stable main" | sudo tee /etc/apt/sources.list.d/tangent.list
-sudo apt update && sudo apt install tangent
-```
-
-### Fedora / RHEL / Rocky / Alma (DNF)
-
-```sh
-sudo curl -fsSL https://janaknat.github.io/tangent/rpm/tangent.repo -o /etc/yum.repos.d/tangent.repo
-sudo dnf install tangent
-```
-
-### Prebuilt binaries & Cargo
-
-Static Linux (`musl`) and macOS tarballs, `.deb`, and `.rpm` packages are also
-published on [GitHub Releases](https://github.com/janaknat/tangent/releases).
-To build from source with Cargo:
-
-```sh
-cargo install --locked --git https://github.com/janaknat/tangent
+cargo install --locked --git https://github.com/janaknat/tangent --tag v0.3.1
 ```
 
 ## Use
@@ -113,9 +123,21 @@ to stop it.
 | Mode | Approved without asking |
 | --- | --- |
 | `accept-edits` | The writer's file edits inside the project |
-| `auto` | Also common safe development and inspection commands |
-| `yolo` | Everything the writer does |
-| `yolo-all` | Also non-edit tools on read-only agents, but not in threads |
+| `auto` | Also common development commands, including tests and builds; read-only agents get inspection commands and `cargo test` |
+| `yolo` | Everything the writer does; read-only agents as in `auto` |
+| `yolo-all` | Also every non-edit tool on read-only agents, but not in threads |
+
+**"Read-only" means no file-edit tools, not a sandbox.** Running tests runs the
+project's code, and a shell command approved for a read-only Claude or Gemini (by you
+or by `yolo-all`) can change files. Codex also runs in its own read-only sandbox.
+
+Choosing **Always** on a request covers only that exact command, or that exact file,
+for that agent in that channel, until tangent restarts. `/permissions reset` forgets
+them sooner.
+
+**New folders ask first.** tangent asks once before starting any agent in a folder it
+hasn't seen, because agents load the folder's own settings and can run its hooks.
+Trusting a folder covers the folders inside it, except for your home folder and `/`.
 
 ### Channels that keep running
 
@@ -240,11 +262,9 @@ options = { thought_level = "xhigh", sandbox = true }  # sandbox → `agy acp --
   channel are shared across whichever active agents you participate with in that
   channel. Use separate channels (or `/remove`) when you want to restrict a
   conversation to a single provider.
-- Read-only agents aren't fully sandboxed: Codex runs in its own read-only
-  sandbox, but Claude and Gemini only lose their file-edit tools. A shell command
-  you approve for them (or that `yolo-all` approves) can still change files.
-- Only open tangent in repositories you trust. The agent CLIs load a project's
-  own settings, and Claude runs hooks defined there without asking.
+- Agents run as you, with your files and credentials. Read-only agents aren't fully
+  sandboxed (see [Approvals](#approvals)), so only trust folders whose contents you
+  trust. [SECURITY.md](SECURITY.md) says how to report a problem.
 
 ## Testing
 

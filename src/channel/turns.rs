@@ -374,6 +374,9 @@ impl ChannelApp {
             return;
         }
         let cwd = self.state.effective_cwd();
+        if !self.trust.is_trusted(&cwd) {
+            return;
+        }
         let writer_busy = self.active_writer_busy_for_cwd(&cwd);
         if flush_ready_queued_inputs(
             &mut self.state,
@@ -423,6 +426,9 @@ impl ChannelApp {
         }) else {
             return;
         };
+        if !self.trust.is_trusted(&cwd) {
+            return;
+        }
         let writer_busy = self.active_writer_busy_for_cwd(&cwd);
         let mut to_start = Vec::new();
         let mut snapshot = None;

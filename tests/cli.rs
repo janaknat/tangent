@@ -180,3 +180,11 @@ fn read_history_supports_before_after_limit_and_search() {
     assert!(out.contains("[#6 gemini]: final reply"), "{out}");
     assert!(!out.contains("agreed on oauth"), "{out}");
 }
+
+#[test]
+fn readme_installs_this_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    let readme = include_str!("../README.md");
+    assert!(readme.contains(&format!("\nVERSION={version}\n")));
+    assert!(readme.contains(&format!("--tag v{version}\n")));
+}

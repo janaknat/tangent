@@ -398,6 +398,18 @@ impl ChannelApp {
         st.name = name.clone();
         if use_worktree {
             let base = explicit_dir.as_deref().unwrap_or(self.state.cwd.as_str());
+            let folder = if base.trim().is_empty() {
+                self.state.effective_cwd()
+            } else {
+                base.to_string()
+            };
+            // `git worktree add` can run the repository's own hooks.
+            if !self.trust.is_trusted(&folder) {
+                self.say(format!(
+                    "Trust {folder} first: open it with /new <name> {folder}"
+                ));
+                return;
+            }
             match create_git_worktree(base, &name) {
                 Ok((wt_path, branch)) => {
                     st.cwd = wt_path.to_string_lossy().into_owned();

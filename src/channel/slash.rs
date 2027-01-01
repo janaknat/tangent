@@ -58,6 +58,9 @@ impl ChannelApp {
     /// probe for Gemini or `app-server` probe for ChatGPT) unless cached;
     /// `OptionsReady` reports back with `listing`. Returns whether discovery started.
     pub(super) fn discover_options(&mut self, member: &str, listing: Option<String>) -> bool {
+        if !self.require_trust() {
+            return false;
+        }
         let Some(m) = self.state.members.get(member) else {
             return false;
         };
@@ -102,6 +105,9 @@ impl ChannelApp {
     /// Discovers a member's native CLI slash commands (and Claude/ChatGPT models)
     /// in the background on demand, once per session.
     pub(super) fn discover_native_commands(&mut self, member: &str) -> bool {
+        if !self.require_trust() {
+            return false;
+        }
         let Some(m) = self.state.members.get(member) else {
             return false;
         };
@@ -222,6 +228,7 @@ impl ChannelApp {
                 self.open_usage_modal(force);
                 return;
             }
+            "diff" if !self.require_trust() => return,
             "diff" => {
                 let report = self.build_git_diff_report(arg);
                 self.state
@@ -518,8 +525,8 @@ impl ChannelApp {
                 if arg.is_empty() {
                     let list = self
                         .state
-                        .members
-                        .values()
+                        .active_members()
+                        .into_iter()
                         .map(|m| {
                             let mdl = if m.model.is_empty() {
                                 "default"
@@ -608,6 +615,7 @@ impl ChannelApp {
                     Err(anyhow::anyhow!("unknown member `{target}`"))
                 };
                 match resolved {
+                    Ok(_) if !self.require_trust() => {}
                     Ok(name) => {
                         if self.running.contains_key(&name) {
                             self.say(format!(
@@ -902,6 +910,9 @@ impl ChannelApp {
     }
 
     pub(super) fn run_review_command(&mut self, arg: &str) {
+        if !self.require_trust() {
+            return;
+        }
         let reviewers: Vec<String> = self
             .state
             .active_members()

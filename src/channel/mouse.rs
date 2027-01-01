@@ -169,6 +169,10 @@ impl ChannelApp {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(&(_, yes)) = self.trust_hits.iter().find(|(r, _)| r.contains(pos)) {
+                    self.answer_trust_card(yes);
+                    return;
+                }
                 if self.effort.open {
                     self.on_click_effort(pos);
                     return;

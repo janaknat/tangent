@@ -12,6 +12,7 @@ mod render;
 mod slash;
 mod timeline;
 mod trace;
+mod trust;
 mod turns;
 
 use super::*;

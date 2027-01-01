@@ -347,6 +347,7 @@ impl ChannelApp {
         self.inline_prompt_rect = None;
         self.prompt_target_hit = None;
         self.prompt_effort_hit = None;
+        self.trust_hits.clear();
         self.target_picker_hits.clear();
         self.pane_filter_picker_hits.clear();
         // Forget an Esc-dismissal once the cursor leaves that `@token`.
@@ -506,6 +507,8 @@ impl ChannelApp {
             self.draw_dispatch_modal(f, area);
         } else if self.thread_switcher.open {
             self.draw_thread_list(f, area);
+        } else if self.trust_card_open() {
+            self.draw_trust_card(f, area);
         } else {
             if !self.dnd {
                 self.draw_dispatch_toast(f, area);

@@ -767,6 +767,13 @@ impl ChannelState {
         added
     }
 
+    /// Whether at least one active agent's CLI is installed.
+    pub fn has_installed_cli(&self) -> bool {
+        self.active_members()
+            .iter()
+            .any(|m| m.command.first().is_some_and(|b| binary_on_path(b)))
+    }
+
     /// Disables default seats whose underlying CLI binary isn't installed on
     /// `PATH`, handing the `writer` baton to a surviving seat when needed.
     /// No-ops if zero installed binaries are detected (avoids disabling every seat).
@@ -2471,7 +2478,7 @@ fn create_private_dir_all(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;

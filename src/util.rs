@@ -28,6 +28,39 @@ pub fn state_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/tangent"))
 }
 
+/// Folders where the agent CLIs' installers put them. A terminal's `PATH` can
+/// miss these: the shell profile wasn't reloaded after installing, or tangent
+/// was started by something other than a login shell (common on macOS).
+const CLI_DIRS: [&str; 8] = [
+    "~/.local/bin",
+    "~/.claude/local",
+    "~/.npm-global/bin",
+    "~/.bun/bin",
+    "~/.volta/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/home/linuxbrew/.linuxbrew/bin",
+];
+
+/// `path` with the `CLI_DIRS` that exist added at the end, so everything already
+/// on `PATH` still wins.
+pub fn with_cli_dirs(path: &std::ffi::OsStr, home: Option<&std::path::Path>) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    for dir in CLI_DIRS {
+        let dir = match (dir.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) if home.is_absolute() => home.join(rest),
+            (Some(_), _) => continue,
+            (None, _) => PathBuf::from(dir),
+        };
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.to_os_string())
+}
+
 /// A key that is safe to use as a file name.
 pub fn valid_key(key: &str) -> bool {
     !key.is_empty()
@@ -116,5 +149,27 @@ mod tests {
     fn ago_buckets() {
         assert_eq!(ago(100, 100), "just now");
         assert_eq!(ago(0, 7200), "2h ago");
+    }
+
+    #[test]
+    fn cli_dirs_are_added_after_the_existing_path() {
+        let home = std::env::temp_dir().join(format!("tangent-cli-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".bun/bin")).unwrap();
+        let bun = home.join(".bun/bin");
+        let path = std::env::join_paths([PathBuf::from("/usr/bin"), bun.clone()]).unwrap();
+        let dirs: Vec<PathBuf> =
+            std::env::split_paths(&with_cli_dirs(&path, Some(&home))).collect();
+        assert_eq!(dirs[..2], [PathBuf::from("/usr/bin"), bun.clone()]);
+        assert!(dirs[2..].contains(&home.join(".local/bin")));
+        assert_eq!(dirs.iter().filter(|d| **d == bun).count(), 1, "no repeats");
+        assert!(
+            !dirs.contains(&home.join(".volta/bin")),
+            "only real folders"
+        );
+        let none = with_cli_dirs(std::ffi::OsStr::new("/usr/bin"), None);
+        assert!(!none.to_string_lossy().contains('~'));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

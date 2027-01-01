@@ -51,6 +51,10 @@ pub fn exe() -> Result<PathBuf> {
 
 fn main() {
     let _ = exe();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // SAFETY: nothing has started a thread yet.
+    unsafe { std::env::set_var("PATH", util::with_cli_dirs(&path, home.as_deref())) };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match dispatch(&args) {
         Ok(code) => code,

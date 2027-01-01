@@ -628,7 +628,7 @@ impl ChannelApp {
             (
                 PermissionPolicy::Auto,
                 "auto",
-                "safe commands auto-approved",
+                "also safe commands, tests and builds",
                 Color::Green,
             ),
             (
@@ -640,7 +640,7 @@ impl ChannelApp {
             (
                 PermissionPolicy::YoloAll,
                 "yolo-all",
-                "all non-edit tools auto (not in threads)",
+                "everyone; shell can still change files",
                 Color::LightRed,
             ),
         ];

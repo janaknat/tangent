@@ -367,6 +367,9 @@ gone() {
 key() { T send-keys -t s "$@"; sleep 0.6; }
 
 start "--no-daemon"
+expect "Trust this folder?" "a new folder asks before any agent starts"
+key y
+gone "Trust this folder?" "trusting the folder closes the question"
 expect "claude ✎" "channel starts with claude as writer"
 expect "agy" "channel starts with agy active"
 expect "chatgpt" "channel starts with chatgpt active"
@@ -543,6 +546,7 @@ sleep 0.6
 
 start "--no-daemon"
 expect "worker ✎" "restarting tangent restores added member and writer"
+gone "Trust this folder?" "a trusted folder is remembered after a restart"
 expect "Auto-handoff limit → 5 hops" "restarting tangent resumes previous channel history"
 key 'C-q'
 sleep 0.5

@@ -1935,6 +1935,9 @@ impl ChannelApp {
             self.on_key_thread_switcher(k);
             return;
         }
+        if self.trust_card_open() && self.on_key_trust_card(k) {
+            return;
+        }
         if !self.perm_queue.is_empty() {
             if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
                 self.request_ctrl_q();
@@ -3016,6 +3019,8 @@ impl ChannelApp {
         if targets.is_empty() {
             return self.say("No active agents in channel");
         }
+        // The message waits in the queue until the folder is trusted.
+        self.require_trust();
         if self.input_history.last().map(String::as_str) != Some(text) {
             self.input_history.push(text.to_string());
         }
