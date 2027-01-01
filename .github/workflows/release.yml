@@ -19,28 +19,33 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - name: linux-x86_64
+            targets: x86_64-unknown-linux-musl
             os: ubuntu-latest
             deb_arch: amd64
             rpm_arch: x86_64
-          - target: aarch64-unknown-linux-musl
+          - name: linux-aarch64
+            targets: aarch64-unknown-linux-musl
             os: ubuntu-latest
             cross_linux_arm64: true
             deb_arch: arm64
             rpm_arch: aarch64
-          - target: aarch64-apple-darwin
+          # Both in one job: GitHub is often short of Mac runners.
+          - name: macos
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
+    name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    env:
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.name }}
 
       - name: Install Linux cross-toolchain
         if: matrix.cross_linux_arm64
@@ -50,10 +55,12 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --locked --target ${{ matrix.target }}
+          for target in ${TARGETS//,/ }; do
+            cargo build --release --locked --target "$target"
+          done
           if [ "${{ runner.os }}" = "Linux" ]; then
-            file "target/${{ matrix.target }}/release/tangent"
-            file "target/${{ matrix.target }}/release/tangent" | grep -qE "statically linked|static-pie linked"
+            file "target/$TARGETS/release/tangent"
+            file "target/$TARGETS/release/tangent" | grep -qE "statically linked|static-pie linked"
           fi
 
       - name: Package tarball
@@ -64,11 +71,13 @@ jobs:
           if [[ "$TAG" != v* ]]; then
             TAG="v$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
           fi
-          STAGE="dist/tangent-${TAG}-${{ matrix.target }}"
-          mkdir -p "$STAGE" dist/assets
-          cp "target/${{ matrix.target }}/release/tangent" "$STAGE/"
-          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
-          tar -C dist -czf "dist/assets/tangent-${TAG}-${{ matrix.target }}.tar.gz" "tangent-${TAG}-${{ matrix.target }}"
+          mkdir -p dist/assets
+          for target in ${TARGETS//,/ }; do
+            NAME="tangent-${TAG}-${target}"
+            mkdir -p "dist/$NAME"
+            cp "target/$target/release/tangent" README.md LICENSE-MIT LICENSE-APACHE "dist/$NAME/"
+            tar -C dist -czf "dist/assets/$NAME.tar.gz" "$NAME"
+          done
 
       - name: Package .deb and .rpm (Linux)
         if: runner.os == 'Linux'
@@ -76,13 +85,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo install --locked cargo-deb cargo-generate-rpm
-          cargo deb --no-build --no-strip --target ${{ matrix.target }} -o dist/assets/
-          cargo generate-rpm --target ${{ matrix.target }} --arch ${{ matrix.rpm_arch }} --auto-req disabled -o dist/assets/
+          cargo deb --no-build --no-strip --target "$TARGETS" -o dist/assets/
+          cargo generate-rpm --target "$TARGETS" --arch ${{ matrix.rpm_arch }} --auto-req disabled -o dist/assets/
 
       - name: Upload build assets
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.name }}
           path: dist/assets/*
 
   # Nothing is published unless every package installs and runs.
