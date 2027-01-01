@@ -101,7 +101,13 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Expected version
-        run: echo "WANT=tangent $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_ENV"
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match version $VERSION in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "WANT=tangent $VERSION" >> "$GITHUB_ENV"
       - name: Install and run the Linux packages
         if: runner.os == 'Linux'
         run: |
@@ -149,38 +155,38 @@ jobs:
             gh release create "$TAG" artifacts/* -R "${{ github.repository }}" --title "tangent $TAG" --generate-notes
           fi
 
+  # The `release` environment holds the publishing secrets; only `v*` tags can use it.
   homebrew-tap:
     needs: publish
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: release
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: janaknat/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_KEY }}
+          path: tap
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
       - name: Update janaknat/homebrew-tap
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "${TAP_TOKEN:-}" ]; then
-            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping automatic tap update."
-            exit 0
-          fi
           TAG="${GITHUB_REF_NAME}"
-          (cd artifacts && sha256sum * > SHA256SUMS.txt)
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/janaknat/homebrew-tap.git" tap
+          (cd artifacts && sha256sum * > ../SHA256SUMS.txt)
           mkdir -p tap/Formula
-          bash scripts/render-homebrew-formula.sh "$TAG" artifacts/SHA256SUMS.txt > tap/Formula/tangent.rb
+          bash scripts/render-homebrew-formula.sh "$TAG" SHA256SUMS.txt > tap/Formula/tangent.rb
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/tangent.rb
           if ! git diff --cached --quiet; then
             git commit -m "tangent ${TAG}"
-            git push origin main
+            git push origin HEAD:main
           fi
 
   pkg-repo:
@@ -188,8 +194,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    outputs:
-      ready: ${{ steps.build.outputs.ready }}
+    environment: release
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -197,17 +202,14 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Build signed APT and RPM repository
-        id: build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
-            echo "GPG_PRIVATE_KEY secret not configured; skipping APT/RPM Pages deployment."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "GPG_PRIVATE_KEY is not set in the release environment" >&2
+            exit 1
           fi
 
           sudo apt-get update
@@ -232,16 +234,13 @@ jobs:
           BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}" \
             TANGENT_REPO="${{ github.repository }}" \
             bash scripts/build-pkg-repo.sh pkgs site
-          echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Upload GitHub Pages artifact
-        if: steps.build.outputs.ready == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   deploy-pages:
     needs: pkg-repo
-    if: needs.pkg-repo.outputs.ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -254,3 +253,51 @@ jobs:
       - name: Deploy APT and RPM repository to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  # Installs the way the README says to, from the repositories users will use.
+  check-live:
+    needs: [homebrew-tap, deploy-pages]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [apt, dnf, brew]
+    steps:
+      - name: Install from ${{ matrix.from }}
+        env:
+          FROM: ${{ matrix.from }}
+          URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          WANT="tangent ${GITHUB_REF_NAME#v}"
+          # Any failed step leaves the wrong version, or none, for the last line to catch.
+          attempt() {
+            case "$FROM" in
+              apt)
+                curl -fsSL "$URL/gpg.asc" | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/tangent.gpg
+                echo "deb [signed-by=/usr/share/keyrings/tangent.gpg] $URL/apt stable main" | sudo tee /etc/apt/sources.list.d/tangent.list
+                sudo apt-get update
+                sudo apt-get install -y tangent
+                GOT="$(/usr/bin/tangent --version)" ;;
+              dnf)
+                GOT="$(docker run --rm -e URL fedora:latest sh -ec \
+                  'curl -fsSL "$URL/rpm/tangent.repo" -o /etc/yum.repos.d/tangent.repo
+                   dnf install -y tangent >&2
+                   tangent --version')" ;;
+              brew)
+                BREW=/home/linuxbrew/.linuxbrew/bin/brew
+                "$BREW" update
+                "$BREW" install janaknat/tap/tangent
+                "$BREW" upgrade tangent
+                GOT="$("$("$BREW" --prefix)/bin/tangent" --version)" ;;
+            esac
+            echo "installed: $GOT"
+            [ "$GOT" = "$WANT" ]
+          }
+          # GitHub Pages can serve the previous files for up to 10 minutes.
+          for try in $(seq 12); do
+            attempt && exit 0
+            echo "Attempt $try didn't install $WANT; retrying in a minute"
+            sleep 60
+          done
+          exit 1
