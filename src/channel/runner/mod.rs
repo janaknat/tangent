@@ -11,14 +11,15 @@ mod tests;
 
 #[cfg(test)]
 use claude::parse_stream_line;
+pub(crate) use permissions::always_label;
 #[cfg(test)]
 pub(crate) use permissions::should_auto_allow_tool;
-pub use permissions::{PermissionOutcome, evaluate_permission};
+pub use permissions::{AlwaysAllowed, PermissionOutcome, evaluate_permission};
 #[cfg(test)]
 use permissions::{auto_deny_reason, is_safe_auto_command, is_safe_read_only_command};
 use permissions::{
-    build_acp_question_response, build_ask_user_question_response, is_acp_question_request,
-    is_shell_tool, parse_acp_questions, parse_ask_user_questions,
+    build_acp_question_response, build_ask_user_question_response, can_always_allow,
+    is_acp_question_request, parse_acp_questions, parse_ask_user_questions,
 };
 
 use crate::channel::options;
@@ -56,8 +57,8 @@ pub struct TurnSpec {
     /// Optional shared atomic handle updated live when the user switches modes
     /// mid-turn (`Shift-Tab` / `/permissions`). Falls back to `permission_policy`.
     pub live_policy: Option<LivePolicy>,
-    /// Tools the user already approved with `[a] Always` for THIS agent in this channel.
-    pub always_allowed_tools: HashSet<String>,
+    /// The channel's `[a] Always` choices.
+    pub always_allowed: AlwaysAllowed,
     pub prompt: String,
     /// Full channel-briefing fallback prompt used if resuming an existing
     /// session fails and the runner must start a brand-new session.

@@ -466,11 +466,9 @@ impl ChannelApp {
         self.state.permission_policy = policy;
         self.live_policy.set(policy);
         let cwd = self.state.effective_cwd();
-        let empty = HashSet::new();
         let mut kept = VecDeque::new();
         let mut auto_approved = 0usize;
         while let Some(req) = self.perm_queue.pop_front() {
-            let member_always = self.always_allowed_tools.get(&req.member).unwrap_or(&empty);
             if matches!(
                 runner::evaluate_permission(
                     req.can_write,
@@ -479,7 +477,8 @@ impl ChannelApp {
                     &req.tool_name,
                     &req.input,
                     &cwd,
-                    member_always,
+                    self.always_allowed
+                        .covers(&req.member, &req.tool_name, &req.input, &cwd),
                 ),
                 runner::PermissionOutcome::Allow
             ) {
@@ -527,10 +526,9 @@ impl ChannelApp {
         self.perm_expanded = false;
         if let Some(req) = self.perm_queue.pop_front() {
             if decision == PermissionDecision::Always && req.can_always {
-                self.always_allowed_tools
-                    .entry(req.member.clone())
-                    .or_default()
-                    .insert(req.tool_name.clone());
+                let cwd = self.state.effective_cwd();
+                self.always_allowed
+                    .allow(&req.member, &req.tool_name, &req.input, &cwd);
             }
             let label = match decision {
                 PermissionDecision::Allow => "Allowed",
@@ -749,7 +747,10 @@ impl ChannelApp {
         let choices: Vec<(&'static str, PermissionDecision)> = if can_always {
             vec![
                 ("[y] Yes", PermissionDecision::Allow),
-                ("[a] Always allow for this tool", PermissionDecision::Always),
+                (
+                    runner::always_label(&req.tool_name, &req.input),
+                    PermissionDecision::Always,
+                ),
                 ("[n] No", PermissionDecision::Deny),
             ]
         } else {

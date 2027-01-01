@@ -485,9 +485,18 @@ impl ChannelApp {
             "permissions" | "perm" => {
                 if arg.is_empty() {
                     Ok(format!(
-                        "Writer permissions: {} (use /permissions accept-edits|auto|yolo|yolo-all)",
-                        self.state.permission_policy.as_str()
+                        "Writer permissions: {} · {} always-allowed (use /permissions accept-edits|auto|yolo|yolo-all|reset)",
+                        self.state.permission_policy.as_str(),
+                        self.always_allowed.len()
                     ))
+                } else if arg == "reset" {
+                    Ok(match self.always_allowed.clear() {
+                        0 => "No always-allowed actions to forget in this channel".into(),
+                        n => format!(
+                            "Forgot {n} always-allowed action{}; agents will ask again",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                    })
                 } else {
                     self.state.set_permissions(arg).map(|msg| {
                         let policy = self.state.permission_policy;

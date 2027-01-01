@@ -693,8 +693,9 @@ pub(super) fn run_claude_loop(
                             }
                             // Unified permission evaluation: hard read-only
                             // denials first, then safe auto-allow, else prompt.
-                            // `[a] Always` stays with Claude's own permission
-                            // rules, so the channel's tool-name set isn't used.
+                            // Claude's own `[a] Always` suggestions are wider
+                            // (command prefixes, accepting all edits) and can be
+                            // saved to project settings, so they aren't used.
                             match evaluate_permission(
                                 spec.can_write,
                                 spec.thread_root.is_some(),
@@ -702,7 +703,12 @@ pub(super) fn run_claude_loop(
                                 &tool_name,
                                 &input,
                                 &claude_cwd,
-                                &HashSet::new(),
+                                spec.always_allowed.covers(
+                                    &spec.member,
+                                    &tool_name,
+                                    &input,
+                                    &claude_cwd,
+                                ),
                             ) {
                                 PermissionOutcome::Deny(msg) => {
                                     denied_tool = Some(format!("{tool_name} ({msg})"));
@@ -747,7 +753,12 @@ pub(super) fn run_claude_loop(
                             }
                             let (dec_tx, dec_rx) = mpsc::channel();
                             let can_always = suggestions.is_some()
-                                && (spec.can_write || !is_shell_tool(&tool_name));
+                                && can_always_allow(
+                                    spec.can_write,
+                                    &tool_name,
+                                    &input,
+                                    &claude_cwd,
+                                );
                             let _ = tx.send(RunnerEvent::PermissionRequest(PermissionRequest {
                                 member: spec.member.clone(),
                                 thread_root: spec.thread_root,
@@ -767,23 +778,11 @@ pub(super) fn run_claude_loop(
                                 && let Some(sin) = guard.as_mut()
                             {
                                 let body = match decision {
-                                    PermissionDecision::Allow => serde_json::json!({
-                                        "behavior": "allow",
-                                        "updatedInput": input,
-                                    }),
-                                    PermissionDecision::Always => {
-                                        if let Some(sug) = suggestions {
-                                            serde_json::json!({
-                                                "behavior": "allow",
-                                                "updatedInput": input,
-                                                "updatedPermissions": sug,
-                                            })
-                                        } else {
-                                            serde_json::json!({
-                                                "behavior": "allow",
-                                                "updatedInput": input,
-                                            })
-                                        }
+                                    PermissionDecision::Allow | PermissionDecision::Always => {
+                                        serde_json::json!({
+                                            "behavior": "allow",
+                                            "updatedInput": input,
+                                        })
                                     }
                                     PermissionDecision::Deny => serde_json::json!({
                                         "behavior": "deny",

@@ -255,7 +255,8 @@ pub enum PermissionOutcome {
 
 /// Evaluates any backend's tool-permission request in one place:
 /// 1. Read-only / plan-mode hard denials ALWAYS run first (never bypassed by Always).
-/// 2. Per-agent `[a] Always` (never for read-only shell commands) and policy allowlists.
+/// 2. `[a] Always` for this exact action (`always`, see [`AlwaysAllowed`]; never
+///    for read-only shell commands) and policy allowlists.
 /// 3. Otherwise prompt the user.
 pub fn evaluate_permission(
     can_write: bool,
@@ -264,7 +265,7 @@ pub fn evaluate_permission(
     tool_name: &str,
     args: &serde_json::Value,
     cwd: &str,
-    always_allowed: &HashSet<String>,
+    always: bool,
 ) -> PermissionOutcome {
     if let Some(why) = auto_deny_reason(can_write, is_thread, tool_name) {
         return PermissionOutcome::Deny(why);
@@ -275,14 +276,7 @@ pub fn evaluate_permission(
     } else {
         policy
     };
-    if should_auto_allow_tool(
-        can_write,
-        effective_policy,
-        tool_name,
-        args,
-        cwd,
-        always_allowed,
-    ) {
+    if should_auto_allow_tool(can_write, effective_policy, tool_name, args, cwd, always) {
         return PermissionOutcome::Allow;
     }
     PermissionOutcome::Prompt
@@ -576,14 +570,14 @@ fn is_safe_auto_segment(seg: &str, read_only: bool) -> bool {
 
 /// Decides whether a tool permission request should be auto-approved without
 /// prompting. Read-only edit/plan denials are always checked first; `[a] Always`
-/// is scoped per agent and never bypasses the read-only shell allowlist.
+/// never bypasses the read-only shell allowlist.
 pub fn should_auto_allow_tool(
     can_write: bool,
     policy: PermissionPolicy,
     tool_name: &str,
     args: &serde_json::Value,
     cwd: &str,
-    always_allowed: &HashSet<String>,
+    always: bool,
 ) -> bool {
     if auto_deny_reason(can_write, false, tool_name).is_some() {
         return false;
@@ -591,7 +585,7 @@ pub fn should_auto_allow_tool(
     if policy == PermissionPolicy::YoloAll {
         return true;
     }
-    if always_allowed.contains(tool_name) && (can_write || !is_shell_tool(tool_name)) {
+    if always && (can_write || !is_shell_tool(tool_name)) {
         return true;
     }
     if can_write && policy == PermissionPolicy::Yolo {
@@ -647,14 +641,127 @@ const PATH_ARGS: [&str; 9] = [
     "SearchDirectory",
 ];
 
+fn tool_paths(args: &serde_json::Value) -> Vec<&str> {
+    let single = PATH_ARGS.iter().filter_map(|k| args[k].as_str());
+    let many = args["paths"].as_array().into_iter().flatten();
+    single
+        .chain(many.map(|p| p.as_str().unwrap_or("")))
+        .collect()
+}
+
+/// What `[a] Always` covers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AlwaysScope {
+    /// Exactly this shell command.
+    Command(String),
+    /// Edits to exactly this file, with symlinks resolved.
+    EditFile(PathBuf),
+    /// This tool on exactly this path, with symlinks resolved.
+    ToolPath(String, PathBuf),
+    /// A tool that takes neither a command nor a path, such as a web search.
+    Tool(String),
+}
+
+/// The scopes one request needs, or `None` when it can't be pinned down and so
+/// can only be allowed once.
+fn always_scopes(tool_name: &str, args: &serde_json::Value, cwd: &str) -> Option<Vec<AlwaysScope>> {
+    let command = args["CommandLine"]
+        .as_str()
+        .or_else(|| args["command"].as_str());
+    if is_shell_tool(tool_name) || command.is_some() {
+        let command = command.map(str::trim).filter(|c| !c.is_empty())?;
+        return Some(vec![AlwaysScope::Command(command.to_string())]);
+    }
+    let paths = tool_paths(args);
+    if paths.is_empty() {
+        return (!is_edit_tool(tool_name)).then(|| vec![AlwaysScope::Tool(tool_name.to_string())]);
+    }
+    paths
+        .iter()
+        .map(|p| {
+            if p.is_empty() || p.starts_with('~') || p.split('/').any(|part| part == "..") {
+                return None;
+            }
+            let real = real_destination(&Path::new(cwd).join(p))?;
+            Some(if is_edit_tool(tool_name) {
+                AlwaysScope::EditFile(real)
+            } else {
+                AlwaysScope::ToolPath(tool_name.to_string(), real)
+            })
+        })
+        .collect()
+}
+
+/// Whether the permission card can offer `[a] Always`.
+pub(super) fn can_always_allow(
+    can_write: bool,
+    tool_name: &str,
+    args: &serde_json::Value,
+    cwd: &str,
+) -> bool {
+    (can_write || !is_shell_tool(tool_name)) && always_scopes(tool_name, args, cwd).is_some()
+}
+
+/// The `[a]` choice's label: says exactly what it will cover.
+pub(crate) fn always_label(tool_name: &str, args: &serde_json::Value) -> &'static str {
+    if is_shell_tool(tool_name) || args["command"].is_string() || args["CommandLine"].is_string() {
+        return "[a] Always allow this exact command";
+    }
+    match (tool_paths(args).len(), is_edit_tool(tool_name)) {
+        (0, _) => "[a] Always allow this tool",
+        (1, true) => "[a] Always allow edits to this file",
+        (_, true) => "[a] Always allow edits to these files",
+        (_, false) => "[a] Always allow this tool on this path",
+    }
+}
+
+/// A channel's `[a] Always` choices. Running turns share it, so a new choice or
+/// `/permissions reset` takes effect at once. Never saved to disk.
+#[derive(Debug, Clone, Default)]
+pub struct AlwaysAllowed(Arc<Mutex<HashSet<(String, AlwaysScope)>>>);
+
+impl AlwaysAllowed {
+    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<(String, AlwaysScope)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn allow(&self, member: &str, tool_name: &str, args: &serde_json::Value, cwd: &str) {
+        let scopes = always_scopes(tool_name, args, cwd).unwrap_or_default();
+        let mut set = self.set();
+        set.extend(scopes.into_iter().map(|s| (member.to_string(), s)));
+    }
+
+    /// Whether `member` may do everything this request asks for.
+    pub fn covers(
+        &self,
+        member: &str,
+        tool_name: &str,
+        args: &serde_json::Value,
+        cwd: &str,
+    ) -> bool {
+        let set = self.set();
+        !set.is_empty()
+            && always_scopes(tool_name, args, cwd).is_some_and(|scopes| {
+                scopes
+                    .into_iter()
+                    .all(|s| set.contains(&(member.to_string(), s)))
+            })
+    }
+
+    pub fn len(&self) -> usize {
+        self.set().len()
+    }
+
+    /// Forgets every choice and returns how many there were.
+    pub fn clear(&self) -> usize {
+        self.set().drain().count()
+    }
+}
+
 /// Whether every path in `args` is inside `cwd`. A read without a path searches
 /// `cwd`; an edit without one has an unknown destination, so it must ask.
 fn tool_paths_in_workspace(tool_name: &str, args: &serde_json::Value, cwd: &str) -> bool {
-    let single = PATH_ARGS.iter().filter_map(|k| args[k].as_str());
-    let many = args["paths"].as_array().into_iter().flatten();
-    let paths: Vec<&str> = single
-        .chain(many.map(|p| p.as_str().unwrap_or("")))
-        .collect();
+    let paths = tool_paths(args);
     if is_edit_tool(tool_name) && (paths.is_empty() || paths.contains(&"")) {
         return false;
     }

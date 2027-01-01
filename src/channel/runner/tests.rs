@@ -16,7 +16,7 @@ fn spec_for(kind: MemberKind, command: Vec<String>) -> TurnSpec {
         can_write: true,
         permission_policy: PermissionPolicy::AcceptEdits,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "hi".into(),
         fresh_prompt: None,
         thread_root: None,
@@ -260,7 +260,7 @@ fn builds_claude_and_agy_commands_with_write_or_plan_modes() {
         can_write: true,
         permission_policy: PermissionPolicy::AcceptEdits,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "hi".into(),
         fresh_prompt: None,
         thread_root: None,
@@ -300,7 +300,7 @@ fn builds_claude_and_agy_commands_with_write_or_plan_modes() {
         can_write: true,
         permission_policy: PermissionPolicy::Yolo,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "hi".into(),
         fresh_prompt: None,
         thread_root: None,
@@ -327,7 +327,7 @@ fn builds_claude_and_agy_commands_with_write_or_plan_modes() {
         can_write: false,
         permission_policy: PermissionPolicy::AcceptEdits,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "side q".into(),
         fresh_prompt: None,
         thread_root: Some(4),
@@ -365,7 +365,7 @@ fn builds_claude_and_agy_commands_with_write_or_plan_modes() {
         can_write: false,
         permission_policy: PermissionPolicy::AcceptEdits,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "plan detach".into(),
         fresh_prompt: None,
         thread_root: None,
@@ -403,7 +403,7 @@ fn builds_claude_and_agy_commands_with_write_or_plan_modes() {
         can_write: false,
         permission_policy: PermissionPolicy::AcceptEdits,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "review".into(),
         fresh_prompt: None,
         thread_root: None,
@@ -427,7 +427,7 @@ fn builds_claude_and_agy_commands_with_write_or_plan_modes() {
         can_write: true,
         permission_policy: PermissionPolicy::AcceptEdits,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "edit".into(),
         fresh_prompt: None,
         thread_root: None,
@@ -450,7 +450,7 @@ fn builds_claude_and_agy_commands_with_write_or_plan_modes() {
         can_write: true,
         permission_policy: PermissionPolicy::Auto,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "edit".into(),
         fresh_prompt: None,
         thread_root: None,
@@ -482,7 +482,7 @@ fn builds_claude_and_agy_commands_with_write_or_plan_modes() {
         can_write: true,
         permission_policy: PermissionPolicy::Yolo,
         live_policy: None,
-        always_allowed_tools: HashSet::new(),
+        always_allowed: AlwaysAllowed::default(),
         prompt: "edit".into(),
         fresh_prompt: None,
         thread_root: None,
@@ -510,14 +510,13 @@ fn auto_mode_allowlist_and_persistent_always_approvals() {
     assert!(!is_safe_auto_command("cargo test && rm -rf target"));
     assert!(!is_safe_auto_command("echo hi > file.txt"));
 
-    let empty = HashSet::new();
     assert!(should_auto_allow_tool(
         true,
         PermissionPolicy::Auto,
         "run_command",
         &serde_json::json!({"CommandLine": "cargo test && cargo install --path ."}),
         "/workspace/tangent",
-        &empty,
+        false,
     ));
     assert!(!should_auto_allow_tool(
         true,
@@ -525,7 +524,7 @@ fn auto_mode_allowlist_and_persistent_always_approvals() {
         "run_command",
         &serde_json::json!({"CommandLine": "rm -rf foo"}),
         "/workspace/tangent",
-        &empty,
+        false,
     ));
     assert!(should_auto_allow_tool(
         true,
@@ -533,7 +532,7 @@ fn auto_mode_allowlist_and_persistent_always_approvals() {
         "write_file",
         &serde_json::json!({"Path": "/workspace/tangent/src/main.rs"}),
         "/workspace/tangent",
-        &empty,
+        false,
     ));
     // Out-of-workspace file reads still prompt even in auto mode.
     assert!(!should_auto_allow_tool(
@@ -542,18 +541,16 @@ fn auto_mode_allowlist_and_persistent_always_approvals() {
         "read_file",
         &serde_json::json!({"Path": "/home/user/.claude/plans/foo.md"}),
         "/workspace/tangent",
-        &empty,
+        false,
     ));
-    // Persistent [a] Always overrides accept-edits prompts across turns.
-    let mut always = HashSet::new();
-    always.insert("run_command".into());
+    // `[a] Always` overrides the accept-edits prompt.
     assert!(should_auto_allow_tool(
         true,
         PermissionPolicy::AcceptEdits,
         "run_command",
         &serde_json::json!({"CommandLine": "anything"}),
         "/workspace/tangent",
-        &always,
+        true,
     ));
 }
 
@@ -590,7 +587,6 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
     assert!(is_safe_auto_command("cargo install --path ."));
 
     let cwd = "/workspace/tangent";
-    let none = HashSet::new();
     let grep = serde_json::json!({"CommandLine": "grep -rn foo src"});
     assert!(should_auto_allow_tool(
         false,
@@ -598,7 +594,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
         "run_command",
         &grep,
         cwd,
-        &none
+        false
     ));
     assert!(should_auto_allow_tool(
         false,
@@ -606,7 +602,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
         "run_command",
         &grep,
         cwd,
-        &none
+        false
     ));
     assert!(!should_auto_allow_tool(
         false,
@@ -614,7 +610,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
         "run_command",
         &grep,
         cwd,
-        &none
+        false
     ));
     let install = serde_json::json!({"CommandLine": "cargo install --path ."});
     assert!(!should_auto_allow_tool(
@@ -623,7 +619,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
         "run_command",
         &install,
         cwd,
-        &none
+        false
     ));
     let in_repo = serde_json::json!({"Path": format!("{cwd}/src/main.rs")});
     assert!(should_auto_allow_tool(
@@ -632,7 +628,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
         "read_file",
         &in_repo,
         cwd,
-        &none
+        false
     ));
     assert!(!should_auto_allow_tool(
         false,
@@ -640,7 +636,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
         "edit_file",
         &in_repo,
         cwd,
-        &none
+        false
     ));
     // Claude's Bash uses `command`.
     let ls = serde_json::json!({"command": "ls src"});
@@ -650,7 +646,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
         "Bash",
         &ls,
         cwd,
-        &none
+        false
     ));
 
     // Security regressions: shell escapes, subshells, newlines, single `&`,
@@ -679,9 +675,6 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
 
     // Always-allowed tools NEVER bypass read-only edit denials or allow
     // arbitrary shell commands on a read-only seat.
-    let mut always = HashSet::new();
-    always.insert("Bash".into());
-    always.insert("Edit".into());
     assert_eq!(
         evaluate_permission(
             false,
@@ -690,7 +683,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
             "Edit",
             &in_repo,
             cwd,
-            &always,
+            true,
         ),
         PermissionOutcome::Deny(
             "Read-only seats cannot edit files; ask the writer or move the baton with /writer."
@@ -704,7 +697,7 @@ fn read_only_seats_auto_allow_inspection_only_in_auto_and_yolo() {
             "Bash",
             &serde_json::json!({"command": "rm -rf src"}),
             cwd,
-            &always,
+            true,
         ),
         PermissionOutcome::Prompt
     );
@@ -724,7 +717,7 @@ fn acp_permission_args_fall_back_to_raw_input() {
         "run_command",
         args,
         "/tmp",
-        &HashSet::new(),
+        false,
     ));
     let tc =
         serde_json::json!({"args": {"CommandLine": "ls"}, "rawInput": {"CommandLine": "rm -rf /"}});
@@ -1767,14 +1760,7 @@ for line in sys.stdin:
 
 /// Whether `accept-edits` lets the writer run `tool` in `cwd` without asking.
 fn auto_allowed(tool: &str, args: serde_json::Value, cwd: &str) -> bool {
-    should_auto_allow_tool(
-        true,
-        PermissionPolicy::AcceptEdits,
-        tool,
-        &args,
-        cwd,
-        &HashSet::new(),
-    )
+    should_auto_allow_tool(true, PermissionPolicy::AcceptEdits, tool, &args, cwd, false)
 }
 
 #[test]
@@ -1941,4 +1927,55 @@ for line in sys.stdin:
         decisions.lines().collect::<Vec<_>>(),
         ["accept", "decline", "decline", "decline"]
     );
+}
+
+#[test]
+fn always_allow_covers_only_the_approved_command_or_file() {
+    let dir = std::env::temp_dir().join(format!("tangent-always-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("proj")).unwrap();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    let cwd = dir.join("proj").display().to_string();
+    let other = |f: &str| dir.join("other").join(f).display().to_string();
+    let always = AlwaysAllowed::default();
+
+    let test = serde_json::json!({"command": "cargo test"});
+    always.allow("gemini", "Bash", &test, &cwd);
+    assert!(always.covers("gemini", "Bash", &test, &cwd));
+    for cmd in ["rm -rf src", "cargo test && rm -rf src", "cargo test --all"] {
+        let args = serde_json::json!({"command": cmd});
+        assert!(!always.covers("gemini", "Bash", &args, &cwd), "{cmd}");
+    }
+    assert!(!always.covers("chatgpt", "Bash", &test, &cwd), "per agent");
+
+    // An approved file covers every edit tool, but no other file.
+    let a = serde_json::json!({"file_path": other("a.txt")});
+    always.allow("gemini", "Edit", &a, &cwd);
+    assert!(always.covers("gemini", "edit_file", &a, &cwd));
+    assert!(!always.covers("gemini", "Read", &a, &cwd), "edits only");
+    let b = serde_json::json!({"file_path": other("b.txt")});
+    assert!(!always.covers("gemini", "Edit", &b, &cwd));
+    let both = serde_json::json!({"paths": [other("a.txt"), other("b.txt")]});
+    assert!(!always.covers("gemini", "Edit", &both, &cwd));
+    // Swapping the approved file for a link to another one asks again.
+    std::os::unix::fs::symlink(other("b.txt"), other("a.txt")).unwrap();
+    std::fs::write(other("b.txt"), "x").unwrap();
+    assert!(!always.covers("gemini", "Edit", &a, &cwd));
+
+    // Edits without a known file, and paths that climb, can only be allowed once.
+    for args in [
+        serde_json::json!({}),
+        serde_json::json!({"paths": []}),
+        serde_json::json!({"file_path": ""}),
+        serde_json::json!({"file_path": "../other/a.txt"}),
+    ] {
+        assert!(!can_always_allow(true, "Edit", &args, &cwd), "{args}");
+    }
+    assert!(!can_always_allow(false, "Bash", &test, &cwd));
+
+    // Running turns hold a clone, so a reset reaches them too.
+    let running = always.clone();
+    assert_eq!(always.clear(), 2);
+    assert!(!running.covers("gemini", "Bash", &test, &cwd));
+    let _ = std::fs::remove_dir_all(&dir);
 }

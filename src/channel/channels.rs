@@ -526,10 +526,7 @@ impl ChannelApp {
             pending: std::mem::replace(&mut self.pending, next.pending),
             perm_queue: std::mem::replace(&mut self.perm_queue, next.perm_queue),
             question_queue: std::mem::replace(&mut self.question_queue, next.question_queue),
-            always_allowed_tools: std::mem::replace(
-                &mut self.always_allowed_tools,
-                next.always_allowed_tools,
-            ),
+            always_allowed: std::mem::replace(&mut self.always_allowed, next.always_allowed),
             live_policy: std::mem::replace(&mut self.live_policy, next.live_policy),
             expanded_traces: std::mem::replace(&mut self.expanded_traces, next.expanded_traces),
             last_done: None,

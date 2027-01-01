@@ -42,7 +42,6 @@ pub(super) fn run_agy_acp_loop(
 ) {
     let started = Instant::now();
     let cwd = spec_cwd(&spec);
-    let mut always_allowed = spec.always_allowed_tools.clone();
     let session_options =
         options::plan_launch(spec.kind, &spec.command, true, &spec.options).session;
     let mut session_id = spec.session_id.clone();
@@ -177,11 +176,6 @@ pub(super) fn run_agy_acp_loop(
                             .and_then(|o| o["optionId"].as_str())
                             .unwrap_or("allow")
                             .to_string();
-                        let always_id = options
-                            .iter()
-                            .find(|o| o["kind"].as_str() == Some("allow_always"))
-                            .and_then(|o| o["optionId"].as_str())
-                            .map(str::to_string);
                         let deny_id = options
                             .iter()
                             .find(|o| {
@@ -199,7 +193,8 @@ pub(super) fn run_agy_acp_loop(
                             &tool_name,
                             tc_args,
                             &cwd,
-                            &always_allowed,
+                            spec.always_allowed
+                                .covers(&spec.member, &tool_name, tc_args, &cwd),
                         ) {
                             PermissionOutcome::Deny(why) => {
                                 denied_tool = Some(format!("{tool_name} ({why})"));
@@ -208,8 +203,8 @@ pub(super) fn run_agy_acp_loop(
                             PermissionOutcome::Allow => allow_id,
                             PermissionOutcome::Prompt => {
                                 let (dec_tx, dec_rx) = mpsc::channel();
-                                let allow_always = always_id.is_some()
-                                    && (spec.can_write || !is_shell_tool(&tool_name));
+                                let can_always =
+                                    can_always_allow(spec.can_write, &tool_name, tc_args, &cwd);
                                 let _ =
                                     tx.send(RunnerEvent::PermissionRequest(PermissionRequest {
                                         member: spec.member.clone(),
@@ -217,21 +212,18 @@ pub(super) fn run_agy_acp_loop(
                                         tool_name: tool_name.clone(),
                                         summary,
                                         reason,
-                                        can_always: allow_always,
+                                        can_always,
                                         can_write: spec.can_write,
                                         input: tc_args.clone(),
                                         reply: dec_tx,
                                     }));
                                 let decision = dec_rx.recv().unwrap_or(PermissionDecision::Deny);
                                 match decision {
-                                    PermissionDecision::Allow => allow_id,
-                                    PermissionDecision::Always if allow_always => {
-                                        // Takes effect for the rest of this turn too,
-                                        // not just from the next turn's spec.
-                                        always_allowed.insert(tool_name);
-                                        always_id.unwrap_or(allow_id)
+                                    // agy's own "always" is wider than tangent's, so
+                                    // it only ever hears "allow once".
+                                    PermissionDecision::Allow | PermissionDecision::Always => {
+                                        allow_id
                                     }
-                                    PermissionDecision::Always => allow_id,
                                     PermissionDecision::Deny => {
                                         denied_tool = Some(tool_name);
                                         deny_id

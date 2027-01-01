@@ -783,7 +783,6 @@ fn copy_emits_osc52_and_extracts_code_blocks_and_doctor_posts_report() {
     app.run_slash("permissions yolo-all");
     assert_eq!(app.state.permission_policy, PermissionPolicy::YoloAll);
     assert_eq!(app.live_policy.get(), PermissionPolicy::YoloAll);
-    let empty_always = HashSet::new();
     assert_eq!(
         runner::evaluate_permission(
             false,
@@ -792,7 +791,7 @@ fn copy_emits_osc52_and_extracts_code_blocks_and_doctor_posts_report() {
             "Bash",
             &serde_json::json!({ "command": "python3 -c 'print(1)'" }),
             "/tmp",
-            &empty_always,
+            false,
         ),
         runner::PermissionOutcome::Allow
     );
@@ -804,7 +803,7 @@ fn copy_emits_osc52_and_extracts_code_blocks_and_doctor_posts_report() {
             "Bash",
             &serde_json::json!({ "command": "python3 -c 'print(1)'" }),
             "/tmp",
-            &empty_always,
+            false,
         ),
         runner::PermissionOutcome::Prompt,
         "side threads must stay strictly read-only even under yolo-all"
@@ -817,7 +816,7 @@ fn copy_emits_osc52_and_extracts_code_blocks_and_doctor_posts_report() {
             "Edit",
             &serde_json::json!({ "file_path": "/tmp/a.rs" }),
             "/tmp",
-            &empty_always,
+            false,
         ),
         runner::PermissionOutcome::Deny(_)
     ));

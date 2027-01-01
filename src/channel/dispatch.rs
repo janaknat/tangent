@@ -165,15 +165,13 @@ impl ChannelApp {
             if let DispatchKind::Permission(req) = item.kind {
                 if dec == PermissionDecision::Always && req.can_always {
                     if item.channel_id == self.state.id {
-                        self.always_allowed_tools
-                            .entry(req.member.clone())
-                            .or_default()
-                            .insert(req.tool_name.clone());
-                    } else if let Some(slot) = self.bg_channels.get_mut(&item.channel_id) {
-                        slot.always_allowed_tools
-                            .entry(req.member.clone())
-                            .or_default()
-                            .insert(req.tool_name.clone());
+                        let cwd = self.state.effective_cwd();
+                        self.always_allowed
+                            .allow(&req.member, &req.tool_name, &req.input, &cwd);
+                    } else if let Some(slot) = self.bg_channels.get(&item.channel_id) {
+                        let cwd = slot.state.effective_cwd();
+                        slot.always_allowed
+                            .allow(&req.member, &req.tool_name, &req.input, &cwd);
                     }
                 }
                 let _ = req.reply.send(dec);
@@ -727,7 +725,7 @@ impl ChannelApp {
             )];
             if can_always {
                 v.push((
-                    " [a] Always ",
+                    " [a] Always this ",
                     Color::Cyan,
                     DispatchClick::Decision(PermissionDecision::Always),
                 ));

@@ -176,7 +176,6 @@ pub(super) fn run_codex_app_server_loop(
 ) {
     let started = Instant::now();
     let cwd = spec_cwd(&spec);
-    let mut always_allowed = spec.always_allowed_tools.clone();
     let mut session_id = spec.session_id.clone();
     let mut final_stats: Option<TurnStats> = None;
     let mut error: Option<String> = None;
@@ -350,7 +349,12 @@ pub(super) fn run_codex_app_server_loop(
                                     "Bash",
                                     &input_val,
                                     &cwd,
-                                    &always_allowed,
+                                    spec.always_allowed.covers(
+                                        &spec.member,
+                                        "Bash",
+                                        &input_val,
+                                        &cwd,
+                                    ),
                                 ) {
                                     PermissionOutcome::Deny(why) => {
                                         denied_tool = Some(format!("Bash ({why})"));
@@ -359,7 +363,6 @@ pub(super) fn run_codex_app_server_loop(
                                     PermissionOutcome::Allow => "accept",
                                     PermissionOutcome::Prompt => {
                                         let (dec_tx, dec_rx) = mpsc::channel();
-                                        let allow_always = spec.can_write;
                                         let _ = tx.send(RunnerEvent::PermissionRequest(
                                             PermissionRequest {
                                                 member: spec.member.clone(),
@@ -367,19 +370,20 @@ pub(super) fn run_codex_app_server_loop(
                                                 tool_name: "Bash".into(),
                                                 summary: permission_detail(&input_val),
                                                 reason,
-                                                can_always: allow_always,
+                                                can_always: can_always_allow(
+                                                    spec.can_write,
+                                                    "Bash",
+                                                    &input_val,
+                                                    &cwd,
+                                                ),
                                                 can_write: spec.can_write,
                                                 input: input_val.clone(),
                                                 reply: dec_tx,
                                             },
                                         ));
                                         match dec_rx.recv().unwrap_or(PermissionDecision::Deny) {
-                                            PermissionDecision::Allow => "accept",
-                                            PermissionDecision::Always if allow_always => {
-                                                always_allowed.insert("Bash".into());
-                                                "acceptForSession"
-                                            }
-                                            PermissionDecision::Always => "accept",
+                                            PermissionDecision::Allow
+                                            | PermissionDecision::Always => "accept",
                                             PermissionDecision::Deny => {
                                                 denied_tool = Some("Bash".into());
                                                 "decline"
@@ -419,7 +423,12 @@ pub(super) fn run_codex_app_server_loop(
                                     "Edit",
                                     &input_val,
                                     &cwd,
-                                    &always_allowed,
+                                    spec.always_allowed.covers(
+                                        &spec.member,
+                                        "Edit",
+                                        &input_val,
+                                        &cwd,
+                                    ),
                                 ) {
                                     PermissionOutcome::Deny(why) => {
                                         denied_tool = Some(format!("Edit ({why})"));
@@ -435,19 +444,20 @@ pub(super) fn run_codex_app_server_loop(
                                                 tool_name: "Edit".into(),
                                                 summary,
                                                 reason,
-                                                can_always: spec.can_write,
+                                                can_always: can_always_allow(
+                                                    spec.can_write,
+                                                    "Edit",
+                                                    &input_val,
+                                                    &cwd,
+                                                ),
                                                 can_write: spec.can_write,
                                                 input: input_val.clone(),
                                                 reply: dec_tx,
                                             },
                                         ));
                                         match dec_rx.recv().unwrap_or(PermissionDecision::Deny) {
-                                            PermissionDecision::Allow => "accept",
-                                            PermissionDecision::Always if spec.can_write => {
-                                                always_allowed.insert("Edit".into());
-                                                "acceptForSession"
-                                            }
-                                            PermissionDecision::Always => "accept",
+                                            PermissionDecision::Allow
+                                            | PermissionDecision::Always => "accept",
                                             PermissionDecision::Deny => {
                                                 denied_tool = Some("Edit".into());
                                                 "decline"

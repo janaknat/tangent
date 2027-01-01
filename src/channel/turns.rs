@@ -142,7 +142,7 @@ pub(super) fn start_turn_in(
     running: &mut BTreeMap<String, RunningTurn>,
     pending: &mut VecDeque<PendingTurn>,
     turn: PendingTurn,
-    always_allowed_tools: &HashMap<String, HashSet<String>>,
+    always_allowed: &AlwaysAllowed,
     live_policy: &LivePolicy,
     tx: Sender<(String, RunnerEvent)>,
 ) -> std::result::Result<(), String> {
@@ -210,10 +210,6 @@ pub(super) fn start_turn_in(
         true,
     );
     let cwd = (!state.cwd.trim().is_empty()).then(|| PathBuf::from(&state.cwd));
-    let member_always = always_allowed_tools
-        .get(&member.name)
-        .cloned()
-        .unwrap_or_default();
     let had_session = session_id.is_some();
     let spec = TurnSpec {
         channel_id: state.id.clone(),
@@ -228,7 +224,7 @@ pub(super) fn start_turn_in(
         can_write,
         permission_policy: state.permission_policy,
         live_policy: Some(live_policy.clone()),
-        always_allowed_tools: member_always,
+        always_allowed: always_allowed.clone(),
         prompt,
         fresh_prompt,
         thread_root: turn.thread_root,
@@ -487,7 +483,7 @@ impl ChannelApp {
                     &mut slot.running,
                     &mut slot.pending,
                     turn,
-                    &slot.always_allowed_tools,
+                    &slot.always_allowed,
                     &slot.live_policy,
                     tx,
                 ) {
@@ -511,7 +507,7 @@ impl ChannelApp {
             &mut self.running,
             &mut self.pending,
             turn,
-            &self.always_allowed_tools,
+            &self.always_allowed,
             &self.live_policy,
             tx,
         ) {

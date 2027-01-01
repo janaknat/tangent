@@ -888,6 +888,14 @@ fn slash_arg_popup(
                         state::PermissionPolicy::YoloAll,
                         Color::LightRed,
                     ),
+                    SlashItem {
+                        label: "reset".into(),
+                        insert: format!("{prefix} reset"),
+                        desc: "forget every `[a] Always` choice in this channel".into(),
+                        color: Color::Gray,
+                        add_space: false,
+                        probe_member: None,
+                    },
                 ],
             )
         }

@@ -61,8 +61,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use runner::{
-    PausedHandoff, PermissionDecision, PermissionRequest, QuestionItem, QuestionOption,
-    QuestionReply, QuestionRequest, RunnerEvent, TurnSpec,
+    AlwaysAllowed, PausedHandoff, PermissionDecision, PermissionRequest, QuestionItem,
+    QuestionOption, QuestionReply, QuestionRequest, RunnerEvent, TurnSpec,
 };
 use state::{
     ChannelState, ChannelStore, CoordinationBarrier, LivePolicy, MemberState, Message,
@@ -395,7 +395,7 @@ struct ChannelSlot {
     pending: VecDeque<PendingTurn>,
     perm_queue: VecDeque<PermissionRequest>,
     question_queue: VecDeque<QuestionRequest>,
-    always_allowed_tools: HashMap<String, HashSet<String>>,
+    always_allowed: AlwaysAllowed,
     live_policy: LivePolicy,
     expanded_traces: HashSet<u64>,
     /// Set when a background turn completes cleanly so the sidebar can briefly
@@ -439,7 +439,7 @@ impl ChannelSlot {
             pending: VecDeque::new(),
             perm_queue: VecDeque::new(),
             question_queue: VecDeque::new(),
-            always_allowed_tools: HashMap::new(),
+            always_allowed: AlwaysAllowed::default(),
             live_policy,
             expanded_traces: HashSet::new(),
             last_done: None,
@@ -1324,7 +1324,7 @@ struct ChannelApp {
     inline_prompt_rect: Option<Rect>,
     /// Tools the user chose `[a] Always` for in this channel, scoped per agent
     /// so approving a tool for the writer never leaks to read-only seats.
-    always_allowed_tools: HashMap<String, HashSet<String>>,
+    always_allowed: AlwaysAllowed,
     /// Live atomic mirror of `state.permission_policy` shared with running turns.
     live_policy: LivePolicy,
     /// Active persistence error banners tracked separately so a successful
@@ -1487,7 +1487,7 @@ impl ChannelApp {
             perm_inspect_hit: None,
             perm_hits: Vec::new(),
             inline_prompt_rect: None,
-            always_allowed_tools: HashMap::new(),
+            always_allowed: AlwaysAllowed::default(),
             live_policy,
             channel_save_error: None,
             workspace_save_error: None,

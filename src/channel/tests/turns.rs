@@ -365,16 +365,16 @@ fn always_allow_is_scoped_per_agent_and_save_errors_surface_in_footer() {
         reply: tx,
     });
     app.resolve_permission(PermissionDecision::Always);
-    assert!(
-        app.always_allowed_tools
-            .get("claude")
-            .is_some_and(|s| s.contains("Bash"))
-    );
-    assert!(
-        !app.always_allowed_tools
-            .get("chatgpt")
-            .is_some_and(|s| s.contains("Bash"))
-    );
+    let cwd = app.state.effective_cwd();
+    let covers = |app: &ChannelApp, who: &str, cmd: &str| {
+        let args = serde_json::json!({ "command": cmd });
+        app.always_allowed.covers(who, "Bash", &args, &cwd)
+    };
+    assert!(covers(&app, "claude", "cargo test"));
+    assert!(!covers(&app, "claude", "cargo publish"));
+    assert!(!covers(&app, "chatgpt", "cargo test"));
+    app.run_slash("permissions reset");
+    assert!(!covers(&app, "claude", "cargo test"));
 
     // A save failure surfaces persistently in the footer until a later save succeeds.
     let bad_path = std::env::temp_dir().join(format!("tangent-not-a-dir-{}", std::process::id()));
@@ -545,7 +545,7 @@ fn stop_picker_and_done_prompt_ignore_ctrl_chords_and_failed_first_turn_preserve
             also_main: false,
             barrier_id: None,
         },
-        &app2.always_allowed_tools,
+        &app2.always_allowed,
         &app2.live_policy,
         app2.bg_tx.clone(),
     );

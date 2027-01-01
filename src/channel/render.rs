@@ -1007,7 +1007,7 @@ impl ChannelApp {
                 " /view [agent1 agent2 | off] split Agent View by agent (or click header pill)",
             ),
             Line::from(" /hops [N|default]           set agent-to-agent auto-handoff limit"),
-            Line::from(" /permissions <accept-edits|auto|yolo|yolo-all>"),
+            Line::from(" /permissions <accept-edits|auto|yolo|yolo-all|reset>"),
             Line::from(
                 "                             set tool-approval mode (yolo-all: not in threads)",
             ),
