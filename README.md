@@ -34,10 +34,31 @@ what it found.
 
 ### 2. Install tangent
 
-**Linux and macOS**, from a [release](https://github.com/janaknat/tangent/releases):
+**Homebrew** (macOS and Linux):
 
 ```sh
-VERSION=0.3.1
+brew install janaknat/tap/tangent
+```
+
+**Debian and Ubuntu:**
+
+```sh
+curl -fsSL https://janaknat.github.io/tangent/gpg.asc | sudo gpg --dearmor -o /usr/share/keyrings/tangent.gpg
+echo "deb [signed-by=/usr/share/keyrings/tangent.gpg] https://janaknat.github.io/tangent/apt stable main" | sudo tee /etc/apt/sources.list.d/tangent.list
+sudo apt update && sudo apt install tangent
+```
+
+**Fedora, RHEL and similar:**
+
+```sh
+sudo curl -fsSL https://janaknat.github.io/tangent/rpm/tangent.repo -o /etc/yum.repos.d/tangent.repo
+sudo dnf install tangent
+```
+
+**Without a package manager**, from a [release](https://github.com/janaknat/tangent/releases):
+
+```sh
+VERSION=0.3.2
 case "$(uname -sm)" in
   "Linux x86_64")  TARGET=x86_64-unknown-linux-musl ;;
   "Linux aarch64") TARGET=aarch64-unknown-linux-musl ;;
@@ -52,13 +73,10 @@ mkdir -p ~/.local/bin && mv "$NAME/tangent" ~/.local/bin/
 Make sure `~/.local/bin` is on your `PATH`. On macOS, use `curl` as above: a file
 downloaded in a browser is blocked because the builds aren't notarized by Apple.
 
-**Debian, Ubuntu, Fedora and similar:** the release page also has `.deb` and `.rpm`
-files for `sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`.
-
 **With Cargo:**
 
 ```sh
-cargo install --locked --git https://github.com/janaknat/tangent --tag v0.3.1
+cargo install --locked --git https://github.com/janaknat/tangent --tag v0.3.2
 ```
 
 ## Use
