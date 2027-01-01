@@ -158,7 +158,7 @@ PY
 
 cat > "$WORK/bin/fake-agy" <<'PY'
 #!/usr/bin/env python3
-import json, sys, uuid
+import json, sys, uuid, time
 args = sys.argv[1:]
 if args and args[0] == "acp":
     sid = str(uuid.uuid4())
@@ -190,6 +190,8 @@ if args and args[0] == "acp":
             saw_vim = "Live Vim context:" in prompt
             saw_tang = "Recent Tangerine Q&A" in prompt
             last_line = [l for l in prompt.splitlines() if l.strip()][-1] if prompt.strip() else ""
+            if "SLOW_TURN" in last_line:
+                time.sleep(10)
             perm_res = ""
             if "NEED_PERM" in last_line:
                 print(json.dumps({
@@ -417,6 +419,14 @@ key 'SLOW_TURN test cancel' Enter
 expect "Esc stops" "status bar indicates Esc stops running agent"
 key Escape
 expect "Cancelled running turns" "pressing Esc stops the running agent"
+
+key '@claude @agy SLOW_TURN together' Enter
+expect "s · @claude " "footer lists both running agents"
+gone "Live (" "no separate strip for concurrent agents"
+key Escape
+expect "[a] all" "Esc offers a choice when two agents run"
+key 'a'
+gone "s · @claude " "stopping all clears the footer"
 
 key '@agy review that' Enter
 expect "agy[plan] saw_claude=True heard: [you]: @agy review that" "agy runs in read-only plan mode and receives claude's unseen message"

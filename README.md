@@ -97,6 +97,8 @@ your SSH agent, or `config.toml` take effect after `/quit` (or
   switches between previews and full detail.
 - **Agent View** puts agents side by side. Click an agent in the header or use
   `/view claude gemini`; `Ctrl-S` switches between split and single view.
+- **The bottom line** lists running agents. Click one to jump to its message or
+  thread.
 - **Header meters** estimate how close each agent is to compacting its context.
 - **`/usage`** shows remaining session and weekly quota for every agent, without
   spending tokens.

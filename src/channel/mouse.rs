@@ -507,17 +507,13 @@ impl ChannelApp {
                     self.open_effort_picker(None);
                     return;
                 }
-                if let Some((_, maybe_root, name)) = self
-                    .live_strip_hits
+                if let Some((_, name)) = self
+                    .running_hits
                     .iter()
-                    .find(|(r, ..)| r.contains(pos))
+                    .find(|(r, _)| r.contains(pos))
                     .cloned()
                 {
-                    if let Some(root_id) = maybe_root {
-                        self.open_thread_pane(root_id);
-                    } else {
-                        self.focus_and_jump_agent(&name);
-                    }
+                    self.jump_to_running(&name);
                     return;
                 }
                 if self.thread_post_hit.is_some_and(|r| r.contains(pos)) {

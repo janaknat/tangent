@@ -153,6 +153,13 @@ pub(super) enum ScrollTarget {
     AgentPane(usize),
 }
 
+/// Which end of a message to bring into view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScrollEdge {
+    Top,
+    End,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeavePrompt {
     /// From `Ctrl-Q` or `/exit` on the last channel: detach (if daemon) or quit.
@@ -1288,13 +1295,13 @@ struct ChannelApp {
     /// Cached filtered message indices for Agent View panes keyed by
     /// `(channel_id, msg_rev, filter_key)` so redraws don't rescan history.
     agent_filter_cache: (String, u64, HashMap<String, Vec<usize>>),
-    /// After collapsing from the sticky pill, scroll so this message's header
-    /// is back at the top: `(pane target, msg id)`.
-    scroll_anchor: Option<(ScrollTarget, u64)>,
+    /// Scrolls a pane to this message on the next draw.
+    scroll_anchor: Option<(ScrollTarget, u64, ScrollEdge)>,
     header_hits: Vec<(Rect, String)>,
     /// `(pill_id, clicked_at)` for brief visual press feedback on header buttons.
     header_flash: Option<(String, Instant)>,
-    live_strip_hits: Vec<(Rect, Option<u64>, String)>,
+    /// Running agents in the footer; a click jumps to what each is writing.
+    running_hits: Vec<(Rect, String)>,
     thread_post_hit: Option<Rect>,
     thread_close_hit: Option<Rect>,
     checkbox_hit: Option<Rect>,
@@ -1461,7 +1468,7 @@ impl ChannelApp {
             scroll_anchor: None,
             header_hits: Vec::new(),
             header_flash: None,
-            live_strip_hits: Vec::new(),
+            running_hits: Vec::new(),
             thread_post_hit: None,
             thread_close_hit: None,
             checkbox_hit: None,
@@ -1812,7 +1819,7 @@ impl ChannelApp {
                         .position(|p| matches!(&p.filter, PaneFilter::Member(m) if m == &agent))
                 {
                     self.active_agent_pane = idx;
-                    self.scroll_anchor = Some((ScrollTarget::AgentPane(idx), mid));
+                    self.scroll_anchor = Some((ScrollTarget::AgentPane(idx), mid, ScrollEdge::Top));
                 }
             }
         }
@@ -1937,31 +1944,42 @@ impl ChannelApp {
         }
     }
 
-    pub(super) fn focus_and_jump_agent(&mut self, member: &str) {
-        self.focus = Focus::Main;
-        if self.agent_panes.is_empty() {
-            self.jump_to_latest(false);
+    /// Brings what a running agent is writing into view: its side thread, its
+    /// own pane, or the live end of its message in the main timeline.
+    pub(super) fn jump_to_running(&mut self, member: &str) {
+        let Some(r) = self.running.get(member) else {
+            return;
+        };
+        let msg_id = r.msg_id;
+        if let Some(root) = r.thread_root {
+            self.open_thread_pane(root);
             return;
         }
+        self.focus = Focus::Main;
         let vis = self
             .agent_panes
             .len()
             .min(self.max_agent_panes_allowed().max(1));
-        if let Some(idx) = self.agent_panes[..vis]
-            .iter()
-            .position(|p| matches!(&p.filter, PaneFilter::Member(m) if m == member))
-        {
+        let visible = |want: PaneFilter| {
+            let mut panes = self.agent_panes[..vis].iter();
+            panes.position(|p| p.filter == want)
+        };
+        let target = if self.agent_panes.is_empty() {
+            ScrollTarget::Main
+        } else if let Some(idx) = visible(PaneFilter::Member(member.to_string())) {
             self.active_agent_pane = idx;
             self.jump_agent_pane_to_latest(idx);
-        } else if let Some(idx) = self.agent_panes[..vis]
-            .iter()
-            .position(|p| p.filter == PaneFilter::All)
-        {
+            return;
+        } else if let Some(idx) = visible(PaneFilter::All) {
             self.active_agent_pane = idx;
-            self.jump_agent_pane_to_latest(idx);
+            ScrollTarget::AgentPane(idx)
         } else {
-            self.jump_to_latest(false);
-        }
+            // In neither pane: this swaps it into the one you're not using.
+            self.open_or_toggle_agent_pane(member);
+            self.jump_agent_pane_to_latest(self.active_agent_pane);
+            return;
+        };
+        self.scroll_anchor = Some((target, msg_id, ScrollEdge::End));
     }
 
     fn is_current_target(&self, member: &str) -> bool {

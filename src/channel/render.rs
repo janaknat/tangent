@@ -168,7 +168,7 @@ pub(super) fn compute_layout(
 }
 
 /// The colour that identifies `name` everywhere it shows up: header pill,
-/// name, rail, spinners, tool rows, `Running:` segment and `@mentions`.
+/// name, rail, spinners, tool rows, running agents in the footer and `@mentions`.
 /// Status colours (✓ green, ✗ red) stay fixed regardless of who acted.
 pub(super) fn member_color(state: &ChannelState, name: &str) -> Color {
     match name {
@@ -324,7 +324,7 @@ impl ChannelApp {
         self.msg_action_menu_hits.clear();
         self.trace_hits.clear();
         self.header_hits.clear();
-        self.live_strip_hits.clear();
+        self.running_hits.clear();
         self.usage.rect = None;
         self.usage.refresh_hit = None;
         self.usage.close_hit = None;
@@ -422,35 +422,10 @@ impl ChannelApp {
                     .set_style(Style::default().fg(divider_fg));
             }
         }
-        let (main_msgs_area, live_strip_area) =
-            if main_perm_area.is_none() && self.running.len() >= 2 && main_msgs_area.height >= 4 {
-                let rows =
-                    (self.running.len().min(5) as u16).min(main_msgs_area.height.saturating_sub(3));
-                if rows > 0 {
-                    let sh = rows + 1;
-                    let mh = main_msgs_area.height.saturating_sub(sh);
-                    (
-                        Rect::new(main_msgs_area.x, main_msgs_area.y, main_msgs_area.width, mh),
-                        Some(Rect::new(
-                            main_msgs_area.x,
-                            main_msgs_area.y + mh,
-                            main_msgs_area.width,
-                            sh,
-                        )),
-                    )
-                } else {
-                    (main_msgs_area, None)
-                }
-            } else {
-                (main_msgs_area, None)
-            };
         if self.agent_panes.is_empty() {
             self.draw_main_messages(f, main_msgs_area);
         } else {
             self.draw_agent_panes(f, main_msgs_area);
-        }
-        if let Some(la) = live_strip_area {
-            self.draw_live_strip(f, la);
         }
         if let Some(pa) = main_perm_area {
             if has_perm {
@@ -546,7 +521,172 @@ impl ChannelApp {
         }
     }
 
+    /// Who is running, shortened to fit `area`. One agent shows what it's doing;
+    /// several show only name and time, so their click targets stay put.
+    /// Key hints go first when space runs out, then agents collapse into `+N`,
+    /// and a very narrow footer just counts them.
+    fn running_footer(&mut self, area: Rect, tools_tag: &str) -> Line<'static> {
+        const SEP: &str = " · ";
+        let width = |s: &str| UnicodeWidthStr::width(s);
+        let solo = self.running.len() == 1;
+        let policy_is_yolo = matches!(
+            self.state.permission_policy,
+            PermissionPolicy::Yolo | PermissionPolicy::YoloAll
+        );
+        // `(name, label, warning)` per agent.
+        let chips: Vec<(String, String, &str)> = self
+            .running
+            .iter()
+            .map(|(name, r)| {
+                let phase = match &r.tool {
+                    _ if !solo => String::new(),
+                    _ if r.compacting => ": compacting".into(),
+                    Some(t) => format!(": {}", tool_verb(t, false).0),
+                    None if r.thinking => ": thinking".into(),
+                    None => String::new(),
+                };
+                let mut label = format!("@{name}{phase} {}s", r.started.elapsed().as_secs());
+                if r.compacting && !solo {
+                    label.push_str(" compacting");
+                }
+                if let Some(root) = r.thread_root {
+                    label.push_str(&format!(" thread #{root}"));
+                }
+                let warning = if r.bypass_launched && !policy_is_yolo {
+                    " [yolo]"
+                } else {
+                    ""
+                };
+                (name.clone(), label, warning)
+            })
+            .collect();
+
+        let mut spans = vec![Span::raw(" ")];
+        let mut x = 1usize;
+        if let Some(b) = self.state.barriers.first() {
+            let done = b.completed.len() + b.failed.len();
+            let text = format!("{} {done}/{}{SEP}", b.label, b.expected.len());
+            x += width(&text);
+            spans.push(Span::styled(
+                text,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        let max = area.width as usize;
+        let rest = |shown: usize| match chips.len() - shown {
+            0 => String::new(),
+            n if shown == 0 => format!("{n} running"),
+            n => format!("{SEP}+{n}"),
+        };
+        let chips_w = |shown: usize| {
+            let text: usize = chips[..shown]
+                .iter()
+                .map(|(_, label, warning)| width(label) + width(warning))
+                .sum();
+            text + width(SEP) * (shown - 1) + width(&rest(shown))
+        };
+        let shown = (1..=chips.len())
+            .rev()
+            .find(|&n| x + chips_w(n) <= max)
+            .unwrap_or(usize::from(solo));
+
+        for (i, (name, label, warning)) in chips[..shown].iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(SEP));
+                x += width(SEP);
+            }
+            let w = (width(label) + width(warning)).min(max.saturating_sub(x));
+            let rect = Rect::new(area.x + x as u16, area.y, w as u16, 1);
+            x += w;
+            let mut style = Style::default().fg(member_color(&self.state, name));
+            if self.hover.is_some_and(|p| rect.contains(p)) {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            spans.push(Span::styled(label.clone(), style));
+            if !warning.is_empty() {
+                spans.push(Span::styled(
+                    *warning,
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
+            self.running_hits.push((rect, name.clone()));
+        }
+        let dim = Style::default().fg(Color::DarkGray);
+        let rest = rest(shown);
+        x += width(&rest);
+        spans.push(Span::styled(rest, dim));
+
+        let esc = format!("{SEP}Esc stops");
+        let steer = match self.keys.send_immediately_label.as_str() {
+            "" => String::new(),
+            key => format!("{SEP}{key} send immediately"),
+        };
+        let hint = [
+            format!("{steer}{esc}{tools_tag}"),
+            format!("{steer}{esc}"),
+            esc,
+        ]
+        .into_iter()
+        .find(|hint| x + width(hint) <= max);
+        spans.extend(hint.map(|hint| Span::styled(hint, dim)));
+        Line::from(spans)
+    }
+
     pub(super) fn draw_status(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        let mode_key_suffix = if self.keys.cycle_mode_label.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.keys.cycle_mode_label)
+        };
+        let (mode_name, mode_style) = match self.state.permission_policy {
+            PermissionPolicy::AcceptEdits => ("accept-edits", Style::default().fg(Color::Gray)),
+            PermissionPolicy::Auto => (
+                "auto",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            PermissionPolicy::Yolo => (
+                "yolo (writer only)",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            PermissionPolicy::YoloAll => (
+                "yolo (all)",
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        };
+        // Reserve width for the longest mode label ("yolo (writer only)") on
+        // full-width footers so cycling modes never shifts the text around it.
+        // On very narrow terminals (compact branch), skip trailing padding so
+        // the left status text keeps more room.
+        let mode_raw = format!("mode: {mode_name}{mode_key_suffix}");
+        let mode_slot_w = UnicodeWidthStr::width("mode: yolo (writer only)")
+            + UnicodeWidthStr::width(mode_key_suffix.as_str())
+            + 1;
+        let mode_pad = mode_slot_w.saturating_sub(UnicodeWidthStr::width(mode_raw.as_str()));
+        let mode_label = format!("{mode_raw}{}", " ".repeat(mode_pad));
+        let mode_w = mode_slot_w as u16;
+        let compact_mode_label = format!("{mode_raw} ");
+        let compact_mode_w = UnicodeWidthStr::width(compact_mode_label.as_str()) as u16;
+
+        let dnd_lbl = " DND ";
+        let dnd_badge_w = UnicodeWidthStr::width(dnd_lbl) as u16;
+        let dnd_w: u16 = if self.dnd { 1 + dnd_badge_w } else { 0 };
+        let full_right_w = dnd_w + 1 + mode_w;
+        let compact_right_w = dnd_w + 1 + compact_mode_w;
+        let left_w = if area.width >= full_right_w + 40 {
+            area.width - full_right_w
+        } else if area.width > compact_right_w + 8 {
+            area.width - compact_right_w
+        } else {
+            area.width
+        };
+
         let tools_tag = if self.tools_expanded {
             " [trace: full]"
         } else {
@@ -726,65 +866,11 @@ impl ChannelApp {
         } else if let Some((n, _)) = &self.notice {
             (format!(" {n}").into(), Style::default().fg(Color::Cyan))
         } else if !self.running.is_empty() {
-            // One segment per running agent, each in that agent's colour.
-            let mut spans = vec![Span::raw(" ")];
-            if let Some(b) = self.state.barriers.first() {
-                let done = b.completed.len() + b.failed.len();
-                spans.push(Span::styled(
-                    format!("{} {done}/{} · ", b.label, b.expected.len()),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            spans.push(Span::raw("Running: "));
-            for (i, (n, r)) in self.running.iter().enumerate() {
-                if i > 0 {
-                    spans.push(Span::raw(", "));
-                }
-                let phase = if r.compacting {
-                    ": compacting".into()
-                } else {
-                    match &r.tool {
-                        Some(t) => {
-                            let (verb, _) = tool_verb(t, false);
-                            format!(": {verb}")
-                        }
-                        None if r.thinking => ": thinking".into(),
-                        None => String::new(),
-                    }
-                };
-                spans.push(Span::styled(
-                    format!("@{n}{phase} ({}s)", r.started.elapsed().as_secs()),
-                    Style::default().fg(member_color(&self.state, n)),
-                ));
-                if r.bypass_launched
-                    && !matches!(
-                        self.state.permission_policy,
-                        PermissionPolicy::Yolo | PermissionPolicy::YoloAll
-                    )
-                {
-                    spans.push(Span::styled(
-                        " [yolo]",
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    ));
-                }
-            }
-            let esc_hint = if self.running.len() >= 2 {
-                "Esc pick stop"
-            } else {
-                "Esc stops"
-            };
-            let steer_hint = if self.keys.send_immediately_label.is_empty() {
-                String::new()
-            } else {
-                format!(" · {} send immediately", self.keys.send_immediately_label)
-            };
-            spans.push(Span::styled(
-                format!("{steer_hint} · {esc_hint}{tools_tag}"),
-                Style::default().fg(Color::DarkGray),
-            ));
-            (Line::from(spans), Style::default().fg(Color::Gray))
+            let left = Rect::new(area.x, area.y, left_w, 1);
+            (
+                self.running_footer(left, tools_tag),
+                Style::default().fg(Color::Gray),
+            )
         } else if !self.pending.is_empty() {
             let reason = self
                 .cross_writer_wait_label()
@@ -828,50 +914,6 @@ impl ChannelApp {
                 Style::default().fg(Color::DarkGray),
             )
         };
-        let mode_key_suffix = if self.keys.cycle_mode_label.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", self.keys.cycle_mode_label)
-        };
-        let (mode_name, mode_style) = match self.state.permission_policy {
-            PermissionPolicy::AcceptEdits => ("accept-edits", Style::default().fg(Color::Gray)),
-            PermissionPolicy::Auto => (
-                "auto",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            PermissionPolicy::Yolo => (
-                "yolo (writer only)",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            PermissionPolicy::YoloAll => (
-                "yolo (all)",
-                Style::default()
-                    .fg(Color::LightRed)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        };
-        // Reserve width for the longest mode label ("yolo (writer only)") on
-        // full-width footers so cycling modes never shifts the text around it.
-        // On very narrow terminals (compact branch), skip trailing padding so
-        // the left status text keeps more room.
-        let mode_raw = format!("mode: {mode_name}{mode_key_suffix}");
-        let mode_slot_w = UnicodeWidthStr::width("mode: yolo (writer only)")
-            + UnicodeWidthStr::width(mode_key_suffix.as_str())
-            + 1;
-        let mode_pad = mode_slot_w.saturating_sub(UnicodeWidthStr::width(mode_raw.as_str()));
-        let mode_label = format!("{mode_raw}{}", " ".repeat(mode_pad));
-        let mode_w = mode_slot_w as u16;
-        let compact_mode_label = format!("{mode_raw} ");
-        let compact_mode_w = UnicodeWidthStr::width(compact_mode_label.as_str()) as u16;
-
-        let dnd_lbl = " DND ";
-        let dnd_badge_w = UnicodeWidthStr::width(dnd_lbl) as u16;
-        let dnd_w: u16 = if self.dnd { 1 + dnd_badge_w } else { 0 };
-        let full_right_w = dnd_w + 1 + mode_w;
-        let compact_right_w = dnd_w + 1 + compact_mode_w;
-
         let build_dnd_span = |drect: Rect| {
             let d_hovered = self.hover.is_some_and(|p| drect.contains(p));
             let d_flash = self
@@ -1030,6 +1072,7 @@ impl ChannelApp {
             Line::from(format!(
                 " Click prompt effort / {pfx} e  open prompt-docked effort scales for all agents"
             )),
+            Line::from(" Click running agent         jump to its message or thread (bottom line)"),
             Line::from(" Hover message → pill        open thread / Agent View actions"),
             Line::from(" Tab                         cycle focus between split panes / thread"),
             Line::from(format!(

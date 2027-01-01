@@ -390,7 +390,7 @@ struct TimelineRenderEnv<'a> {
     tools_expanded: bool,
     hover: Option<Position>,
     in_agent_view: bool,
-    scroll_anchor: &'a mut Option<(ScrollTarget, u64)>,
+    scroll_anchor: &'a mut Option<(ScrollTarget, u64, ScrollEdge)>,
     msg_action_hits: &'a mut Vec<MsgActionHit>,
     trace_hits: &'a mut Vec<(Rect, u64, ScrollTarget, bool)>,
 }
@@ -596,12 +596,20 @@ fn render_main_timeline_pane(
     let expand_changed = pane.last_scroll_ctx.tools_expanded != env.tools_expanded
         || pane.last_scroll_ctx.expanded_count != pane.expanded_traces.len();
     let prev = pane.last_scroll_ctx.clone();
-    if let Some((target, id)) = *env.scroll_anchor
+    if let Some((target, id, edge)) = *env.scroll_anchor
         && target == pane.target
         && let Some(i) = rendered.iter().position(|r| r.msg_id == Some(id))
     {
         *env.scroll_anchor = None;
-        *pane.scroll_up = max_scroll.saturating_sub(starts[i].min(max_scroll));
+        let top = match edge {
+            ScrollEdge::Top => starts[i],
+            // Nothing newer below it: stay at the bottom and keep following.
+            ScrollEdge::End if rendered[i + 1..].iter().all(|r| r.msg_id.is_none()) => max_scroll,
+            ScrollEdge::End => {
+                (starts[i] + rendered[i].rows()).saturating_sub(area.height as usize)
+            }
+        };
+        *pane.scroll_up = max_scroll.saturating_sub(top);
     } else if *pane.scroll_up > 0
         && prev.scroll_up > 0
         && !expand_changed
@@ -844,7 +852,7 @@ impl ChannelApp {
             set.insert(id);
         }
         if reanchor {
-            self.scroll_anchor = Some((target, id));
+            self.scroll_anchor = Some((target, id, ScrollEdge::Top));
         }
     }
 
@@ -1187,140 +1195,6 @@ impl ChannelApp {
                 }
                 x = x.saturating_add(1);
             }
-        }
-    }
-
-    /// Pinned 1-row-per-agent live activity dock right above the main input
-    /// box when 2+ agents are running concurrently (0 rows when 0–1 running).
-    /// Keeps every concurrent agent visible at eye level even when another
-    /// streaming turn or scrollback moves the timeline above.
-    pub(super) fn draw_live_strip(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        if area.height < 2 || area.width < 10 {
-            return;
-        }
-        let buf = f.buffer_mut();
-        let spin = SPINNER[self.spinner_tick % SPINNER.len()];
-        let title = format!("─ Live ({}) ", self.running.len());
-        let title_w = UnicodeWidthStr::width(title.as_str());
-        let fill = "─".repeat((area.width as usize).saturating_sub(title_w));
-        Paragraph::new(Line::from(Span::styled(
-            format!("{title}{fill}"),
-            Style::default().fg(Color::DarkGray),
-        )))
-        .render_into(Rect::new(area.x, area.y, area.width, 1), buf);
-
-        let max_rows = area.height.saturating_sub(1) as usize;
-        struct LiveRow {
-            name: String,
-            msg_id: u64,
-            thread_root: Option<u64>,
-            tool: Option<String>,
-            thinking: bool,
-            secs: u64,
-        }
-        let entries: Vec<LiveRow> = self
-            .running
-            .iter()
-            .take(max_rows)
-            .map(|(name, r)| LiveRow {
-                name: name.clone(),
-                msg_id: r.msg_id,
-                thread_root: r.thread_root,
-                tool: r.tool.clone(),
-                thinking: r.thinking,
-                secs: r.started.elapsed().as_secs(),
-            })
-            .collect();
-
-        for (
-            i,
-            LiveRow {
-                name,
-                msg_id,
-                thread_root,
-                tool,
-                thinking,
-                secs,
-            },
-        ) in entries.into_iter().enumerate()
-        {
-            let y = area.y + 1 + i as u16;
-            let row_rect = Rect::new(area.x, y, area.width, 1);
-            let hovered = self.hover.is_some_and(|p| row_rect.contains(p));
-            let color = member_color(&self.state, &name);
-
-            let stage_info = self.state.get_msg(msg_id).and_then(|m| {
-                let (_, stages, _) = build_stage_accordion(&m.steps)?;
-                let done = stages
-                    .iter()
-                    .filter(|s| s.status == PlanStatus::Done)
-                    .count();
-                let active = stages
-                    .iter()
-                    .find(|s| s.status == PlanStatus::InProgress)
-                    .or_else(|| stages.iter().find(|s| s.status == PlanStatus::Pending));
-                active.map(|s| format!("{}/{} {}", done, stages.len(), s.title))
-            });
-
-            let phase = if let Some(ref t) = tool {
-                let (verb, _) = tool_verb(t, false);
-                let target = self
-                    .state
-                    .get_msg(msg_id)
-                    .and_then(|m| {
-                        m.steps.iter().rev().find_map(|s| match s {
-                            TraceStep::Tool(tc) if !tc.done || tc.name == *t => Some(tc),
-                            _ => None,
-                        })
-                    })
-                    .map(|tc| short_step_target(&tc.summary))
-                    .filter(|s| !s.is_empty());
-                match target {
-                    Some(tgt) => format!("{verb} {tgt}"),
-                    None => verb,
-                }
-            } else if thinking {
-                "thinking…".to_string()
-            } else {
-                "working…".to_string()
-            };
-
-            let thread_tag = thread_root
-                .map(|r| format!(" · thread #{r}"))
-                .unwrap_or_default();
-            let elapsed = format!(" · {secs}s");
-            let name_prefix = format!(" {spin} @{name}");
-            let used = UnicodeWidthStr::width(name_prefix.as_str())
-                + UnicodeWidthStr::width(thread_tag.as_str())
-                + UnicodeWidthStr::width(elapsed.as_str())
-                + 3;
-            let avail = (area.width as usize).saturating_sub(used).max(8);
-
-            let detail = match stage_info {
-                Some(st) => format!("{st} · {phase}"),
-                None => phase,
-            };
-            let detail_shown = truncate_chars(&detail, avail);
-
-            let mut name_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-            if hovered {
-                name_style = name_style.add_modifier(Modifier::UNDERLINED);
-            }
-            let mut spans = vec![
-                Span::styled(format!(" {spin} "), Style::default().fg(color)),
-                Span::styled(format!("@{name}"), name_style),
-            ];
-            if !thread_tag.is_empty() {
-                spans.push(Span::styled(
-                    thread_tag,
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-            spans.push(Span::styled("  ", Style::default()));
-            spans.push(Span::styled(detail_shown, Style::default().fg(Color::Gray)));
-            spans.push(Span::styled(elapsed, Style::default().fg(Color::DarkGray)));
-            Paragraph::new(Line::from(spans)).render_into(row_rect, buf);
-            self.live_strip_hits.push((row_rect, thread_root, name));
         }
     }
 
@@ -1706,7 +1580,7 @@ impl ChannelApp {
         let expand_changed = self.thread_last_scroll_ctx.tools_expanded != self.tools_expanded
             || self.thread_last_scroll_ctx.expanded_count != self.expanded_traces.len();
         let prev = self.thread_last_scroll_ctx.clone();
-        if let Some((ScrollTarget::Thread, id)) = self.scroll_anchor {
+        if let Some((ScrollTarget::Thread, id, _)) = self.scroll_anchor {
             self.scroll_anchor = None;
             if let Some(&(_, head, ..)) = heads.iter().find(|(mid, ..)| *mid == id) {
                 self.thread_scroll_up = max_scroll.saturating_sub(head.min(max_scroll));

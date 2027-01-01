@@ -263,8 +263,33 @@ fn spinners_and_tool_names_use_the_agent_colour() {
     }
 }
 
+/// Draws at `w` x 24 and returns the screen's rows.
+fn screen_rows(app: &mut ChannelApp, w: u16) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(w, 24)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    render_rows(term.backend().buffer(), w, 24)
+        .into_iter()
+        .map(|r| r.concat())
+        .collect()
+}
+
+fn footer(app: &mut ChannelApp, w: u16) -> String {
+    screen_rows(app, w).pop().unwrap()
+}
+
+fn click_running(app: &mut ChannelApp, name: &str) {
+    let hit = app.running_hits.iter().find(|(_, n)| n == name);
+    let rect = hit.expect("agent in footer").0;
+    app.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x + 1,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
 #[test]
-fn pinned_live_strip_only_shows_with_multiple_running_agents_and_jumps_on_click() {
+fn footer_lists_running_agents_and_a_click_opens_the_right_place() {
     let mut app = app();
     let root = app
         .state
@@ -273,92 +298,132 @@ fn pinned_live_strip_only_shows_with_multiple_running_agents_and_jumps_on_click(
     let gm = app
         .state
         .push_message("gemini", "", "", Some(root), false, true);
+    footer(&mut app, 150);
+    assert!(app.running_hits.is_empty(), "nothing running");
 
-    // Idle: 0 live strip hits.
-    let (w, h) = (120u16, 24u16);
-    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-    term.draw(|f| app.draw(f)).unwrap();
-    assert!(app.live_strip_hits.is_empty(), "0 rows when idle");
-
-    // Only 1 agent running: Live strip stays hidden (timeline already shows it).
-    app.running.insert(
-        "claude".into(),
-        RunningTurn {
-            pid: 0,
-            steer: None,
-            msg_id: cm,
-            can_write: true,
-            bypass_launched: false,
-            tool: Some("Bash".into()),
-            thinking: false,
-            compacting: false,
-            had_session: false,
-            after_step: false,
-            started: Instant::now(),
-            thread_root: None,
-            also_main: false,
-            barrier_id: None,
-        },
-    );
-    term.draw(|f| app.draw(f)).unwrap();
-    let one_screen = render_rows(term.backend().buffer(), w, h)
-        .into_iter()
-        .map(|r| r.concat())
-        .collect::<Vec<_>>()
-        .join("\n");
+    // One agent: says what it's doing.
+    let mut claude = idle_turn(cm);
+    claude.thinking = true;
+    app.running.insert("claude".into(), claude);
+    let row = footer(&mut app, 150);
     assert!(
-        app.live_strip_hits.is_empty(),
-        "hidden when only 1 agent running"
+        row.starts_with(" @claude: thinking 0s · Ctrl-J send immediately · Esc stops"),
+        "{row}"
     );
-    assert!(!one_screen.contains("─ Live ("), "{one_screen}");
 
-    // 2+ agents running -> both appear pinned above input!
-    app.running.insert(
-        "gemini".into(),
-        RunningTurn {
-            pid: 0,
-            steer: None,
-            msg_id: gm,
-            can_write: false,
-            bypass_launched: false,
-            tool: None,
-            thinking: true,
-            compacting: false,
-            had_session: false,
-            after_step: false,
-            started: Instant::now(),
-            thread_root: Some(root),
-            also_main: false,
-            barrier_id: None,
-        },
+    // Several: names and times only, plus what you'd otherwise miss. The
+    // timeline keeps its height.
+    let mut gemini = idle_turn(gm);
+    gemini.thread_root = Some(root);
+    gemini.tool = Some("Bash".into());
+    app.running.insert("gemini".into(), gemini);
+    app.running.get_mut("claude").unwrap().compacting = true;
+    app.running.get_mut("claude").unwrap().bypass_launched = true;
+    let rows = screen_rows(&mut app, 150);
+    let row = rows.last().unwrap();
+    assert!(
+        row.starts_with(&format!(
+            " @claude 0s compacting [yolo] · @gemini 0s thread #{root} · Ctrl-J"
+        )),
+        "{row}"
     );
-    term.draw(|f| app.draw(f)).unwrap();
-    let screen = render_rows(term.backend().buffer(), w, h)
-        .into_iter()
-        .map(|r| r.concat())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(screen.contains("─ Live (2)"), "{screen}");
-    assert!(screen.contains("@claude"), "{screen}");
-    assert!(screen.contains("@gemini"), "{screen}");
-    assert!(screen.contains(&format!("thread #{root}")), "{screen}");
-    assert_eq!(app.live_strip_hits.len(), 2);
+    assert!(!rows.iter().any(|r| r.contains("Live (")), "{rows:?}");
 
-    // Clicking gemini's live strip row opens & focuses thread #root.
-    let g_rect = app
-        .live_strip_hits
-        .iter()
-        .find(|(_, tr, _)| *tr == Some(root))
-        .unwrap()
-        .0;
-    app.on_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: g_rect.x + 2,
-        row: g_rect.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    click_running(&mut app, "gemini");
     assert_eq!(app.open_thread, Some(root));
     assert_eq!(app.focus, Focus::Thread);
+}
+
+#[test]
+fn footer_drops_hints_before_agents_and_never_overflows() {
+    let mut app = app();
+    for name in ["chatgpt", "claude", "gemini", "yukawa"] {
+        let id = app.state.push_message(name, "", "", None, false, true);
+        app.running.insert(name.into(), idle_turn(id));
+    }
+    let mut shown_at = Vec::new();
+    for w in (38..=160).rev() {
+        let row = footer(&mut app, w);
+        let agents = app.running_hits.len();
+        shown_at.push(agents);
+        // The long hint never takes an agent's place.
+        assert!(agents == 4 || !row.contains("immediately"), "{w}: {row}");
+        match agents {
+            0 => assert!(row.starts_with(" 4 running"), "{w}: {row}"),
+            4 => assert!(!row.contains('+'), "{w}: {row}"),
+            n => assert!(row.contains(&format!(" · +{}", 4 - n)), "{w}: {row}"),
+        }
+        // Click targets sit exactly on their labels.
+        for (rect, name) in &app.running_hits {
+            let text: String = row
+                .chars()
+                .skip(rect.x as usize)
+                .take(rect.width as usize)
+                .collect();
+            assert!(text.starts_with(&format!("@{name}")), "{w}: {text:?}");
+        }
+        assert!(row.contains("mode: "), "{w}: {row}");
+    }
+    assert_eq!((shown_at[0], *shown_at.last().unwrap()), (4, 0));
+}
+
+#[test]
+fn clicking_a_running_agent_shows_the_live_end_of_its_message() {
+    let mut app = app();
+    let long = |tag: &str| {
+        let lines: Vec<String> = (0..40).map(|i| format!("{tag} line {i}")).collect();
+        lines.join("\n\n")
+    };
+    let cm = app
+        .state
+        .push_message("claude", "", long("first"), None, false, true);
+    let gm = app
+        .state
+        .push_message("gemini", "", long("second"), None, false, true);
+    app.running.insert("claude".into(), idle_turn(cm));
+    app.running.insert("gemini".into(), idle_turn(gm));
+    let has = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
+    assert!(has(&screen_rows(&mut app, 120), "second line 39"));
+
+    // Claude's reply is above Gemini's: show its newest line, not the bottom.
+    click_running(&mut app, "claude");
+    let rows = screen_rows(&mut app, 120);
+    assert!(has(&rows, "first line 39"), "{rows:#?}");
+    assert!(!has(&rows, "second line 39"), "{rows:#?}");
+
+    // Gemini's is the newest, so the view follows it again.
+    click_running(&mut app, "gemini");
+    assert!(has(&screen_rows(&mut app, 120), "second line 39"));
+    assert_eq!(app.main_scroll_up, 0);
+}
+
+#[test]
+fn clicking_a_running_agent_hidden_from_both_panes_brings_it_in() {
+    let mut app = app();
+    for name in ["chatgpt", "claude", "gemini"] {
+        let id = app.state.push_message(name, "", "", None, false, true);
+        app.running.insert(name.into(), idle_turn(id));
+    }
+    footer(&mut app, 150);
+    app.run_slash("view claude gemini");
+    app.active_agent_pane = 0;
+    app.agent_panes[0].scroll_up = 7;
+    app.notice = None;
+    footer(&mut app, 150);
+    let kept = app.agent_panes[0].scroll_up;
+
+    click_running(&mut app, "chatgpt");
+    let filters: Vec<_> = app.agent_panes.iter().map(|p| p.filter.label()).collect();
+    assert_eq!(filters, ["@claude", "@chatgpt"]);
+    assert_eq!(app.active_agent_pane, 1);
+    assert_eq!(app.agent_panes[0].scroll_up, kept, "left pane stays put");
+
+    // Already visible: focus its pane without changing the layout.
+    app.notice = None;
+    footer(&mut app, 150);
+    click_running(&mut app, "claude");
+    assert_eq!(app.active_agent_pane, 0);
+    assert_eq!(app.agent_panes[1].filter.label(), "@chatgpt");
 }
 
 #[test]
