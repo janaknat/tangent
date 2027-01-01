@@ -112,7 +112,8 @@ your SSH agent, or `config.toml` take effect after `/quit` (or
 - **Header meters** estimate how close each agent is to compacting its context.
 - **`/usage`** shows remaining session and weekly quota for every agent, without
   spending tokens.
-- **Your place is kept** while you scroll back; `Ctrl-↓` jumps to the latest.
+- **Your place is kept** while you scroll back; `C-\` then `G` jumps to the
+  latest (or `Ctrl-↓`, except on a Mac).
 
 ### Approvals
 
@@ -182,6 +183,17 @@ Trusting a folder covers the folders inside it, except for your home folder and 
 | `C-\` then `t` `e` `b` `j` `?` | Target, effort, sidebar, next channel needing you, help |
 
 `/help` lists everything.
+
+**On a Mac:**
+
+- **New line:** in Apple's Terminal use `\` then `Enter`; it sends `Shift-Enter` as
+  a plain `Enter`.
+- **Selecting text:** hold `Fn` in Apple's Terminal or `Option` in iTerm2 while you
+  drag, or use `/copy`.
+- **`Ctrl` with an arrow key** belongs to Mission Control, so tangent doesn't rely on
+  it.
+- **Alerts:** terminals such as iTerm2 and Ghostty show tangent's alerts. If yours
+  doesn't, set `notifications.command` (see [Configuration](#configuration)).
 
 ## Configuration
 

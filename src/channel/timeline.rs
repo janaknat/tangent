@@ -99,7 +99,9 @@ fn paint_new_messages_pill(
     }
     let full = " ↓ New messages · Ctrl-↓ ";
     let short = " ↓ New messages ";
-    let text = if area.width >= UnicodeWidthStr::width(full) as u16 + 4 {
+    // macOS uses Ctrl-↓ for Mission Control, so it never reaches tangent there.
+    let ctrl_down_works = cfg!(not(target_os = "macos"));
+    let text = if ctrl_down_works && area.width >= UnicodeWidthStr::width(full) as u16 + 4 {
         full
     } else if area.width >= UnicodeWidthStr::width(short) as u16 + 2 {
         short

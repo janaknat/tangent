@@ -979,6 +979,12 @@ impl ChannelApp {
         } else {
             self.keys.prefix_label.as_str()
         };
+        // macOS keeps Ctrl-↓ for Mission Control.
+        let latest_key = if cfg!(target_os = "macos") {
+            format!("{pfx} G / Ctrl-End")
+        } else {
+            format!("Ctrl-↓ / Ctrl-End / {pfx} G")
+        };
         let key_pair = |primary: &str, fallback: &str| -> String {
             match (primary.is_empty(), fallback.is_empty()) {
                 (true, true) => "(unbound)".into(),
@@ -1095,7 +1101,7 @@ impl ChannelApp {
             Line::from(" Ctrl-S                      toggle Agent View split / unified timeline"),
             Line::from(" PageUp / PageDown / wheel   scroll timeline"),
             Line::from(format!(
-                " Ctrl-↓ / Ctrl-End / {pfx} G    jump to latest messages (dismisses New messages pill)"
+                " {latest_key:<27} jump to latest messages (dismisses New messages pill)"
             )),
             Line::from(format!(" {steer_key:<27} send immediately mid-turn")),
             Line::from(
