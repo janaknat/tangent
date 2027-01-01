@@ -141,6 +141,25 @@ pub fn effort_info(kind: MemberKind, command: &[String], model: &str) -> Option<
     Some(EffortInfo { levels, default })
 }
 
+/// The effort an agent runs at, for display: the level set in tangent, else the
+/// CLI's own default. Claude's default comes from its settings file, so it is
+/// known before `/effort` or `/opt` has discovered the CLI's levels.
+pub fn current_effort(
+    kind: MemberKind,
+    command: &[String],
+    model: &str,
+    options: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(level) = effort_value(kind, options) {
+        return Some(level.to_string());
+    }
+    match effort_info(kind, command, model) {
+        Some(info) => info.default,
+        None if kind == MemberKind::Claude => claude_default_effort(command, model),
+        None => None,
+    }
+}
+
 fn is_claude_cli(command: &[String]) -> bool {
     command
         .first()
@@ -182,16 +201,32 @@ fn claude_default_effort(command: &[String], model: &str) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+    let val = cached_claude_settings(&claude_config_dir()?.join("settings.json"))?;
+    claude_effort_from_settings(&val, model)
+}
+
+#[cfg(not(test))]
+fn claude_config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
                 .map(|h| std::path::PathBuf::from(h).join(".claude"))
-        })?;
-    let val = cached_claude_settings(&dir.join("settings.json"))?;
-    claude_effort_from_settings(&val, model)
+        })
+}
+
+// Tests never read the developer's own Claude settings.
+#[cfg(test)]
+thread_local! {
+    pub static TEST_CLAUDE_CONFIG_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn claude_config_dir() -> Option<std::path::PathBuf> {
+    TEST_CLAUDE_CONFIG_DIR.with_borrow(Clone::clone)
 }
 
 /// Extracts Claude Code's configured default effort from `settings.json`:

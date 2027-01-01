@@ -1,5 +1,6 @@
 use super::*;
 use crate::channel::effort::EffortScale;
+use crate::channel::state::DefaultTarget;
 
 fn key(app: &mut ChannelApp, code: KeyCode) {
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -184,5 +185,55 @@ fn effort_picker_explains_agents_without_levels() {
     key(&mut app, KeyCode::Enter);
     assert!(app.state.members["claude"].options.is_empty());
     assert_eq!(app.notice.as_ref().unwrap().0, "Effort unchanged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prompt_pill_shows_claudes_configured_effort_before_discovery() {
+    let dir = std::env::temp_dir().join(format!("tangent-effort-pill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = app();
+    // A command no other test uses, so its levels are never in the cache.
+    let command = vec![dir.join("claude").display().to_string()];
+    app.state.members.get_mut("claude").unwrap().command = command.clone();
+    app.state.default_target = DefaultTarget::Member("claude".into());
+
+    // No configured level: say so instead of leaving the value out.
+    let shown = screen(&mut app);
+    assert!(shown.contains(" effort: default ▾ "), "{shown}");
+
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"model":"opus","effortLevel":"medium","modelSettings":{"claude-opus-5-6":{"effortLevel":"xhigh"}}}"#,
+    )
+    .unwrap();
+    options::TEST_CLAUDE_CONFIG_DIR.set(Some(dir.clone()));
+    let shown = screen(&mut app);
+    assert!(shown.contains(" effort: xhigh ▾ "), "{shown}");
+    assert!(
+        options::effort_info(MemberKind::Claude, &command, "").is_none(),
+        "drawing the pill must not need discovery"
+    );
+
+    // The member's model picks the level, and a level set in tangent wins.
+    app.state.members.get_mut("claude").unwrap().model = "haiku".into();
+    let shown = screen(&mut app);
+    assert!(shown.contains(" effort: medium ▾ "), "{shown}");
+    app.state
+        .members
+        .get_mut("claude")
+        .unwrap()
+        .options
+        .insert("effort".into(), "low".into());
+    let shown = screen(&mut app);
+    assert!(shown.contains(" effort: low ▾ "), "{shown}");
+
+    // Several targets have no single level to show.
+    app.state.default_target = DefaultTarget::All;
+    let shown = screen(&mut app);
+    assert!(shown.contains(" effort ▾ "), "{shown}");
+
+    options::TEST_CLAUDE_CONFIG_DIR.set(None);
     let _ = std::fs::remove_dir_all(&dir);
 }

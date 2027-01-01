@@ -1,5 +1,6 @@
 //! Main and thread timelines: messages, live strip and inputs.
 
+use super::effort::EFFORT_DEFAULT;
 use super::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -1213,20 +1214,14 @@ impl ChannelApp {
         let text_rows = area.height.saturating_sub(1) as usize;
         // Put a compact clickable `effort: <lvl> ▾` control right on the
         // prompt's top divider line so effort is accessible from the prompt
-        // area without touching who you're talking to.
+        // area without touching who you're talking to. Several targets have no
+        // single level to show.
         let targets = self.main_draft_targets();
         let effort_label = if let [one] = targets.as_slice()
             && let Some(m) = self.state.members.get(one)
         {
-            let lvl = options::effort_value(m.kind, &m.options)
-                .map(str::to_string)
-                .or_else(|| {
-                    options::effort_info(m.kind, &m.command, &m.model).and_then(|i| i.default)
-                });
-            match lvl {
-                Some(l) => format!(" effort: {l} ▾ "),
-                None => " effort ▾ ".to_string(),
-            }
+            let level = options::current_effort(m.kind, &m.command, &m.model, &m.options);
+            format!(" effort: {} ▾ ", level.as_deref().unwrap_or(EFFORT_DEFAULT))
         } else {
             " effort ▾ ".to_string()
         };
