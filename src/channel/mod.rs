@@ -821,6 +821,9 @@ pub fn run(cfg: Config, opts: Options) -> Result<i32> {
             }
             let _ = stdout.flush();
         }
+        for text in app.pending_copies.drain(..) {
+            let _ = crate::util::copy_to_clipboard(&text, &mut std::io::stdout());
+        }
         if app.quit {
             break;
         }
@@ -977,6 +980,14 @@ pub fn run_daemon(cfg: Config, opts: Options) -> Result<i32> {
                         break;
                     }
                 }
+            }
+        }
+        for text in std::mem::take(&mut app.pending_copies) {
+            if let Some(client) = attached.as_ref()
+                && !client.writer.send_json(ServerMsg::Copy { text })
+            {
+                attached = None;
+                app.client_attached = false;
             }
         }
         if app.detach {
@@ -1372,6 +1383,8 @@ struct ChannelApp {
     pending_editor: Option<(Focus, PathBuf)>,
     active_editor: Option<(Focus, PathBuf)>,
     pending_raw_ansi: Vec<Vec<u8>>,
+    /// Text from `/copy`, for whichever process owns the terminal.
+    pending_copies: Vec<String>,
     client_attached: bool,
     away_since: Option<u64>,
     away_events: Vec<AwayEvent>,
@@ -1536,6 +1549,7 @@ impl ChannelApp {
             pending_editor: None,
             active_editor: None,
             pending_raw_ansi: Vec::new(),
+            pending_copies: Vec::new(),
             client_attached: true,
             away_since: None,
             away_events: Vec::new(),

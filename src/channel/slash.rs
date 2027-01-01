@@ -762,17 +762,16 @@ impl ChannelApp {
         } else {
             (m.text.clone(), "")
         };
-        self.pending_raw_ansi
-            .push(crate::util::osc52_copy(&payload));
         let lines = payload.lines().count();
         let chars = payload.chars().count();
-        let tmux_note = if std::env::var_os("TMUX").is_some() {
+        self.pending_copies.push(payload);
+        let tmux_note = if cfg!(not(target_os = "macos")) && std::env::var_os("TMUX").is_some() {
             " (tmux requires `set -g set-clipboard on`)"
         } else {
             ""
         };
         self.say(format!(
-            "Copied {kind_label}#{} ({lines} line{}, {chars} chars) via OSC 52{tmux_note}",
+            "Copied {kind_label}#{} ({lines} line{}, {chars} chars){tmux_note}",
             m.id,
             if lines == 1 { "" } else { "s" }
         ));

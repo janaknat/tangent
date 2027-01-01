@@ -511,6 +511,17 @@ expect "Unpinned #1:" "/unpin removes pinned decision"
 key '/doctor' Enter
 expect "Tangent Doctor" "/doctor posts environment diagnostics"
 
+# A Mac copies with pbcopy; elsewhere tmux stores what the terminal was sent.
+T set -s set-clipboard on
+key '/copy' Enter
+expect "Copied #" "/copy copies the latest reply"
+if [ "$(uname)" = Darwin ]; then COPIED="$(pbpaste)"; else COPIED="$(T show-buffer 2>/dev/null || true)"; fi
+if printf '%s' "$COPIED" | grep -qF "heard:"; then
+    echo "ok   /copy reaches the clipboard"
+else
+    echo "FAIL /copy reaches the clipboard (got \"$COPIED\")"; fail=1
+fi
+
 key '@chatgpt inspect codex' Enter
 expect "codex[read-only:never] heard: [you]: @chatgpt inspect codex" "chatgpt runs read-only with approvalPolicy=never"
 expect "55 out" "chatgpt turn usage stats render in header"

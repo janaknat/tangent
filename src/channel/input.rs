@@ -333,7 +333,7 @@ pub(super) const SLASH_COMMANDS: &[SlashOption] = &[
     },
     SlashOption {
         name: "copy",
-        desc: "copy latest reply, #id, or last code block to clipboard (OSC 52)",
+        desc: "copy latest reply, #id, or last code block to clipboard",
         takes_args: true,
     },
     SlashOption {

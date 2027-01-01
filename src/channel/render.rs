@@ -1014,9 +1014,7 @@ impl ChannelApp {
             Line::from(
                 "                             set tool-approval mode (yolo-all: not in threads)",
             ),
-            Line::from(
-                " /copy [id|code]             copy latest reply, #id, or last code block (OSC 52)",
-            ),
+            Line::from(" /copy [id|code]             copy latest reply, #id, or last code block"),
             Line::from(
                 " /doctor                     check installed CLIs, versions, and auth paths",
             ),

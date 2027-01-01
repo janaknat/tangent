@@ -462,6 +462,10 @@ pub enum ServerMsg {
         args: Vec<String>,
         cwd: String,
     },
+    /// Put `text` on the clipboard of the computer the client runs on.
+    Copy {
+        text: String,
+    },
     Detached {
         reason: String,
     },
@@ -1067,6 +1071,11 @@ pub fn run_client(resume: Option<String>) -> Result<i32> {
                         continue;
                     };
                     match msg {
+                        ServerMsg::Copy { text } => {
+                            if crate::util::copy_to_clipboard(&text, &mut stdout).is_err() {
+                                break;
+                            }
+                        }
                         ServerMsg::Detached { reason } => {
                             *reader_exit.lock().unwrap() = Some(reason);
                             reader_clean.store(true, Ordering::SeqCst);

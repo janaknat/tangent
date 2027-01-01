@@ -751,7 +751,7 @@ fn leave_prompts_cover_ctrl_q_exit_done_and_detach_while_dnd_is_command_only() {
 }
 
 #[test]
-fn copy_emits_osc52_and_extracts_code_blocks_and_doctor_posts_report() {
+fn copy_takes_the_reply_and_extracts_code_blocks_and_doctor_posts_report() {
     let mut app = app();
     let m1 = app.state.push_message(
         "claude",
@@ -762,20 +762,14 @@ fn copy_emits_osc52_and_extracts_code_blocks_and_doctor_posts_report() {
         false,
     );
 
-    // `/copy` copies the latest assistant reply via OSC 52.
+    // `/copy` copies the latest assistant reply.
     app.run_slash("copy");
-    assert_eq!(app.pending_raw_ansi.len(), 1);
-    let seq = String::from_utf8(app.pending_raw_ansi.pop().unwrap()).unwrap();
-    assert!(seq.starts_with("\x1b]52;c;") && seq.ends_with('\x07'));
+    let whole = app.pending_copies.pop().unwrap();
+    assert!(whole.starts_with("Here is the command:") && whole.ends_with("Done."));
 
     // `/copy <id> code` copies only the fenced code block.
     app.run_slash(&format!("copy #{m1} code"));
-    assert_eq!(app.pending_raw_ansi.len(), 1);
-    let code_seq = String::from_utf8(app.pending_raw_ansi.pop().unwrap()).unwrap();
-    assert_eq!(
-        code_seq,
-        String::from_utf8(crate::util::osc52_copy("echo hello\necho world")).unwrap()
-    );
+    assert_eq!(app.pending_copies, ["echo hello\necho world"]);
 
     // `/permissions yolo-all` updates both state and live_policy: allows
     // non-edit shell commands for read-only seats and side threads while still

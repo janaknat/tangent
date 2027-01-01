@@ -138,6 +138,41 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Puts `text` on the clipboard of the computer showing the terminal `out`.
+/// Apple's Terminal ignores OSC 52, so a local Mac uses `pbcopy`; over SSH only
+/// the terminal can reach the right clipboard.
+pub fn copy_to_clipboard(text: &str, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    let over_ssh = ["SSH_CONNECTION", "SSH_TTY"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some());
+    if cfg!(target_os = "macos") && !over_ssh && pipe_into("/usr/bin/pbcopy", text) {
+        return Ok(());
+    }
+    out.write_all(&osc52_copy(text))?;
+    out.flush()
+}
+
+/// Runs `prog` with `text` as its input; returns whether it succeeded.
+fn pipe_into(prog: &str, text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new(prog)
+        // Without a UTF-8 locale, `pbcopy` garbles anything that isn't ASCII.
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let sent = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    child.wait().is_ok_and(|s| s.success()) && sent
+}
+
 /// Wraps `text` in an OSC 52 terminal clipboard write sequence (`\x1b]52;c;<b64>\x07`).
 pub fn osc52_copy(text: &str) -> Vec<u8> {
     format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes())).into_bytes()
@@ -197,5 +232,12 @@ mod tests {
         let none = with_cli_dirs(std::ffi::OsStr::new("/usr/bin"), None);
         assert!(!none.to_string_lossy().contains('~'));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clipboard_helper_reports_whether_it_worked() {
+        assert!(pipe_into("/bin/cat", "héllo"));
+        assert!(!pipe_into("/usr/bin/false", ""));
+        assert!(!pipe_into("/nonexistent/pbcopy", "hello"));
     }
 }
